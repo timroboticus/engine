@@ -17,3 +17,8 @@ tasks:
     desc: Run the default binary, if any
     cmds:
       - cargo run {{.CLI_ARGS}}
+
+  arena:
+    desc: "View a generated arena (pass -- --seed N)"
+    cmds:
+      - cargo run --release --example arena -- {{.CLI_ARGS}}

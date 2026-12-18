@@ -1,17 +1,24 @@
 # engine (Rust module)
 
-TODO: what this module is and its place in the architecture (see the root `docs/architecture.md`).
+Simulation core: Bevy 0.20 + avian3d 0.8 physics, generated arenas, joint motors, visuals.
+Lowest layer in the root `docs/architecture.md`; `framework` builds robots on top of it.
 
 This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules here add to it.
 
 ## Commands
 
-- `task check` — must pass before every commit (fmt, clippy `-D warnings`, tests).
-- `task fmt` — format.
+- `task check`: must pass before every commit (fmt, clippy `-D warnings`, tests).
+- `task fmt`: format.
+- `cargo run --release --example arena -- --seed N`: view an arena.
 
 ## Rules
 
 - The public API is what `README.md` documents. Update it in the same change as the code.
-- Other modules are dependencies pinned by git tag or version, never path dependencies.
-- Performance-sensitive simulation goes into Bevy ECS systems; avoid per-entity allocation in hot loops.
-- Simulation must stay deterministic for a given seed and run headless.
+- Keep it generic: no robot-specific types here. Robot concepts belong in `framework`.
+- Everything must run headless (`headless_app`); rendering only via `ShapeVisual` + `ViewerPlugin`.
+- Randomness only from `SimSeed` through a seeded RNG, so runs are reproducible.
+- Physics logic runs in `FixedUpdate`/the physics schedule, never in `Update`.
+- Before relying on a Bevy/avian API, check it in `~/.cargo/registry/src/*/avian3d-0.8.0` or
+  `bevy_*-0.20.1`: these versions are newer than most training data.
+- Headless tests: add plugins, then `app.finish(); app.cleanup();`, then `app.update()` per step.
+  Without `finish()` avian panics on missing diagnostics resources.

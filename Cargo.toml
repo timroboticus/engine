@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+avian3d = "0.8.0"
+bevy = "0.20.1"
+rand = "0.9"
+rand_chacha = "0.9"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
