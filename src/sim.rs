@@ -1,24 +1,31 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
-use avian3d::prelude::*;
 use bevy::{mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy};
-
+use mujoco_rs::prelude::*;
+use mujoco_rs::wrappers::mj_editing::MjsBody;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-use crate::circuit::{CircuitPlugin, SimRng};
-use crate::motor::MotorPlugin;
+use crate::circuit::{Circuit, Radio, SimRng};
+use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
+use crate::scene::{BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies};
+use crate::visual::{ShapeVisual, VisualShape};
 
+/// ECS fixed-update rate: controllers, sensors and rendering see the world at this rate or
+/// faster; physics runs [`PHYSICS_HZ`] / [`TIMESTEP_HZ`] steps per fixed update.
 pub const TIMESTEP_HZ: f64 = 60.0;
+/// Default physics rate: 16 steps per fixed update. About 1 kHz keeps stiff contacts and light
+/// parts (wheels, feet) stable.
+pub const PHYSICS_HZ: f64 = 960.0;
 
-/// XPBD substeps per step. Jointed bodies (wheels) creep and wobble at avian's default of 6.
-pub const SUBSTEPS: u32 = 12;
-
-/// Seed for everything random in a simulation run (e.g. arena generation).
+/// Seed for everything random in a simulation run (arena generation, sensor noise).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SimSeed(pub u64);
 
-/// Physics at a fixed 60 Hz step with [`SUBSTEPS`] substeps, gravity, motors and circuits. Works with or without a window.
+/// MuJoCo rigid-body physics, circuits and controllers at a fixed step. Works with or without a
+/// window.
 pub struct SimPlugin {
     pub seed: u64,
 }
@@ -28,18 +35,14 @@ impl Plugin for SimPlugin {
         app.insert_resource(SimSeed(self.seed))
             .insert_resource(SimRng(ChaCha8Rng::seed_from_u64(self.seed ^ 0x5EED)))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
-            .insert_resource(Gravity(Vec3::NEG_Y * 9.81))
-            .insert_resource(SubstepCount(SUBSTEPS))
-            .add_plugins((
-                PhysicsPlugins::default().set(PhysicsInterpolationPlugin::interpolate_all()),
-                MotorPlugin,
-                CircuitPlugin,
-            ));
+            .init_resource::<Physics>()
+            .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
 
-/// An app without window or renderer where every `update()` advances exactly one physics step.
-/// After adding your own plugins, call `app.finish(); app.cleanup();` before the first `update()`.
+/// An app without window or renderer where every `update()` advances exactly one fixed step
+/// (1/60 s). After adding your own plugins, call `app.finish(); app.cleanup();` before the first
+/// `update()`.
 pub fn headless_app(seed: u64) -> App {
     let mut app = App::new();
     app.add_plugins((
@@ -53,4 +56,388 @@ pub fn headless_app(seed: u64) -> App {
         1.0 / TIMESTEP_HZ,
     )));
     app
+}
+
+/// The MuJoCo world: everything spawned as [`BodyTree`] and [`StaticGeom`], compiled into one
+/// model before the next step (and again whenever trees or geoms are added).
+#[derive(Resource)]
+pub struct Physics {
+    pub physics_hz: f64,
+    model: Option<Arc<MjModel>>,
+    data: Option<MjData<Arc<MjModel>>>,
+    compiled: Vec<Entity>,
+    /// Body entities and their MuJoCo body ids.
+    bodies: Vec<(Entity, usize)>,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Self {
+            physics_hz: PHYSICS_HZ,
+            model: None,
+            data: None,
+            compiled: Vec::new(),
+            bodies: Vec::new(),
+        }
+    }
+}
+
+impl Physics {
+    /// Simulated time.
+    pub fn time_s(&self) -> f64 {
+        self.data.as_ref().map_or(0.0, |d| d.ffi().time)
+    }
+
+    /// The compiled model, e.g. to save it as MJCF for inspection.
+    pub fn model(&self) -> Option<&MjModel> {
+        self.model.as_deref()
+    }
+
+    /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
+    pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
+        let data = self.data.as_ref()?;
+        let &(_, id) = self.bodies.iter().find(|(e, _)| *e == body)?;
+        let res = data.object_velocity(MjtObjBase::mjOBJ_BODY, id, false);
+        Some((
+            vec_from_mj(&[res[3], res[4], res[5]]),
+            vec_from_mj(&[res[0], res[1], res[2]]),
+        ))
+    }
+}
+
+pub(crate) type Data = MjData<Arc<MjModel>>;
+
+/// Ids into the compiled model, for a circuit's mounts.
+pub(crate) struct ModelIds<'a> {
+    pub model: &'a MjModel,
+    pub prefix: String,
+}
+
+impl ModelIds<'_> {
+    pub fn body(&self, name: &str) -> Option<usize> {
+        self.model
+            .name_to_id(MjtObjBase::mjOBJ_BODY, &format!("{}{name}", self.prefix))
+    }
+
+    pub fn joint_of(&self, body: &str) -> Option<usize> {
+        self.model
+            .name_to_id(MjtObjBase::mjOBJ_JOINT, &format!("{}{body}", self.prefix))
+    }
+
+    pub fn actuator(&self, name: &str) -> Option<usize> {
+        self.model.name_to_id(
+            MjtObjBase::mjOBJ_ACTUATOR,
+            &format!("{}{name}", self.prefix),
+        )
+    }
+
+    pub fn sensor(&self, name: &str) -> Option<usize> {
+        self.model
+            .name_to_id(MjtObjBase::mjOBJ_SENSOR, &format!("{}{name}", self.prefix))
+    }
+}
+
+fn prefix(tree: Entity) -> String {
+    format!("{}/", tree.to_bits())
+}
+
+fn compile(world: &mut World) {
+    let mut trees: Vec<(Entity, BodyDef)> = world
+        .query::<(Entity, &BodyTree)>()
+        .iter(world)
+        .map(|(e, t)| (e, t.0.clone()))
+        .collect();
+    trees.sort_by_key(|(e, _)| *e);
+    let mut statics: Vec<(Entity, GeomDef, Transform)> = world
+        .query::<(Entity, &StaticGeom, &Transform)>()
+        .iter(world)
+        .map(|(e, g, t)| (e, g.0.clone(), *t))
+        .collect();
+    statics.sort_by_key(|(e, _, _)| *e);
+    let current: Vec<Entity> = trees
+        .iter()
+        .map(|(e, _)| *e)
+        .chain(statics.iter().map(|(e, _, _)| *e))
+        .collect();
+    if current == world.resource::<Physics>().compiled {
+        return;
+    }
+
+    let physics_hz = world.resource::<Physics>().physics_hz;
+    let mut spec = MjSpec::new();
+    {
+        let opt = spec.option_mut();
+        opt.timestep = 1.0 / physics_hz;
+        opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
+        opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
+    }
+    for (entity, geom, pose) in &statics {
+        add_geom(
+            spec.world_body_mut(),
+            &format!("static/{}", entity.to_bits()),
+            &GeomDef {
+                pose: *pose * geom.pose,
+                ..geom.clone()
+            },
+        );
+    }
+    for (entity, def) in &trees {
+        let extras = world
+            .get::<Circuit>(*entity)
+            .map(|c| c.joint_extras())
+            .unwrap_or_default();
+        add_body(spec.world_body_mut(), def, &prefix(*entity), &extras);
+        if let Some(circuit) = world.get::<Circuit>(*entity) {
+            circuit.add_to_spec(&mut spec, &prefix(*entity));
+        }
+    }
+    let model = Arc::new(
+        spec.compile()
+            .unwrap_or_else(|e| panic!("the scene does not compile in MuJoCo: {e}")),
+    );
+    let mut data = MjData::new(model.clone());
+
+    // Keep the motion of everything that was already simulated.
+    let mut physics = world.resource_mut::<Physics>();
+    if let (Some(old_model), Some(old_data)) = (&physics.model, &physics.data) {
+        copy_joint_state(old_model, old_data, &model, &mut data);
+        unsafe { data.ffi_mut().time = old_data.ffi().time };
+    }
+    data.forward();
+    physics.model = Some(model.clone());
+    physics.data = Some(data);
+    physics.compiled = current;
+
+    let mut bodies = Vec::new();
+    for (entity, def) in &trees {
+        let p = prefix(*entity);
+        let mut map = world
+            .get::<TreeBodies>(*entity)
+            .cloned()
+            .unwrap_or_default();
+        register_bodies(world, &model, *entity, def, &p, true, &mut map, &mut bodies);
+        world.entity_mut(*entity).insert(map);
+        let ids = ModelIds {
+            model: &model,
+            prefix: p,
+        };
+        if let Some(mut circuit) = world.get_mut::<Circuit>(*entity) {
+            let own: HashSet<usize> = all_names(def).iter().filter_map(|n| ids.body(n)).collect();
+            circuit.link(&ids, own);
+        }
+    }
+    for (entity, geom, _) in &statics {
+        if world.get::<ShapeVisual>(*entity).is_none() {
+            world
+                .entity_mut(*entity)
+                .insert(ShapeVisual::new(visual_shape(&geom.shape), geom.color));
+        }
+    }
+    world.resource_mut::<Physics>().bodies = bodies;
+    sync_transforms(world);
+}
+
+fn all_names(def: &BodyDef) -> Vec<String> {
+    let mut names = vec![def.name.clone()];
+    for c in &def.children {
+        names.extend(all_names(c));
+    }
+    names
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_bodies(
+    world: &mut World,
+    model: &MjModel,
+    tree: Entity,
+    def: &BodyDef,
+    prefix: &str,
+    is_root: bool,
+    map: &mut TreeBodies,
+    bodies: &mut Vec<(Entity, usize)>,
+) {
+    let id = model
+        .name_to_id(MjtObjBase::mjOBJ_BODY, &format!("{prefix}{}", def.name))
+        .expect("compiled body");
+    let entity = match map.0.get(&def.name) {
+        Some(&e) => e,
+        None => {
+            let e = if is_root {
+                tree
+            } else {
+                world.spawn(Name::new(def.name.clone())).id()
+            };
+            world.entity_mut(e).insert(SimBody {
+                tree,
+                name: def.name.clone(),
+            });
+            for geom in &def.geoms {
+                world.spawn((
+                    Name::new(geom.name.clone()),
+                    ChildOf(e),
+                    geom.pose,
+                    ShapeVisual::new(visual_shape(&geom.shape), geom.color),
+                ));
+            }
+            map.0.insert(def.name.clone(), e);
+            e
+        }
+    };
+    bodies.push((entity, id));
+    for child in &def.children {
+        register_bodies(world, model, tree, child, prefix, false, map, bodies);
+    }
+}
+
+fn visual_shape(shape: &Shape) -> VisualShape {
+    match *shape {
+        Shape::Box(size) => VisualShape::Cuboid(size),
+        Shape::Sphere(r) => VisualShape::Sphere(r),
+        Shape::Cylinder { radius, length } => VisualShape::Cylinder {
+            radius,
+            height: length,
+        },
+    }
+}
+
+/// Extra armature and dry friction per hinge body name, from motors coupled to it.
+pub(crate) type JointExtras = BTreeMap<String, (f32, f32)>;
+
+fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExtras) {
+    let name = format!("{prefix}{}", def.name);
+    let body = parent
+        .add_body()
+        .with_name(&name)
+        .with_pos(vec_to_mj(def.pose.translation))
+        .with_quat(quat_to_mj(def.pose.rotation));
+    match &def.joint {
+        JointDef::Fixed => {}
+        JointDef::Free => {
+            body.add_joint()
+                .with_name(&name)
+                .with_type(MjtJoint::mjJNT_FREE);
+        }
+        JointDef::Hinge {
+            axis,
+            armature,
+            damping,
+            frictionloss,
+        } => {
+            let (extra_armature, extra_friction) =
+                extras.get(&def.name).copied().unwrap_or_default();
+            body.add_joint()
+                .with_name(&name)
+                .with_type(MjtJoint::mjJNT_HINGE)
+                .with_axis(vec_to_mj(*axis))
+                .with_armature((armature + extra_armature) as f64)
+                .with_damping([*damping as f64, 0.0, 0.0])
+                .with_frictionloss((frictionloss + extra_friction) as f64);
+        }
+        JointDef::Ball { damping } => {
+            body.add_joint()
+                .with_name(&name)
+                .with_type(MjtJoint::mjJNT_BALL)
+                .with_damping([*damping as f64, 0.0, 0.0]);
+        }
+    }
+    for geom in &def.geoms {
+        add_geom(body, &format!("{prefix}{}", geom.name), geom);
+    }
+    for child in &def.children {
+        add_body(body, child, prefix, extras);
+    }
+}
+
+fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
+    let (kind, size) = match geom.shape {
+        // MuJoCo sizes are half extents in its own (Z-up) local frame.
+        Shape::Box(s) => (
+            MjtGeomBase::mjGEOM_BOX,
+            [s.x as f64 / 2.0, s.z as f64 / 2.0, s.y as f64 / 2.0],
+        ),
+        Shape::Sphere(r) => (MjtGeomBase::mjGEOM_SPHERE, [r as f64, 0.0, 0.0]),
+        Shape::Cylinder { radius, length } => (
+            MjtGeomBase::mjGEOM_CYLINDER,
+            [radius as f64, length as f64 / 2.0, 0.0],
+        ),
+    };
+    let c = geom.color.to_srgba();
+    let g = body
+        .add_geom()
+        .with_name(name)
+        .with_type(kind)
+        .with_size(size)
+        .with_pos(vec_to_mj(geom.pose.translation))
+        .with_quat(quat_to_mj(geom.pose.rotation))
+        .with_mass(geom.mass_kg as f64)
+        .with_friction([geom.material.friction as f64, 0.005, 0.0001])
+        .with_rgba([c.red, c.green, c.blue, 1.0]);
+    if !geom.collides {
+        g.with_contype(0).with_conaffinity(0);
+    }
+}
+
+fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut Data) {
+    let njnt = model.ffi().njnt as usize;
+    for j in 0..njnt {
+        let Some(name) = model.id_to_name(MjtObjBase::mjOBJ_JOINT, j) else {
+            continue;
+        };
+        let Some(old_j) = old_model.name_to_id(MjtObjBase::mjOBJ_JOINT, name) else {
+            continue;
+        };
+        let (nq, nv) = match model.jnt_type()[j] {
+            MjtJoint::mjJNT_FREE => (7, 6),
+            MjtJoint::mjJNT_BALL => (4, 3),
+            _ => (1, 1),
+        };
+        let (q, oq) = (
+            model.jnt_qposadr()[j] as usize,
+            old_model.jnt_qposadr()[old_j] as usize,
+        );
+        let (v, ov) = (
+            model.jnt_dofadr()[j] as usize,
+            old_model.jnt_dofadr()[old_j] as usize,
+        );
+        data.qpos_mut()[q..q + nq].copy_from_slice(&old.qpos()[oq..oq + nq]);
+        data.qvel_mut()[v..v + nv].copy_from_slice(&old.qvel()[ov..ov + nv]);
+    }
+}
+
+fn step(world: &mut World) {
+    let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
+    world.resource_scope(|world, mut physics: Mut<Physics>| {
+        let Some(data) = physics.data.as_mut() else {
+            return;
+        };
+        let dt = data.model().ffi().opt.timestep;
+        let steps = (fixed_dt / dt).round().max(1.0) as usize;
+        world.resource_scope(|world, mut rng: Mut<SimRng>| {
+            let mut circuits = world.query::<(&mut Circuit, Option<&Radio>)>();
+            for _ in 0..steps {
+                for (mut circuit, radio) in circuits.iter_mut(world) {
+                    circuit.before_step(data, radio.copied(), &mut rng.0);
+                }
+                data.step();
+                for (mut circuit, _) in circuits.iter_mut(world) {
+                    circuit.after_step(data, dt as f32);
+                }
+            }
+        });
+    });
+    sync_transforms(world);
+}
+
+fn sync_transforms(world: &mut World) {
+    world.resource_scope(|world, physics: Mut<Physics>| {
+        let Some(data) = physics.data.as_ref() else {
+            return;
+        };
+        for &(entity, id) in &physics.bodies {
+            if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+                transform.translation = vec_from_mj(&data.xpos()[id]);
+                transform.rotation = quat_from_mj(&data.xquat()[id]);
+            }
+        }
+    });
 }

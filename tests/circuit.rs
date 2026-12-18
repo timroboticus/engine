@@ -1,5 +1,4 @@
 use bevy::prelude::*;
-use engine::avian3d::prelude::*;
 use engine::prelude::*;
 
 const BATTERY: &str = r#"(
@@ -77,6 +76,16 @@ const MOTOR: &str = r#"(
     model: DcMotor(rated_v: 6.0, free_speed_rpm: 310.0, free_current_a: 0.1, stall_torque_nm: 0.167,
         stall_current_a: 1.6, gear_ratio: 100.0, rotor_inertia_kg_m2: 1e-8),
 )"#;
+
+fn material(id: &str, density_kg_m3: f32, friction: f32) -> MaterialSpec {
+    MaterialSpec {
+        id: id.into(),
+        density_kg_m3,
+        friction,
+        restitution: 0.0,
+        source: String::new(),
+    }
+}
 
 fn catalog() -> PartCatalog {
     let mut catalog = PartCatalog::default();
@@ -215,47 +224,45 @@ impl Controller for Forward {
     }
 }
 
-/// A wheel on a fixed axle driven by the motor; returns (wheel speed, battery soc, circuit state).
+/// A wheel on an axle welded to the world, driven by the motor; returns (wheel speed, battery
+/// soc).
 fn spin(soc: f32) -> (f32, f32) {
     let mut app = headless_app(0);
     let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
     let net = net.unwrap_or_else(|| panic!("{report}"));
-    let anchor = app.world_mut().spawn(RigidBody::Static).id();
-    let wheel = app
-        .world_mut()
-        .spawn((
-            RigidBody::Dynamic,
-            Collider::sphere(0.03),
-            Mass(0.05),
-            AngularInertia::new(Vec3::splat(1e-4)),
-        ))
-        .id();
-    app.world_mut()
-        .spawn(RevoluteJoint::new(anchor, wheel).with_hinge_axis(Vec3::X));
+    let rubber = material("rubber", 1100.0, 0.9);
+    let mut axle = BodyDef::new("axle", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
+    let mut wheel = BodyDef::new(
+        "wheel",
+        JointDef::Hinge {
+            axis: Vec3::X,
+            armature: 0.0,
+            damping: 0.0,
+            frictionloss: 0.0,
+        },
+    );
+    wheel
+        .geoms
+        .push(GeomDef::new("tire", Shape::Sphere(0.03), 0.05, rubber));
+    axle.children.push(wheel);
     let mut circuit = Circuit::new(net, Forward);
-    circuit.mount_motor("motor", wheel, Vec3::X).unwrap();
+    circuit.mount_motor("motor", "wheel").unwrap();
     circuit.set_battery_soc("battery", soc);
-    app.world_mut().entity_mut(anchor).insert(circuit);
-    app.insert_resource(Gravity(Vec3::ZERO));
+    let robot = app.world_mut().spawn((BodyTree(axle), circuit)).id();
     app.finish();
     app.cleanup();
     for _ in 0..120 {
         app.update();
     }
-    let speed = app.world().get::<AngularVelocity>(wheel).unwrap().0.x;
-    let soc = app
-        .world()
-        .get::<Circuit>(anchor)
-        .unwrap()
-        .state
-        .battery_soc[&0];
-    (speed, soc)
+    let state = &app.world().get::<Circuit>(robot).unwrap().state;
+    let speed = state.motors.values().next().map_or(0.0, |m| m.speed_rad_s);
+    (speed, state.battery_soc[&0])
 }
 
 #[test]
 fn motor_spins_and_drains_battery() {
     let (speed, soc) = spin(1.0);
-    // 80% of a full 8.4 V pack into a 6 V / 310 rpm motor: ~1.1 × free speed, less load.
+    // 80% of a full 8.4 V pack into a 6 V / 310 rpm motor: ~1.1 × free speed, less friction.
     assert!(speed > 25.0 && speed < 45.0, "speed {speed} rad/s");
     assert!(soc < 1.0, "battery should drain");
 }
@@ -264,4 +271,43 @@ fn motor_spins_and_drains_battery() {
 fn empty_battery_runs_nothing() {
     let (speed, _) = spin(0.0);
     assert!(speed.abs() < 0.1, "speed {speed} rad/s");
+}
+
+#[test]
+fn range_sensor_sees_a_wall() {
+    let mut app = headless_app(0);
+    let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
+    let net = net.unwrap_or_else(|| panic!("{report}"));
+    let abs = material("abs", 1050.0, 0.4);
+    let mut mount = BodyDef::new("mount", JointDef::Fixed).at(Transform::from_xyz(0.0, 0.5, 0.0));
+    mount.geoms.push(GeomDef::new(
+        "board",
+        Shape::Box(Vec3::splat(0.02)),
+        0.01,
+        abs.clone(),
+    ));
+    let mut circuit = Circuit::new(net, Forward);
+    circuit
+        .mount_range_sensor("tof", "mount", Transform::from_xyz(0.0, 0.0, -0.01))
+        .unwrap();
+    let robot = app.world_mut().spawn((BodyTree(mount), circuit)).id();
+    // Its face 0.6 m ahead of the sensor.
+    app.world_mut().spawn((
+        StaticGeom(GeomDef::new(
+            "wall",
+            Shape::Box(Vec3::new(2.0, 2.0, 0.1)),
+            0.0,
+            abs,
+        )),
+        Transform::from_xyz(0.0, 0.5, -0.66),
+    ));
+    app.finish();
+    app.cleanup();
+    for _ in 0..30 {
+        app.update();
+    }
+    let circuit = app.world().get::<Circuit>(robot).unwrap();
+    let range = circuit.state.ranges_m.values().next().copied().flatten();
+    let range = range.expect("the wall is in range");
+    assert!((range - 0.6).abs() < 0.05, "range {range} m");
 }

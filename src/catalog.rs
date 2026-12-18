@@ -7,10 +7,12 @@ use std::path::Path;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Material {
+pub struct MaterialSpec {
     pub id: String,
     pub density_kg_m3: f32,
+    /// Sliding friction coefficient. In contact, the higher of the two surfaces' values applies.
     pub friction: f32,
+    /// Kept for reference; contacts are soft (MuJoCo), so bounce is not modelled from it.
     pub restitution: f32,
     #[serde(default)]
     pub source: String,
@@ -28,6 +30,7 @@ pub struct PartSpec {
     /// Bounding box (x, y, z).
     pub size_m: (f32, f32, f32),
     pub material: String,
+    #[serde(default)]
     pub pins: BTreeMap<String, Pin>,
     /// Voltage ranges the part needs on its supply pins, and what it draws there.
     #[serde(default)]
@@ -165,6 +168,13 @@ pub enum Model {
     },
     /// Passes signals between paired pins, translating levels.
     LevelShifter { pairs: Vec<(String, String)> },
+    /// A ball rolling freely in a housing (`material` is the housing's).
+    BallCaster {
+        ball_diameter_m: f32,
+        /// Mounting surface to ground, without spacers.
+        height_m: f32,
+        ball_material: String,
+    },
 }
 
 /// One H-bridge: `in1`/`in2` pick direction, `pwm` sets duty, `out` goes to the motor.
@@ -179,7 +189,7 @@ pub struct DriverChannel {
 #[derive(Clone, Debug, Default)]
 pub struct PartCatalog {
     pub parts: BTreeMap<String, PartSpec>,
-    pub materials: BTreeMap<String, Material>,
+    pub materials: BTreeMap<String, MaterialSpec>,
 }
 
 #[derive(Debug)]
@@ -213,7 +223,7 @@ impl PartCatalog {
 
     /// A RON list of materials.
     pub fn add_materials_ron(&mut self, source: &str, text: &str) -> Result<(), CatalogError> {
-        let materials: Vec<Material> = parse(source, text)?;
+        let materials: Vec<MaterialSpec> = parse(source, text)?;
         for material in materials {
             if self.materials.contains_key(&material.id) {
                 return Err(CatalogError::Duplicate(material.id));

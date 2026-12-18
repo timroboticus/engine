@@ -1,11 +1,10 @@
-use avian3d::prelude::*;
 use bevy::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::catalog::Material;
+use crate::catalog::MaterialSpec;
+use crate::scene::{GeomDef, Shape, StaticGeom};
 use crate::sim::SimSeed;
-use crate::visual::{ShapeVisual, VisualShape};
 
 #[derive(Clone, Debug)]
 pub struct ArenaConfig {
@@ -18,9 +17,9 @@ pub struct ArenaConfig {
     pub obstacle_max_size: f32,
     /// Radius around the origin kept free of obstacles, so robots can spawn there.
     pub spawn_clearance: f32,
-    /// Friction and restitution of the floor, and of walls and obstacles. Avian defaults if `None`.
-    pub floor_material: Option<Material>,
-    pub obstacle_material: Option<Material>,
+    /// Friction of the floor, and of walls and obstacles. Defaults (0.9 and 0.5) if `None`.
+    pub floor_material: Option<MaterialSpec>,
+    pub obstacle_material: Option<MaterialSpec>,
 }
 
 impl Default for ArenaConfig {
@@ -121,7 +120,7 @@ impl ArenaLayout {
     }
 }
 
-/// Spawns a floor, walls and obstacles generated from [`SimSeed`] as static colliders.
+/// Spawns a floor, walls and obstacles generated from [`SimSeed`] as static geoms.
 #[derive(Default)]
 pub struct ArenaPlugin {
     pub config: ArenaConfig,
@@ -141,31 +140,33 @@ impl Plugin for ArenaPlugin {
     }
 }
 
-/// Friction and restitution components for a material.
-pub fn surface(material: &Material) -> (Friction, Restitution) {
-    (
-        Friction::new(material.friction),
-        Restitution::new(material.restitution),
-    )
+fn default_material(id: &str, friction: f32) -> MaterialSpec {
+    MaterialSpec {
+        id: id.into(),
+        density_kg_m3: 1000.0,
+        friction,
+        restitution: 0.0,
+        source: String::new(),
+    }
 }
 
 fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout, config: &ArenaConfig) {
     let floor = Vec3::new(layout.size + 2.0, 0.2, layout.size + 2.0);
-    let floor_surface = config
+    let floor_material = config
         .floor_material
-        .as_ref()
-        .map_or((Friction::new(0.9), Restitution::default()), surface);
-    let obstacle_surface = config
+        .clone()
+        .unwrap_or_else(|| default_material("floor", 0.9));
+    let obstacle_material = config
         .obstacle_material
-        .as_ref()
-        .map_or((Friction::default(), Restitution::default()), surface);
+        .clone()
+        .unwrap_or_else(|| default_material("obstacle", 0.5));
     commands.spawn((
         Name::new("floor"),
-        RigidBody::Static,
-        Collider::cuboid(floor.x, floor.y, floor.z),
-        floor_surface,
+        StaticGeom(
+            GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)
+                .colored(Color::srgb(0.35, 0.37, 0.33)),
+        ),
         Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
-        ShapeVisual::new(VisualShape::Cuboid(floor), Color::srgb(0.35, 0.37, 0.33)),
     ));
     let blocks = layout
         .walls
@@ -180,12 +181,12 @@ fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout, config: &ArenaConf
     for (name, block, color) in blocks {
         commands.spawn((
             Name::new(name),
-            RigidBody::Static,
-            Collider::cuboid(block.size.x, block.size.y, block.size.z),
-            obstacle_surface,
+            StaticGeom(
+                GeomDef::new(name, Shape::Box(block.size), 0.0, obstacle_material.clone())
+                    .colored(color),
+            ),
             Transform::from_translation(block.center)
                 .with_rotation(Quat::from_rotation_y(block.yaw)),
-            ShapeVisual::new(VisualShape::Cuboid(block.size), color),
         ));
     }
 }

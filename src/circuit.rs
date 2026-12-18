@@ -1,18 +1,19 @@
 //! Runs a validated [`Netlist`] on a physical body: power flow, sensors, motors and the
 //! controller program on the microcontroller.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::TAU;
 
-use avian3d::prelude::*;
 use bevy::prelude::*;
+use mujoco_rs::prelude::*;
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 
 use crate::assembly::{InputSource, Netlist, PinId};
 use crate::catalog::{Model, Pin, PowerSource, interpolate};
-use crate::wheel::{Wheels, apply_wheel_forces, step_wheels};
+use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
+use crate::sim::{Data, JointExtras, ModelIds};
 
 /// The program running on a robot's microcontroller.
 pub trait Controller: Send + Sync + 'static {
@@ -101,18 +102,29 @@ impl DcMotorParams {
 
 struct MotorMount {
     part: usize,
-    shaft: Shaft,
-    angle: f32,
+    /// The body whose hinge joint the motor drives (relative to its parent).
+    body: String,
 }
 
-enum Shaft {
-    /// A separate body on a joint, spinning about `axis` (chassis frame).
-    Body { wheel: Entity, axis: Vec3 },
-    /// An entry of the chassis' [`Wheels`].
-    Wheel(usize),
+struct SensorMount {
+    part: usize,
+    body: String,
+    local: Transform,
 }
 
-/// A robot's electronics. Put it on the chassis body.
+/// Model ids of the mounts, resolved when the scene compiles.
+#[derive(Default)]
+struct Links {
+    /// Per motor: actuator, qpos address, dof address.
+    motors: Vec<Option<(usize, usize, usize)>>,
+    range_bodies: Vec<Option<usize>>,
+    /// Per IMU: accelerometer and gyro sensor addresses.
+    imus: Vec<Option<(usize, usize)>>,
+    own_bodies: HashSet<usize>,
+}
+
+/// A robot's electronics. Put it on the root entity of the robot's
+/// [`BodyTree`](crate::scene::BodyTree); mounts name bodies of that tree.
 #[derive(Component)]
 pub struct Circuit {
     pub netlist: Netlist,
@@ -120,17 +132,16 @@ pub struct Circuit {
     /// Levels the controller writes to its pins (0..1).
     pub outputs: BTreeMap<String, f32>,
     controller: Box<dyn Controller>,
-    range_mounts: Vec<(usize, Transform)>,
-    imu_mounts: Vec<(usize, Transform)>,
+    range_mounts: Vec<SensorMount>,
+    imu_mounts: Vec<SensorMount>,
     motors: Vec<MotorMount>,
+    /// Encoder part, motor mount index, shaft angle at the last count.
     encoders: Vec<(usize, usize, f32)>,
-    bodies: Vec<Entity>,
     next_sample_s: HashMap<usize, f32>,
     next_tick_s: f32,
     last_tick_s: f32,
     controller_was_on: bool,
-    prev_velocity: Option<Vec3>,
-    pending_torques: Vec<(Entity, Vec3)>,
+    links: Links,
 }
 
 impl Circuit {
@@ -153,13 +164,11 @@ impl Circuit {
             imu_mounts: Vec::new(),
             motors: Vec::new(),
             encoders: Vec::new(),
-            bodies: Vec::new(),
             next_sample_s: HashMap::new(),
             next_tick_s: 0.0,
             last_tick_s: 0.0,
             controller_was_on: false,
-            prev_velocity: None,
-            pending_torques: Vec::new(),
+            links: Links::default(),
         }
     }
 
@@ -171,41 +180,39 @@ impl Circuit {
         }
     }
 
-    /// Places a range sensor relative to the chassis; it looks along its local −Z.
-    pub fn mount_range_sensor(&mut self, name: &str, local: Transform) -> Result<(), String> {
+    /// Places a range sensor on `body` at `local`; it looks along its local −Z.
+    pub fn mount_range_sensor(
+        &mut self,
+        name: &str,
+        body: &str,
+        local: Transform,
+    ) -> Result<(), String> {
         let part = self.part_with(name, |m| matches!(m, Model::RangeSensor { .. }))?;
-        self.range_mounts.push((part, local));
-        Ok(())
-    }
-
-    pub fn mount_imu(&mut self, name: &str, local: Transform) -> Result<(), String> {
-        let part = self.part_with(name, |m| matches!(m, Model::Imu { .. }))?;
-        self.imu_mounts.push((part, local));
-        Ok(())
-    }
-
-    /// Couples a motor's output shaft to `wheel`, spinning about `axis` (chassis frame).
-    pub fn mount_motor(&mut self, name: &str, wheel: Entity, axis: Vec3) -> Result<(), String> {
-        let part = self.part_with(name, |m| matches!(m, Model::DcMotor { .. }))?;
-        self.motors.push(MotorMount {
+        self.range_mounts.push(SensorMount {
             part,
-            shaft: Shaft::Body {
-                wheel,
-                axis: axis.normalize(),
-            },
-            angle: 0.0,
+            body: body.into(),
+            local,
         });
-        self.bodies.push(wheel);
         Ok(())
     }
 
-    /// Couples a motor's output shaft to wheel `index` of the chassis' [`Wheels`].
-    pub fn mount_motor_on_wheel(&mut self, name: &str, index: usize) -> Result<(), String> {
+    pub fn mount_imu(&mut self, name: &str, body: &str, local: Transform) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::Imu { .. }))?;
+        self.imu_mounts.push(SensorMount {
+            part,
+            body: body.into(),
+            local,
+        });
+        Ok(())
+    }
+
+    /// Couples a motor's output shaft to the hinge joint of `body` (its housing sits on the
+    /// parent). Its rotor inertia (× gear ratio²) and friction are added to the joint.
+    pub fn mount_motor(&mut self, name: &str, body: &str) -> Result<(), String> {
         let part = self.part_with(name, |m| matches!(m, Model::DcMotor { .. }))?;
         self.motors.push(MotorMount {
             part,
-            shaft: Shaft::Wheel(index),
-            angle: 0.0,
+            body: body.into(),
         });
         Ok(())
     }
@@ -223,9 +230,99 @@ impl Circuit {
         Ok(())
     }
 
-    /// Other bodies of the same robot, ignored by its range sensors.
-    pub fn add_body(&mut self, body: Entity) {
-        self.bodies.push(body);
+    pub(crate) fn joint_extras(&self) -> JointExtras {
+        self.motors
+            .iter()
+            .filter_map(|m| {
+                let p = DcMotorParams::from_model(&self.netlist.parts[m.part].1.model)?;
+                Some((
+                    m.body.clone(),
+                    (p.reflected_inertia_kg_m2, p.friction_torque_nm),
+                ))
+            })
+            .collect()
+    }
+
+    fn name(&self, part: usize) -> &str {
+        &self.netlist.parts[part].0
+    }
+
+    pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
+        for m in &self.motors {
+            spec.add_actuator()
+                .with_name(&format!("{prefix}{}", self.name(m.part)))
+                .with_trntype(MjtTrn::mjTRN_JOINT)
+                .with_target(&format!("{prefix}{}", m.body));
+        }
+        for imu in &self.imu_mounts {
+            let site = format!("{prefix}{}", self.name(imu.part));
+            let Some(body) = spec.body_mut(&format!("{prefix}{}", imu.body)) else {
+                continue;
+            };
+            body.add_site()
+                .with_name(&site)
+                .with_pos(vec_to_mj(imu.local.translation))
+                .with_quat(quat_to_mj(imu.local.rotation));
+            spec.add_sensor()
+                .with_name(&format!("{site} accel"))
+                .with_type(MjtSensor::mjSENS_ACCELEROMETER)
+                .with_objtype(MjtObjBase::mjOBJ_SITE)
+                .with_objname(&site);
+            spec.add_sensor()
+                .with_name(&format!("{site} gyro"))
+                .with_type(MjtSensor::mjSENS_GYRO)
+                .with_objtype(MjtObjBase::mjOBJ_SITE)
+                .with_objname(&site);
+        }
+    }
+
+    pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>) {
+        let model = ids.model;
+        let motors: Vec<_> = self
+            .motors
+            .iter()
+            .map(|m| {
+                let joint = ids.joint_of(&m.body)?;
+                let actuator = ids.actuator(self.name(m.part))?;
+                Some((
+                    actuator,
+                    model.jnt_qposadr()[joint] as usize,
+                    model.jnt_dofadr()[joint] as usize,
+                ))
+            })
+            .collect();
+        for (m, link) in self.motors.iter().zip(&motors) {
+            if link.is_none() {
+                warn!(
+                    "motor `{}`: body `{}` has no hinge joint",
+                    self.name(m.part),
+                    m.body
+                );
+            }
+        }
+        let sensor_adr = |name: String| ids.sensor(&name).map(|s| model.sensor_adr()[s] as usize);
+        let imus = self
+            .imu_mounts
+            .iter()
+            .map(|imu| {
+                let site = self.name(imu.part).to_string();
+                Some((
+                    sensor_adr(format!("{site} accel"))?,
+                    sensor_adr(format!("{site} gyro"))?,
+                ))
+            })
+            .collect();
+        let range_bodies = self
+            .range_mounts
+            .iter()
+            .map(|r| ids.body(&r.body))
+            .collect();
+        self.links = Links {
+            motors,
+            range_bodies,
+            imus,
+            own_bodies,
+        };
     }
 
     pub fn set_battery_soc(&mut self, part: &str, soc: f32) {
@@ -415,26 +512,6 @@ impl Circuit {
 #[derive(Resource)]
 pub struct SimRng(pub ChaCha8Rng);
 
-pub(crate) struct CircuitPlugin;
-
-impl Plugin for CircuitPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(
-            FixedUpdate,
-            (
-                sense,
-                control,
-                drive_motors,
-                step_wheels,
-                apply_torques,
-                apply_wheel_forces,
-                power,
-            )
-                .chain(),
-        );
-    }
-}
-
 /// Microcontroller view of the robot: what the program can read and write.
 pub struct McuIo<'a> {
     pub time_s: f32,
@@ -483,32 +560,35 @@ impl McuIo<'_> {
     }
 }
 
-type ChassisQuery<'a> = (
-    Entity,
-    &'a mut Circuit,
-    &'a Position,
-    &'a Rotation,
-    &'a LinearVelocity,
-    &'a AngularVelocity,
-);
+impl Circuit {
+    /// Sensors, the controller and motor torques, before a physics step.
+    pub(crate) fn before_step(
+        &mut self,
+        data: &mut Data,
+        radio: Option<Radio>,
+        rng: &mut ChaCha8Rng,
+    ) {
+        self.sense(data, rng);
+        self.control(radio.unwrap_or_default());
+        self.drive_motors(data);
+    }
 
-fn sense(
-    time: Res<Time>,
-    spatial: SpatialQuery,
-    colliders: Query<&ColliderOf>,
-    mut rng: ResMut<SimRng>,
-    gravity: Res<Gravity>,
-    mut circuits: Query<ChassisQuery>,
-) {
-    let dt = time.delta_secs();
-    for (entity, mut circuit, position, rotation, velocity, angular) in &mut circuits {
-        let circuit = &mut *circuit;
-        let now = circuit.state.time_s;
-        let mut own = circuit.bodies.clone();
-        own.push(entity);
-        let not_own = |e: Entity| colliders.get(e).is_ok_and(|c| !own.contains(&c.body));
+    /// Encoders and the power net, after a physics step of `dt`.
+    pub(crate) fn after_step(&mut self, data: &Data, dt: f32) {
+        self.state.time_s += dt;
+        self.count_encoders(data);
+        self.solve_power(dt);
+    }
 
-        for (part, local) in circuit.range_mounts.clone() {
+    fn body_pose(data: &Data, body: usize) -> Transform {
+        Transform::from_translation(vec_from_mj(&data.xpos()[body]))
+            .with_rotation(quat_from_mj(&data.xquat()[body]))
+    }
+
+    fn sense(&mut self, data: &mut Data, rng: &mut ChaCha8Rng) {
+        let now = self.state.time_s;
+        for k in 0..self.range_mounts.len() {
+            let (part, local) = (self.range_mounts[k].part, self.range_mounts[k].local);
             let Model::RangeSensor {
                 min_range_m,
                 max_range_m,
@@ -517,59 +597,55 @@ fn sense(
                 noise_fraction,
                 resolution_m,
                 ..
-            } = circuit.netlist.parts[part].1.model
+            } = self.netlist.parts[part].1.model
             else {
                 continue;
             };
-            if !due(&mut circuit.next_sample_s, part, now, rate_hz) {
+            if !due(&mut self.next_sample_s, part, now, rate_hz) {
                 continue;
             }
-            if !circuit.state.powered[part] {
-                circuit.state.ranges_m.insert(part, None);
-                circuit.state.rays.remove(&part);
+            let Some(Some(body)) = self.links.range_bodies.get(k).copied() else {
+                continue;
+            };
+            if !self.state.powered[part] {
+                self.state.ranges_m.insert(part, None);
+                self.state.rays.remove(&part);
                 continue;
             }
-            let origin = position.0 + rotation.0 * local.translation;
-            let facing = rotation.0 * local.rotation;
+            let pose = Self::body_pose(data, body) * local;
             let half = (fov_deg / 2.0).to_radians();
             let mut nearest: Option<f32> = None;
             let mut rays = Vec::new();
             for (yaw, pitch) in cone_offsets(half) {
-                let dir = facing * Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0) * Vec3::NEG_Z;
-                let Ok(dir) = Dir3::new(dir) else { continue };
-                let hit = spatial.cast_ray_predicate(
-                    origin,
+                let dir =
+                    pose.rotation * Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0) * Vec3::NEG_Z;
+                let distance = cast(
+                    data,
+                    pose.translation,
                     dir,
                     max_range_m,
-                    true,
-                    &SpatialQueryFilter::default(),
-                    &not_own,
+                    &self.links.own_bodies,
                 );
-                let distance = hit.map(|h| h.distance);
                 rays.push((
-                    origin,
-                    origin + dir * distance.unwrap_or(max_range_m),
-                    hit.is_some(),
+                    pose.translation,
+                    pose.translation + dir * distance.unwrap_or(max_range_m),
+                    distance.is_some(),
                 ));
                 if let Some(d) = distance {
                     nearest = Some(nearest.map_or(d, |n: f32| n.min(d)));
                 }
             }
             let reading = nearest.map(|d| {
-                let noise: f32 = rng.0.sample(StandardNormal);
+                let noise: f32 = rng.sample(StandardNormal);
                 let noisy = d * (1.0 + noise_fraction * noise);
                 ((noisy / resolution_m).round() * resolution_m).clamp(min_range_m, max_range_m)
             });
-            circuit.state.ranges_m.insert(part, reading);
-            circuit.state.rays.insert(part, rays);
+            self.state.ranges_m.insert(part, reading);
+            self.state.rays.insert(part, rays);
         }
 
-        let accel_world = circuit
-            .prev_velocity
-            .map_or(Vec3::ZERO, |prev| (velocity.0 - prev) / dt.max(1e-6))
-            - gravity.0;
-        circuit.prev_velocity = Some(velocity.0);
-        for (part, local) in circuit.imu_mounts.clone() {
+        for k in 0..self.imu_mounts.len() {
+            let part = self.imu_mounts[k].part;
             let Model::Imu {
                 rate_hz,
                 accel_range_g,
@@ -577,35 +653,40 @@ fn sense(
                 accel_noise_g_per_sqrt_hz,
                 gyro_noise_dps_per_sqrt_hz,
                 ..
-            } = circuit.netlist.parts[part].1.model
+            } = self.netlist.parts[part].1.model
             else {
                 continue;
             };
-            if !due(&mut circuit.next_sample_s, part, now, rate_hz) || !circuit.state.powered[part]
-            {
+            let Some(Some((accel_adr, gyro_adr))) = self.links.imus.get(k).copied() else {
+                continue;
+            };
+            if !due(&mut self.next_sample_s, part, now, rate_hz) || !self.state.powered[part] {
                 continue;
             }
-            let to_sensor = (rotation.0 * local.rotation).inverse();
+            let read = |adr: usize| {
+                let s = &data.sensordata()[adr..adr + 3];
+                vec_from_mj(&[s[0], s[1], s[2]])
+            };
+            // Noise density × sqrt(bandwidth), with the bandwidth at half the output rate.
             let bandwidth = (rate_hz / 2.0).sqrt();
             let mut noise = || {
                 Vec3::new(
-                    rng.0.sample(StandardNormal),
-                    rng.0.sample(StandardNormal),
-                    rng.0.sample(StandardNormal),
+                    rng.sample(StandardNormal),
+                    rng.sample(StandardNormal),
+                    rng.sample(StandardNormal),
                 )
             };
             let g = 9.81;
-            let accel = (to_sensor * accel_world
-                + noise() * accel_noise_g_per_sqrt_hz * g * bandwidth)
+            let accel = (read(accel_adr) + noise() * accel_noise_g_per_sqrt_hz * g * bandwidth)
                 .clamp(
                     Vec3::splat(-accel_range_g * g),
                     Vec3::splat(accel_range_g * g),
                 );
             let gyro_limit = gyro_range_dps.to_radians();
-            let gyro = (to_sensor * angular.0
+            let gyro = (read(gyro_adr)
                 + noise() * gyro_noise_dps_per_sqrt_hz.to_radians() * bandwidth)
                 .clamp(Vec3::splat(-gyro_limit), Vec3::splat(gyro_limit));
-            circuit.state.imus.insert(
+            self.state.imus.insert(
                 part,
                 ImuReading {
                     accel_mps2: accel,
@@ -613,10 +694,112 @@ fn sense(
                 },
             );
         }
+    }
 
-        for (part, mount, last_angle) in circuit.encoders.iter_mut() {
-            let angle = circuit.motors[*mount].angle;
-            if circuit.state.powered[*part] {
+    fn control(&mut self, radio: Radio) {
+        let Some(mcu) = self.netlist.controller else {
+            return;
+        };
+        if !self.state.powered[mcu] {
+            self.outputs.clear();
+            self.controller_was_on = false;
+            return;
+        }
+        let now = self.state.time_s;
+        if !self.controller_was_on {
+            self.controller.reset();
+            self.controller_was_on = true;
+            self.next_tick_s = now;
+            self.last_tick_s = now;
+        }
+        if now + 1e-6 < self.next_tick_s {
+            return;
+        }
+        let Model::Microcontroller { loop_rate_hz, .. } = self.netlist.parts[mcu].1.model else {
+            return;
+        };
+        self.next_tick_s = (self.next_tick_s + 1.0 / loop_rate_hz).max(now);
+        let mut io = McuIo {
+            time_s: now,
+            dt_s: now - self.last_tick_s,
+            netlist: &self.netlist,
+            state: &self.state,
+            outputs: &mut self.outputs,
+            radio,
+        };
+        self.controller.tick(&mut io);
+        self.last_tick_s = now;
+    }
+
+    fn drive_motors(&mut self, data: &mut Data) {
+        for m in 0..self.motors.len() {
+            let part = self.motors[m].part;
+            let Some(Some((actuator, _, dof))) = self.links.motors.get(m).copied() else {
+                continue;
+            };
+            let speed = data.qvel()[dof] as f32;
+            let Some(params) = DcMotorParams::from_model(&self.netlist.parts[part].1.model) else {
+                continue;
+            };
+            let Some(&(driver, channel)) = self.netlist.motor_channel.get(&part) else {
+                continue;
+            };
+            let Model::MotorDriver {
+                motor_supply,
+                channels,
+                standby,
+                peak_current_a,
+                ..
+            } = self.netlist.parts[driver].1.model.clone()
+            else {
+                continue;
+            };
+            let ch = &channels[channel];
+            let input = |pin: &str| {
+                self.input_high(self.netlist.driver_inputs.get(&(driver, pin.to_string())))
+            };
+            let enabled =
+                self.state.powered[driver] && standby.as_ref().is_none_or(|s| input(s) > 0.5);
+            let (in1, in2, duty) = (input(&ch.in1) > 0.5, input(&ch.in2) > 0.5, input(&ch.pwm));
+            let supply = self.voltage(&(driver, motor_supply));
+            // TB6612-style truth table: one input high drives, both high brakes, both low coasts.
+            let voltage = match (enabled, in1, in2) {
+                (true, true, false) => Some(duty * supply),
+                (true, false, true) => Some(-duty * supply),
+                (true, true, true) => Some(0.0),
+                _ => None,
+            };
+            let current = voltage.map_or(0.0, |v| {
+                ((v - params.back_emf_constant * speed) / params.resistance_ohm)
+                    .clamp(-peak_current_a, peak_current_a)
+            });
+            // Gearbox and brush friction is the joint's frictionloss (see `joint_extras`).
+            let torque = params.torque_constant * current;
+            let supply_current = match voltage {
+                Some(v) if v != 0.0 => (duty * current * v.signum()).max(0.0),
+                _ => 0.0,
+            };
+            self.state.motors.insert(
+                part,
+                MotorState {
+                    voltage_v: voltage.unwrap_or(0.0),
+                    current_a: current,
+                    torque_nm: torque,
+                    speed_rad_s: speed,
+                    supply_current_a: supply_current,
+                },
+            );
+            data.ctrl_mut()[actuator] = torque as f64;
+        }
+    }
+
+    fn count_encoders(&mut self, data: &Data) {
+        for (part, mount, last_angle) in self.encoders.iter_mut() {
+            let Some(Some((_, qpos, _))) = self.links.motors.get(*mount).copied() else {
+                continue;
+            };
+            let angle = data.qpos()[qpos] as f32;
+            if self.state.powered[*part] {
                 let (
                     Model::Encoder {
                         counts_per_motor_rev,
@@ -624,14 +807,14 @@ fn sense(
                     },
                     Model::DcMotor { gear_ratio, .. },
                 ) = (
-                    &circuit.netlist.parts[*part].1.model,
-                    &circuit.netlist.parts[circuit.motors[*mount].part].1.model,
+                    &self.netlist.parts[*part].1.model,
+                    &self.netlist.parts[self.motors[*mount].part].1.model,
                 )
                 else {
                     continue;
                 };
                 let counts_per_rad = counts_per_motor_rev * gear_ratio / TAU;
-                let total = circuit.state.encoder_counts.entry(*part).or_insert(0);
+                let total = self.state.encoder_counts.entry(*part).or_insert(0);
                 let before = (*last_angle * counts_per_rad).floor() as i64;
                 let after = (angle * counts_per_rad).floor() as i64;
                 *total += after - before;
@@ -639,6 +822,26 @@ fn sense(
             *last_angle = angle;
         }
     }
+}
+
+/// Distance along a ray to the first geom not in `own` bodies, within `max`.
+fn cast(data: &mut Data, origin: Vec3, dir: Vec3, max: f32, own: &HashSet<usize>) -> Option<f32> {
+    let mut travelled = 0.0;
+    for _ in 0..8 {
+        let from = origin + dir * travelled;
+        let (geom, distance) = data.ray(&vec_to_mj(from), &vec_to_mj(dir), None, true, None, None);
+        let geom = geom?;
+        let reach = travelled + distance as f32;
+        if reach > max {
+            return None;
+        }
+        let body = data.model().geom_bodyid()[geom] as usize;
+        if !own.contains(&body) {
+            return Some(reach);
+        }
+        travelled = reach + 1e-4;
+    }
+    None
 }
 
 fn due(next: &mut HashMap<usize, f32>, part: usize, now: f32, rate_hz: f32) -> bool {
@@ -660,165 +863,4 @@ fn cone_offsets(half_angle: f32) -> Vec<(f32, f32)> {
         }
     }
     offsets
-}
-
-fn control(time: Res<Time>, mut circuits: Query<(&mut Circuit, Option<&Radio>)>) {
-    let dt = time.delta_secs();
-    for (mut circuit, radio) in &mut circuits {
-        let circuit = &mut *circuit;
-        circuit.state.time_s += dt;
-        let Some(mcu) = circuit.netlist.controller else {
-            continue;
-        };
-        if !circuit.state.powered[mcu] {
-            circuit.outputs.clear();
-            circuit.controller_was_on = false;
-            continue;
-        }
-        let now = circuit.state.time_s;
-        if !circuit.controller_was_on {
-            circuit.controller.reset();
-            circuit.controller_was_on = true;
-            circuit.next_tick_s = now;
-            circuit.last_tick_s = now;
-        }
-        if now + 1e-6 < circuit.next_tick_s {
-            continue;
-        }
-        let Model::Microcontroller { loop_rate_hz, .. } = circuit.netlist.parts[mcu].1.model else {
-            continue;
-        };
-        circuit.next_tick_s = (circuit.next_tick_s + 1.0 / loop_rate_hz).max(now);
-        let mut io = McuIo {
-            time_s: now,
-            dt_s: now - circuit.last_tick_s,
-            netlist: &circuit.netlist,
-            state: &circuit.state,
-            outputs: &mut circuit.outputs,
-            radio: radio.copied().unwrap_or_default(),
-        };
-        circuit.controller.tick(&mut io);
-        circuit.last_tick_s = now;
-    }
-}
-
-fn drive_motors(
-    time: Res<Time>,
-    mut circuits: Query<(
-        Entity,
-        &mut Circuit,
-        &Rotation,
-        &AngularVelocity,
-        Option<&mut Wheels>,
-    )>,
-    wheel_bodies: Query<&AngularVelocity, Without<Circuit>>,
-) {
-    let dt = time.delta_secs();
-    for (chassis, mut circuit, rotation, chassis_spin, mut sim_wheels) in &mut circuits {
-        let circuit = &mut *circuit;
-        circuit.pending_torques.clear();
-        for m in 0..circuit.motors.len() {
-            let part = circuit.motors[m].part;
-            let speed = match &circuit.motors[m].shaft {
-                Shaft::Body { wheel, axis } => {
-                    let Ok(wheel_spin) = wheel_bodies.get(*wheel) else {
-                        continue;
-                    };
-                    (wheel_spin.0 - chassis_spin.0).dot(rotation.0 * *axis)
-                }
-                Shaft::Wheel(i) => match sim_wheels.as_ref().and_then(|w| w.wheels.get(*i)) {
-                    Some(wheel) => wheel.spin_rad_s,
-                    None => continue,
-                },
-            };
-            circuit.motors[m].angle += speed * dt;
-            let Some(params) = DcMotorParams::from_model(&circuit.netlist.parts[part].1.model)
-            else {
-                continue;
-            };
-            let Some(&(driver, channel)) = circuit.netlist.motor_channel.get(&part) else {
-                continue;
-            };
-            let Model::MotorDriver {
-                motor_supply,
-                channels,
-                standby,
-                peak_current_a,
-                ..
-            } = circuit.netlist.parts[driver].1.model.clone()
-            else {
-                continue;
-            };
-            let ch = &channels[channel];
-            let input = |pin: &str| {
-                circuit.input_high(
-                    circuit
-                        .netlist
-                        .driver_inputs
-                        .get(&(driver, pin.to_string())),
-                )
-            };
-            let enabled =
-                circuit.state.powered[driver] && standby.as_ref().is_none_or(|s| input(s) > 0.5);
-            let (in1, in2, duty) = (input(&ch.in1) > 0.5, input(&ch.in2) > 0.5, input(&ch.pwm));
-            let supply = circuit.voltage(&(driver, motor_supply));
-            // TB6612-style truth table: one input high drives, both high brakes, both low coasts.
-            let voltage = match (enabled, in1, in2) {
-                (true, true, false) => Some(duty * supply),
-                (true, false, true) => Some(-duty * supply),
-                (true, true, true) => Some(0.0),
-                _ => None,
-            };
-            let current = voltage.map_or(0.0, |v| {
-                ((v - params.back_emf_constant * speed) / params.resistance_ohm)
-                    .clamp(-peak_current_a, peak_current_a)
-            });
-            let torque =
-                params.torque_constant * current - params.friction_torque_nm * (speed / 0.5).tanh();
-            let supply_current = match voltage {
-                Some(v) if v != 0.0 => (duty * current * v.signum()).max(0.0),
-                _ => 0.0,
-            };
-            circuit.state.motors.insert(
-                part,
-                MotorState {
-                    voltage_v: voltage.unwrap_or(0.0),
-                    current_a: current,
-                    torque_nm: torque,
-                    speed_rad_s: speed,
-                    supply_current_a: supply_current,
-                },
-            );
-            match &circuit.motors[m].shaft {
-                Shaft::Body { wheel, axis } => {
-                    let axis = rotation.0 * *axis;
-                    let wheel = *wheel;
-                    circuit.pending_torques.push((wheel, axis * torque));
-                    circuit.pending_torques.push((chassis, -axis * torque));
-                }
-                Shaft::Wheel(i) => {
-                    if let Some(w) = sim_wheels.as_mut().and_then(|w| w.wheels.get_mut(*i)) {
-                        w.drive_torque_nm += torque;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_torques(mut circuits: Query<&mut Circuit>, mut forces: Query<Forces>) {
-    for mut circuit in &mut circuits {
-        for (body, torque) in circuit.pending_torques.drain(..) {
-            if let Ok(mut f) = forces.get_mut(body) {
-                f.apply_torque(torque);
-            }
-        }
-    }
-}
-
-fn power(time: Res<Time>, mut circuits: Query<&mut Circuit>) {
-    let dt = time.delta_secs();
-    for mut circuit in &mut circuits {
-        circuit.solve_power(dt);
-    }
 }

@@ -2,7 +2,6 @@ use bevy::prelude::*;
 
 use crate::catalog::Model;
 use crate::circuit::Circuit;
-use crate::wheel::Wheels;
 
 #[derive(Clone, Copy, Debug)]
 pub enum VisualShape {
@@ -57,13 +56,7 @@ impl Plugin for ViewerPlugin {
             .add_systems(Startup, setup_scene)
             .add_systems(
                 Update,
-                (
-                    add_meshes,
-                    follow_target,
-                    draw_sensor_rays,
-                    update_hud,
-                    spin_wheel_visuals,
-                ),
+                (add_meshes, follow_target, draw_sensor_rays, update_hud),
             );
     }
 }
@@ -204,29 +197,4 @@ fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut
         lines.push(format!("{power} {name:<12} {detail}"));
     }
     text.0 = lines.join("\n");
-}
-
-/// On a child of a body with [`Wheels`]: placed at wheel `index` and turned with it. The child's
-/// own children (tire, spokes) are modelled with the spin axis along local Y.
-#[derive(Component, Clone, Copy, Debug)]
-pub struct WheelVisual {
-    pub index: usize,
-}
-
-fn spin_wheel_visuals(
-    bodies: Query<&Wheels>,
-    mut visuals: Query<(&WheelVisual, &ChildOf, &mut Transform)>,
-) {
-    for (visual, child_of, mut transform) in &mut visuals {
-        let Some(wheel) = bodies
-            .get(child_of.parent())
-            .ok()
-            .and_then(|w| w.wheels.get(visual.index))
-        else {
-            continue;
-        };
-        let upright = Quat::from_rotation_arc(Vec3::Y, wheel.axis);
-        *transform = Transform::from_translation(wheel.center)
-            .with_rotation(Quat::from_axis_angle(wheel.axis, wheel.angle_rad) * upright);
-    }
 }

@@ -1,7 +1,7 @@
 # engine
 
-Simulation core for the robots platform: Bevy + avian3d physics, generated arenas, a schema for
-real-world parts, wiring validation, power/sensor/motor models, a microcontroller program host and
+Simulation core for the robots platform: [MuJoCo](https://mujoco.org) rigid-body physics driven
+from Bevy, generated arenas, a schema for real-world parts, wiring validation, power/sensor/motor models, a microcontroller program host and
 visuals. It is generic: nothing here knows about specific robots (`framework`) or specific parts
 (`parts`, or your own catalog).
 
@@ -9,23 +9,47 @@ visuals. It is generic: nothing here knows about specific robots (`framework`) o
 
 Everything other modules and users may rely on. If it's not listed here, it's internal.
 
-- `engine::avian3d`: re-exported physics. Use it instead of depending on avian yourself.
+- `engine::mujoco_rs`: re-exported MuJoCo bindings, for reading the compiled model
+  (`Physics::model`). Scenes are built with `scene`, not with MuJoCo directly.
 - `engine::bevy`: re-exported Bevy. Bevy's derive macros (`#[derive(Component)]`, ...) need a
   crate named `bevy` in *your* `Cargo.toml`, so also add `bevy = "0.20.1"` (Cargo unifies them).
 - `prelude::*` brings in everything below.
 
 ### Simulation (`sim`)
-- `SimPlugin { seed }`: avian3d physics on a fixed 60 Hz step (`TIMESTEP_HZ`) with `SUBSTEPS`
-  XPBD substeps, gravity −9.81 Y,
-  transform interpolation, motors. Inserts `SimSeed`.
-- `headless_app(seed) -> App`: no window/renderer; each `update()` is one physics step.
+- `SimPlugin { seed }`: MuJoCo physics (implicit-fast integrator, elliptic friction cones,
+  gravity −9.81 Y) at `PHYSICS_HZ` (960 Hz), advanced 16 steps per fixed 60 Hz update
+  (`TIMESTEP_HZ`). Circuits run inside each physics step. Inserts `SimSeed` and `Physics`.
+- `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
+  `model()`; set `physics_hz` before the first update to change the rate.
+- `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
+- Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
+  statically.
+
+### Scene (`scene`)
+What is simulated, in the Bevy frame:
+- `BodyDef { name, pose, joint, geoms, children }`: a rigid body; `pose` is relative to its parent
+  (for a root: its world pose at spawn). `find(name)`, `total_mass()`.
+- `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
+  frictionloss }`, `Ball { damping }`. Contacts between a body and its parent are ignored.
+- `GeomDef { name, shape, pose, mass_kg, material, color, collides }`; `GeomDef::new(name, shape,
+  mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
+  `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y. A body's
+  mass and inertia come from its geoms.
+- `BodyTree(BodyDef)`: spawn it to simulate the tree. The entity is the root body; on compile it
+  gets `TreeBodies` (body name → entity). Every body entity has a `SimBody { tree, name }`, a
+  `Transform` that follows the simulation, and children showing its geoms.
+- `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
+- Spawning trees or static geoms recompiles the world before the next step; bodies already
+  simulated keep their motion.
+- `ball_caster(name, &PartSpec, &materials, spacer_m) -> Option<BodyDef>`: a `BallCaster` part as
+  a housing welded below its mount (raised by `spacer_m` of standoffs) and a free-rolling ball.
 
 ### Arena (`arena`)
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
-  optional `floor_material` / `obstacle_material`. `surface(&material)` gives friction + restitution.
+  optional `floor_material` / `obstacle_material`.
 - `ArenaLayout::generate(seed, &config)`: deterministic layout (`walls`, `obstacles` as `Block`s).
-- `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as static colliders;
+- `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
   inserts the layout as the `Arena` resource.
 
 ### Parts catalog (`catalog`)
@@ -37,9 +61,11 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   `I2c{address, level}`, `Motor`. `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `LevelShifter`. These are the behaviours the engine simulates; a new kind of
+  `MotorDriver`, `LevelShifter`, `BallCaster`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
-- `Material { id, density_kg_m3, friction, restitution }`.
+- `MaterialSpec { id, density_kg_m3, friction, restitution }`. In a contact the higher of the two
+  frictions applies (MuJoCo). Contacts are soft, so `restitution` is kept for reference only.
+- Parts without electrical pins (casters) may omit `pins`.
 
 ### Wiring (`assembly`)
 - `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")] }`.
@@ -52,43 +78,29 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `Report`/`Issue`/`IssueSeverity`; `Report` prints one line per issue.
 
 ### Circuit (`circuit`)
-- `Circuit::new(netlist, controller)`: put it on the chassis body. Mount the physical parts with
-  `mount_range_sensor(name, local)` (looks along local −Z), `mount_imu`, `mount_motor(name, wheel,
-  axis)` (wheel on a joint), `mount_motor_on_wheel(name, index)` (an entry of the chassis'
-  `Wheels`) and `mount_encoder(name, motor)`; `add_body` for other bodies of the robot;
-  `set_battery_soc`. Public `state: CircuitState` (power, battery V/A/SoC, sensor readings, rays,
-  motor V/A/torque/speed) and `outputs` (pin levels).
-- Every fixed step: sensors sample at their rate (ray-cast cones, IMU from body motion, encoder
-  counts) with seeded noise; the controller ticks at the MCU loop rate while powered; DC motors
-  apply torque from their driver's state (V = ±duty·Vm, back-EMF, current limit) to the wheel and
-  the reverse to the chassis; then the power net is solved and batteries drain.
+- `Circuit::new(netlist, controller)`: put it on the root entity of the robot's `BodyTree`. Mount
+  the physical parts by body name: `mount_range_sensor(name, body, local)` (looks along local
+  −Z; ignores the robot's own bodies), `mount_imu(name, body, local)` (MuJoCo accelerometer and
+  gyro at that point), `mount_motor(name, body)` (drives that body's hinge; the rotor inertia ×
+  gear ratio² and the motor's friction torque are added to the joint as armature and
+  frictionloss) and `mount_encoder(name, motor)`; `set_battery_soc`. Public `state:
+  CircuitState` (power, battery V/A/SoC, sensor readings, rays, motor V/A/torque/speed) and
+  `outputs` (pin levels).
+- Every physics step: sensors sample at their rate with seeded noise, the controller ticks at the
+  MCU loop rate while powered, DC motors set their joint torque from the driver's state (V =
+  ±duty·Vm, back-EMF, current limit), then the power net is solved and batteries drain.
 - `Controller` trait: `tick(&mut self, io: &mut McuIo)`, optional `reset()` on power-up.
 - `McuIo`: `range_m(device)`, `imu(device)`, `encoder_count(device)` (only if the device is wired
   to the MCU and powered), `digital_write(pin, high)`, `pwm_write(pin, duty)`, `radio(channel)`,
   `time_s`, `dt_s`.
 - `Radio { channels }`: host input the MCU can read, like an RC receiver.
-- `DcMotorParams::from_model`: motor constants; `reflected_inertia_kg_m2` belongs on the wheel.
-
-### Wheels (`wheel`)
-- `Wheels::new(vec![Wheel::new(collider, center, axis, radius, friction, spin_inertia)])`: put it
-  on the chassis. Each wheel's `collider` is a frictionless sphere child of the chassis (it
-  carries the load); the engine simulates the wheel's spin and tire forces (slip against grip,
-  friction circle with the measured normal load, friction averaged with the ground's).
-  Use this for real, light wheels: jointed wheel bodies far lighter than the chassis are unstable.
-- Drive a wheel by adding to `drive_torque_nm` each step (motors mounted with
-  `mount_motor_on_wheel` do this); read `spin_rad_s`, `angle_rad`, `load_n`. Positive spin is
-  right-handed about `axis`.
-
-### Motors (`motor`)
-- `WheelMotor { target_speed, max_torque }`: put next to a `RevoluteJoint`; drives it at
-  `target_speed` rad/s about its hinge axis, limited to `max_torque` N·m (≤ 0 disables it).
+- `DcMotorParams::from_model`: motor constants at the output shaft.
 
 ### Visuals (`visual`)
-- `ShapeVisual { shape: VisualShape, color }`: how an entity looks. Ignored when headless.
+- `ShapeVisual { shape: VisualShape, color }`: how an entity looks. Ignored when headless. Geoms
+  get one automatically.
 - `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, lighting, chase camera,
   range-sensor rays, and a HUD with the followed robot's circuit telemetry.
-- `WheelVisual { index }`: on a child of a body with `Wheels`; placed at and turned with that
-  wheel (model its children with the spin axis along local Y).
 - `CameraTarget`: marker; the viewer camera follows this entity. Add `ChaseCamera { distance_m,
   height_m }` next to it to change how far behind and above (default 4 m and 2.5 m).
 
@@ -100,7 +112,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.3.1" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.4.0" }
 bevy = "0.20.1"
 ```
 

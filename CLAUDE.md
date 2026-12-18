@@ -1,6 +1,6 @@
 # engine (Rust module)
 
-Simulation core: Bevy 0.20 + avian3d 0.8 physics, generated arenas, parts schema, wiring
+Simulation core: Bevy 0.20 + MuJoCo 3.17 physics (mujoco-rs 7.2), generated arenas, parts schema, wiring
 validation, power/sensor/motor models, controller host, visuals.
 Lowest layer in the root `docs/architecture.md`; `framework` builds robots on top of it.
 
@@ -24,10 +24,11 @@ This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules h
 - Everything must run headless (`headless_app`); rendering only via `ShapeVisual` + `ViewerPlugin`.
 - Randomness only from `SimSeed` through a seeded RNG, so runs are reproducible.
 - Physics logic runs in `FixedUpdate`/the physics schedule, never in `Update`.
-- Before relying on a Bevy/avian API, check it in `~/.cargo/registry/src/*/avian3d-0.8.0` or
-  `bevy_*-0.20.1`: these versions are newer than most training data.
+- Before relying on a Bevy/MuJoCo API, check it in `~/.cargo/registry/src/*/mujoco-rs-7.2.1*`
+  (builder methods are macro-generated: read the examples and tests there) or `bevy_*-0.20.1`:
+  these versions are newer than most training data.
 - Headless tests: add plugins, then `app.finish(); app.cleanup();`, then `app.update()` per step.
-  Without `finish()` avian panics on missing diagnostics resources.
-- Joint stability (XPBD): keep `SUBSTEPS` ≥ 12, avoid colliders of jointed bodies overlapping,
-  and avoid large inertia ratios between jointed bodies (e.g. very light wheels on a heavy chassis).
-  Real small robots break that rule: use `Wheels` (simulated wheels on the chassis body) instead.
+- MuJoCo is Z-up; everything public is Bevy's Y-up. Convert only through `src/mj.rs`.
+- Physics must stay physical: real masses, real joints, inertia of gear trains as joint
+  `armature`, friction as `frictionloss`. No hidden supports, no fake masses, no shortcuts that
+  replace a joint; if something is unstable, fix the model or the step size.
