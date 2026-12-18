@@ -341,7 +341,7 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
         }
     }
     for geom in &def.geoms {
-        add_geom(body, &format!("{prefix}{}", geom.name), geom);
+        add_geom(body, &format!("{name}/{}", geom.name), geom);
     }
     for child in &def.children {
         add_body(body, child, prefix, extras);

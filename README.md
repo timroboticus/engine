@@ -28,11 +28,11 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 
 ### Scene (`scene`)
 What is simulated, in the Bevy frame:
-- `BodyDef { name, pose, joint, geoms, children }`: a rigid body; `pose` is relative to its parent
+- `BodyDef { name, pose, joint, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
   (for a root: its world pose at spawn). `find(name)`, `total_mass()`.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
   frictionloss }`, `Ball { damping }`. Contacts between a body and its parent are ignored.
-- `GeomDef { name, shape, pose, mass_kg, material, color, collides }`; `GeomDef::new(name, shape,
+- `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y. A body's
   mass and inertia come from its geoms.
@@ -112,7 +112,7 @@ What is simulated, in the Bevy frame:
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.4.0" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.4.1" }
 bevy = "0.20.1"
 ```
 
