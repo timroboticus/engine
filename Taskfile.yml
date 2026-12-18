@@ -1,0 +1,19 @@
+version: "3"
+
+tasks:
+  check:
+    desc: Format check, lint, test
+    cmds:
+      - cargo fmt --all -- --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all-features
+
+  fmt:
+    desc: Format code
+    cmds:
+      - cargo fmt --all
+
+  run:
+    desc: Run the default binary, if any
+    cmds:
+      - cargo run {{.CLI_ARGS}}
