@@ -1,0 +1,286 @@
+//! Data schema for real-world parts and materials, loaded from RON files.
+//! Units are in the field names: `_v` volts, `_a` amperes, `_kg`, `_m`, `_hz`, `_nm` newton-metres.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Material {
+    pub id: String,
+    pub density_kg_m3: f32,
+    pub friction: f32,
+    pub restitution: f32,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PartSpec {
+    pub id: String,
+    pub name: String,
+    pub manufacturer: String,
+    pub datasheet: String,
+    #[serde(default)]
+    pub notes: String,
+    pub mass_kg: f32,
+    /// Bounding box (x, y, z).
+    pub size_m: (f32, f32, f32),
+    pub material: String,
+    pub pins: BTreeMap<String, Pin>,
+    /// Voltage ranges the part needs on its supply pins, and what it draws there.
+    #[serde(default)]
+    pub power: Vec<PowerRequirement>,
+    pub model: Model,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub enum Pin {
+    PowerIn,
+    PowerOut(PowerSource),
+    Signal {
+        dir: Dir,
+        level: Level,
+        #[serde(default)]
+        pwm: bool,
+    },
+    /// An I2C bus connection (SDA + SCL as one pin). Devices have an address; controllers don't.
+    I2c {
+        address: Option<u8>,
+        level: Level,
+    },
+    /// Motor terminals (on a motor) or a motor output channel (on a driver).
+    Motor,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum Dir {
+    In,
+    Out,
+    InOut,
+}
+
+/// Voltage levels of a signal pin.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub enum Level {
+    Fixed {
+        high_v: f32,
+        /// Highest voltage the pin tolerates as an input.
+        max_in_v: f32,
+        /// Lowest voltage read as logic high.
+        min_high_v: f32,
+    },
+    /// Follows the voltage of one of the part's power pins (e.g. a breakout's VCC).
+    Rail(String),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub enum PowerSource {
+    /// The pack terminal of a [`Model::Battery`].
+    Battery,
+    /// A regulator fed from another pin of the same part.
+    Regulated {
+        from: String,
+        output_v: f32,
+        dropout_v: f32,
+        max_current_a: f32,
+        quiescent_a: f32,
+        /// `None` for a linear regulator (input current = output current).
+        efficiency: Option<f32>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PowerRequirement {
+    pub pin: String,
+    pub min_v: f32,
+    pub max_v: f32,
+    /// Typical current drawn from this pin while running.
+    pub current_a: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub enum Model {
+    /// No behaviour beyond its pins (regulator modules, passive parts).
+    Passive,
+    Battery {
+        series: u32,
+        parallel: u32,
+        cell_capacity_ah: f32,
+        cell_internal_resistance_ohm: f32,
+        cell_cutoff_v: f32,
+        max_discharge_a: f32,
+        /// Open-circuit cell voltage against state of charge (0..1), ascending.
+        cell_ocv_curve: Vec<(f32, f32)>,
+    },
+    Microcontroller {
+        loop_rate_hz: f32,
+        pwm_channels: u32,
+    },
+    RangeSensor {
+        /// Pins that must reach the controller for it to read the sensor.
+        interface: Vec<String>,
+        min_range_m: f32,
+        max_range_m: f32,
+        /// Full cone angle.
+        fov_deg: f32,
+        rate_hz: f32,
+        /// Standard deviation as a fraction of the distance.
+        noise_fraction: f32,
+        resolution_m: f32,
+    },
+    Imu {
+        interface: Vec<String>,
+        rate_hz: f32,
+        accel_range_g: f32,
+        gyro_range_dps: f32,
+        accel_noise_g_per_sqrt_hz: f32,
+        gyro_noise_dps_per_sqrt_hz: f32,
+    },
+    /// Quadrature encoder on a motor shaft.
+    Encoder {
+        interface: Vec<String>,
+        counts_per_motor_rev: f32,
+    },
+    DcMotor {
+        rated_v: f32,
+        /// At the output shaft, at `rated_v`.
+        free_speed_rpm: f32,
+        free_current_a: f32,
+        stall_torque_nm: f32,
+        stall_current_a: f32,
+        gear_ratio: f32,
+        /// Rotor inertia before the gearbox.
+        rotor_inertia_kg_m2: f32,
+    },
+    MotorDriver {
+        /// Pin that powers the motors.
+        motor_supply: String,
+        channels: Vec<DriverChannel>,
+        /// Driver is disabled while this input is low.
+        standby: Option<String>,
+        continuous_current_a: f32,
+        peak_current_a: f32,
+    },
+    /// Passes signals between paired pins, translating levels.
+    LevelShifter { pairs: Vec<(String, String)> },
+}
+
+/// One H-bridge: `in1`/`in2` pick direction, `pwm` sets duty, `out` goes to the motor.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DriverChannel {
+    pub in1: String,
+    pub in2: String,
+    pub pwm: String,
+    pub out: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PartCatalog {
+    pub parts: BTreeMap<String, PartSpec>,
+    pub materials: BTreeMap<String, Material>,
+}
+
+#[derive(Debug)]
+pub enum CatalogError {
+    Io(std::io::Error),
+    Parse { source: String, error: String },
+    Duplicate(String),
+}
+
+impl std::fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Parse { source, error } => write!(f, "{source}: {error}"),
+            Self::Duplicate(id) => write!(f, "duplicate id `{id}`"),
+        }
+    }
+}
+
+impl std::error::Error for CatalogError {}
+
+impl PartCatalog {
+    pub fn add_part_ron(&mut self, source: &str, text: &str) -> Result<(), CatalogError> {
+        let part: PartSpec = parse(source, text)?;
+        if self.parts.contains_key(&part.id) {
+            return Err(CatalogError::Duplicate(part.id));
+        }
+        self.parts.insert(part.id.clone(), part);
+        Ok(())
+    }
+
+    /// A RON list of materials.
+    pub fn add_materials_ron(&mut self, source: &str, text: &str) -> Result<(), CatalogError> {
+        let materials: Vec<Material> = parse(source, text)?;
+        for material in materials {
+            if self.materials.contains_key(&material.id) {
+                return Err(CatalogError::Duplicate(material.id));
+            }
+            self.materials.insert(material.id.clone(), material);
+        }
+        Ok(())
+    }
+
+    /// Loads `dir/materials.ron` (if present) and every `dir/parts/*.ron`.
+    pub fn load_dir(&mut self, dir: &Path) -> Result<(), CatalogError> {
+        let materials = dir.join("materials.ron");
+        if materials.exists() {
+            let text = std::fs::read_to_string(&materials).map_err(CatalogError::Io)?;
+            self.add_materials_ron(&materials.display().to_string(), &text)?;
+        }
+        let mut files: Vec<_> = std::fs::read_dir(dir.join("parts"))
+            .map_err(CatalogError::Io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "ron"))
+            .collect();
+        files.sort();
+        for path in files {
+            let text = std::fs::read_to_string(&path).map_err(CatalogError::Io)?;
+            self.add_part_ron(&path.display().to_string(), &text)?;
+        }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: PartCatalog) -> Result<(), CatalogError> {
+        for (id, part) in other.parts {
+            if self.parts.insert(id.clone(), part).is_some() {
+                return Err(CatalogError::Duplicate(id));
+            }
+        }
+        for (id, material) in other.materials {
+            if self.materials.insert(id.clone(), material).is_some() {
+                return Err(CatalogError::Duplicate(id));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(source: &str, text: &str) -> Result<T, CatalogError> {
+    ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(text)
+        .map_err(|e| CatalogError::Parse {
+            source: source.to_string(),
+            error: e.to_string(),
+        })
+}
+
+/// Linear interpolation in an ascending `(x, y)` table, clamped at the ends.
+pub fn interpolate(table: &[(f32, f32)], x: f32) -> f32 {
+    let Some(first) = table.first() else {
+        return 0.0;
+    };
+    if x <= first.0 {
+        return first.1;
+    }
+    for pair in table.windows(2) {
+        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+        if x <= x1 {
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    table[table.len() - 1].1
+}

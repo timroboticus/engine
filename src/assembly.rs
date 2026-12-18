@@ -1,0 +1,763 @@
+//! Wiring parts together, and checking the result the way an electronics engineer would.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use serde::Deserialize;
+
+use crate::catalog::{Dir, Level, Model, PartCatalog, PartSpec, Pin, PowerSource, interpolate};
+
+/// Parts by instance name, and wires between `"instance.pin"` endpoints.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Assembly {
+    pub parts: Vec<PartInstance>,
+    pub wires: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PartInstance {
+    pub name: String,
+    pub part: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IssueSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Issue {
+    pub severity: IssueSeverity,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub issues: Vec<Issue>,
+}
+
+impl Report {
+    pub fn has_errors(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error)
+    }
+
+    fn error(&mut self, message: String) {
+        self.issues.push(Issue {
+            severity: IssueSeverity::Error,
+            message,
+        });
+    }
+
+    fn warn(&mut self, message: String) {
+        self.issues.push(Issue {
+            severity: IssueSeverity::Warning,
+            message,
+        });
+    }
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for issue in &self.issues {
+            let tag = match issue.severity {
+                IssueSeverity::Error => "error",
+                IssueSeverity::Warning => "warning",
+            };
+            writeln!(f, "{tag}: {}", issue.message)?;
+        }
+        Ok(())
+    }
+}
+
+/// A pin of a part instance: (part index, pin name).
+pub type PinId = (usize, String);
+
+/// Where a driver input gets its level from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputSource {
+    /// An output pin of the controller.
+    Controller(String),
+    /// Tied to a power rail: always high.
+    High,
+}
+
+/// A validated assembly, resolved for simulation.
+#[derive(Clone, Debug)]
+pub struct Netlist {
+    pub parts: Vec<(String, PartSpec)>,
+    pub index: HashMap<String, usize>,
+    /// Each powered input pin and the output pin feeding it.
+    pub feeds: HashMap<PinId, PinId>,
+    pub controller: Option<usize>,
+    /// Devices whose interface pins all reach the controller.
+    pub readable: BTreeSet<usize>,
+    /// Driver input pins and what drives them.
+    pub driver_inputs: HashMap<PinId, InputSource>,
+    /// Motor part -> (driver part, channel index).
+    pub motor_channel: HashMap<usize, (usize, usize)>,
+}
+
+impl Netlist {
+    pub fn part(&self, name: &str) -> Option<(usize, &PartSpec)> {
+        self.index.get(name).map(|&i| (i, &self.parts[i].1))
+    }
+
+    pub fn name(&self, part: usize) -> &str {
+        &self.parts[part].0
+    }
+
+    /// Validates the assembly. Returns the netlist when there are no errors; the report always.
+    pub fn build(assembly: &Assembly, catalog: &PartCatalog) -> (Option<Netlist>, Report) {
+        let mut report = Report::default();
+        let mut parts = Vec::new();
+        let mut index = HashMap::new();
+        for instance in &assembly.parts {
+            match catalog.parts.get(&instance.part) {
+                Some(spec) => {
+                    if index.insert(instance.name.clone(), parts.len()).is_some() {
+                        report.error(format!("duplicate part name `{}`", instance.name));
+                    }
+                    parts.push((instance.name.clone(), spec.clone()));
+                }
+                None => report.error(format!(
+                    "`{}` uses unknown part `{}`",
+                    instance.name, instance.part
+                )),
+            }
+        }
+        let mut net = Netlist {
+            parts,
+            index,
+            feeds: HashMap::new(),
+            controller: None,
+            readable: BTreeSet::new(),
+            driver_inputs: HashMap::new(),
+            motor_channel: HashMap::new(),
+        };
+        let mut checker = Checker::new(&net);
+        for (a, b) in &assembly.wires {
+            let (Some(a), Some(b)) = (net.resolve(a, &mut report), net.resolve(b, &mut report))
+            else {
+                continue;
+            };
+            checker.connect(&net, a, b, &mut report);
+        }
+        net.feeds = checker.feeds.clone();
+        if report.has_errors() {
+            return (None, report);
+        }
+        checker.finish(&mut net, &mut report);
+        if report.has_errors() {
+            (None, report)
+        } else {
+            (Some(net), report)
+        }
+    }
+
+    fn resolve(&self, endpoint: &str, report: &mut Report) -> Option<PinId> {
+        let Some((part, pin)) = endpoint.split_once('.') else {
+            report.error(format!("`{endpoint}` should look like `part.pin`"));
+            return None;
+        };
+        let Some((i, spec)) = self.part(part) else {
+            report.error(format!("wire to unknown part `{part}`"));
+            return None;
+        };
+        if !spec.pins.contains_key(pin) {
+            report.error(format!(
+                "`{}` ({}) has no pin `{pin}`; it has {}",
+                part,
+                spec.id,
+                spec.pins.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+            return None;
+        }
+        Some((i, pin.to_string()))
+    }
+
+    pub fn pin(&self, id: &PinId) -> &Pin {
+        &self.parts[id.0].1.pins[&id.1]
+    }
+
+    fn label(&self, id: &PinId) -> String {
+        format!("{}.{}", self.parts[id.0].0, id.1)
+    }
+
+    /// Voltage range (empty battery .. full battery) at a pin, if it is powered.
+    pub fn voltage_range(&self, id: &PinId) -> Option<(f32, f32)> {
+        self.voltage_range_depth(id, 0)
+    }
+
+    fn voltage_range_depth(&self, id: &PinId, depth: usize) -> Option<(f32, f32)> {
+        if depth > 32 {
+            return None;
+        }
+        match self.pin(id) {
+            Pin::PowerIn => self
+                .feeds
+                .get(id)
+                .and_then(|src| self.voltage_range_depth(src, depth + 1)),
+            Pin::PowerOut(PowerSource::Battery) => match &self.parts[id.0].1.model {
+                Model::Battery {
+                    series,
+                    cell_ocv_curve,
+                    cell_cutoff_v,
+                    ..
+                } => {
+                    let s = *series as f32;
+                    let low = interpolate(cell_ocv_curve, 0.1).max(*cell_cutoff_v);
+                    Some((s * low, s * interpolate(cell_ocv_curve, 1.0)))
+                }
+                _ => None,
+            },
+            Pin::PowerOut(PowerSource::Regulated {
+                from,
+                output_v,
+                dropout_v,
+                ..
+            }) => {
+                let (lo, hi) = self.voltage_range_depth(&(id.0, from.clone()), depth + 1)?;
+                Some((
+                    (lo - dropout_v).min(*output_v),
+                    (hi - dropout_v).min(*output_v),
+                ))
+            }
+            Pin::Signal { .. } | Pin::I2c { .. } | Pin::Motor => None,
+        }
+    }
+
+    /// Logic-high voltage of a signal pin (rail pins follow their rail's nominal voltage).
+    fn level(&self, id: &PinId, level: &Level) -> Option<(f32, f32, f32)> {
+        match level {
+            Level::Fixed {
+                high_v,
+                max_in_v,
+                min_high_v,
+            } => Some((*high_v, *max_in_v, *min_high_v)),
+            Level::Rail(rail) => {
+                let (_, hi) = self.voltage_range(&(id.0, rail.clone()))?;
+                Some((hi, hi + 0.5, 0.7 * hi))
+            }
+        }
+    }
+}
+
+struct Checker {
+    feeds: HashMap<PinId, PinId>,
+    /// Union-find over signal pins.
+    parent: HashMap<PinId, PinId>,
+    ties: Vec<(PinId, PinId)>,
+    motor_links: Vec<(PinId, PinId)>,
+}
+
+impl Checker {
+    fn new(_net: &Netlist) -> Self {
+        Self {
+            feeds: HashMap::new(),
+            parent: HashMap::new(),
+            ties: Vec::new(),
+            motor_links: Vec::new(),
+        }
+    }
+
+    fn find(&mut self, id: &PinId) -> PinId {
+        let parent = self.parent.get(id).cloned().unwrap_or_else(|| id.clone());
+        if &parent == id {
+            return parent;
+        }
+        let root = self.find(&parent);
+        self.parent.insert(id.clone(), root.clone());
+        root
+    }
+
+    fn union(&mut self, a: &PinId, b: &PinId) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent.insert(ra, rb);
+        }
+    }
+
+    fn connect(&mut self, net: &Netlist, a: PinId, b: PinId, report: &mut Report) {
+        let (pa, pb) = (net.pin(&a).clone(), net.pin(&b).clone());
+        let (a, b, pa, pb) = match (&pa, &pb) {
+            (Pin::PowerIn, Pin::PowerOut(_)) | (Pin::Signal { .. }, Pin::PowerOut(_)) => {
+                (b, a, pb, pa)
+            }
+            _ => (a, b, pa, pb),
+        };
+        match (&pa, &pb) {
+            (Pin::PowerOut(_), Pin::PowerIn) => {
+                if let Some(prev) = self.feeds.insert(b.clone(), a.clone()) {
+                    report.error(format!(
+                        "{} is fed by both {} and {}",
+                        net.label(&b),
+                        net.label(&prev),
+                        net.label(&a)
+                    ));
+                }
+            }
+            (Pin::PowerOut(_), Pin::Signal { dir: Dir::In, .. }) => self.ties.push((a, b)),
+            (Pin::Signal { .. }, Pin::Signal { .. }) | (Pin::I2c { .. }, Pin::I2c { .. }) => {
+                self.parent.entry(a.clone()).or_insert(a.clone());
+                self.parent.entry(b.clone()).or_insert(b.clone());
+                self.union(&a, &b);
+            }
+            (Pin::Motor, Pin::Motor) => self.motor_links.push((a, b)),
+            _ => report.error(format!(
+                "can't wire {} ({}) to {} ({})",
+                net.label(&a),
+                kind(&pa),
+                net.label(&b),
+                kind(&pb)
+            )),
+        }
+    }
+
+    fn finish(&mut self, net: &mut Netlist, report: &mut Report) {
+        check_power(net, report);
+        check_current(net, report);
+
+        let controllers: Vec<usize> = (0..net.parts.len())
+            .filter(|&i| matches!(net.parts[i].1.model, Model::Microcontroller { .. }))
+            .collect();
+        if controllers.len() > 1 {
+            report.error("more than one microcontroller; only one is supported for now".into());
+        }
+        net.controller = controllers.first().copied();
+
+        let pins: Vec<PinId> = self.parent.keys().cloned().collect();
+        let mut nets: BTreeMap<PinId, Vec<PinId>> = BTreeMap::new();
+        for pin in pins {
+            let root = self.find(&pin);
+            nets.entry(root).or_default().push(pin);
+        }
+        for members in nets.values() {
+            check_signal_net(net, members, report);
+        }
+        let tied: HashMap<PinId, PinId> = self
+            .ties
+            .iter()
+            .map(|(src, dst)| (dst.clone(), src.clone()))
+            .collect();
+        for (dst, src) in &tied {
+            check_tie(net, src, dst, report);
+        }
+
+        // Signals cross level shifters between their paired pins.
+        let mut shifter_links: Vec<(PinId, PinId)> = Vec::new();
+        for (i, (_, spec)) in net.parts.iter().enumerate() {
+            if let Model::LevelShifter { pairs } = &spec.model {
+                for (lv, hv) in pairs {
+                    shifter_links.push(((i, lv.clone()), (i, hv.clone())));
+                }
+            }
+        }
+        let reach = |checker: &mut Checker, from: &PinId| -> Option<PinId> {
+            let controller = net.controller?;
+            let mut seen = BTreeSet::new();
+            let mut queue = VecDeque::from([from.clone()]);
+            while let Some(pin) = queue.pop_front() {
+                let root = checker.find(&pin);
+                if !seen.insert(root.clone()) {
+                    continue;
+                }
+                let members = nets
+                    .get(&root)
+                    .cloned()
+                    .unwrap_or_else(|| vec![pin.clone()]);
+                for member in &members {
+                    if member.0 == controller {
+                        return Some(member.clone());
+                    }
+                    for (a, b) in &shifter_links {
+                        if member == a {
+                            queue.push_back(b.clone());
+                        } else if member == b {
+                            queue.push_back(a.clone());
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let mut pwm_pins = BTreeSet::new();
+        for i in 0..net.parts.len() {
+            let spec = net.parts[i].1.clone();
+            match &spec.model {
+                Model::RangeSensor { interface, .. }
+                | Model::Imu { interface, .. }
+                | Model::Encoder { interface, .. } => {
+                    let mut ok = true;
+                    for pin in interface {
+                        if reach(self, &(i, pin.clone())).is_none() {
+                            ok = false;
+                            report.error(format!(
+                                "{} is not connected to a microcontroller, so {} can't be read",
+                                net.label(&(i, pin.clone())),
+                                net.name(i)
+                            ));
+                        }
+                    }
+                    if ok {
+                        net.readable.insert(i);
+                    }
+                }
+                Model::MotorDriver {
+                    channels, standby, ..
+                } => {
+                    let mut inputs: Vec<(String, bool)> = channels
+                        .iter()
+                        .flat_map(|c| {
+                            [
+                                (c.in1.clone(), false),
+                                (c.in2.clone(), false),
+                                (c.pwm.clone(), true),
+                            ]
+                        })
+                        .collect();
+                    if let Some(s) = standby {
+                        inputs.push((s.clone(), false));
+                    }
+                    for (pin, needs_pwm) in inputs {
+                        let id = (i, pin);
+                        if tied.contains_key(&id) {
+                            net.driver_inputs.insert(id, InputSource::High);
+                            continue;
+                        }
+                        match reach(self, &id) {
+                            Some(mcu_pin) => {
+                                if needs_pwm {
+                                    let capable =
+                                        matches!(net.pin(&mcu_pin), Pin::Signal { pwm: true, .. });
+                                    if !capable {
+                                        report.error(format!(
+                                            "{} needs a PWM-capable pin, but {} isn't one",
+                                            net.label(&id),
+                                            net.label(&mcu_pin)
+                                        ));
+                                    }
+                                    pwm_pins.insert(mcu_pin.1.clone());
+                                }
+                                net.driver_inputs
+                                    .insert(id, InputSource::Controller(mcu_pin.1));
+                            }
+                            None => report.error(format!(
+                                "{} is not driven by the microcontroller or tied high",
+                                net.label(&id)
+                            )),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(c) = net.controller
+            && let Model::Microcontroller { pwm_channels, .. } = net.parts[c].1.model
+            && pwm_pins.len() as u32 > pwm_channels
+        {
+            report.error(format!(
+                "{} PWM outputs used, but {} has only {pwm_channels} PWM channels",
+                pwm_pins.len(),
+                net.name(c)
+            ));
+        }
+
+        check_motors(net, &self.motor_links, report);
+    }
+}
+
+fn kind(pin: &Pin) -> &'static str {
+    match pin {
+        Pin::PowerIn => "power input",
+        Pin::PowerOut(_) => "power output",
+        Pin::Signal { .. } => "signal",
+        Pin::I2c { .. } => "I2C",
+        Pin::Motor => "motor",
+    }
+}
+
+fn check_power(net: &Netlist, report: &mut Report) {
+    for (i, (name, spec)) in net.parts.iter().enumerate() {
+        for req in &spec.power {
+            let id = (i, req.pin.clone());
+            match net.voltage_range(&id) {
+                None => report.error(format!("{name}.{} is not powered", req.pin)),
+                Some((lo, hi)) => {
+                    if hi > req.max_v {
+                        report.error(format!(
+                            "{name}.{} gets up to {hi:.2} V, above its {:.2} V maximum",
+                            req.pin, req.max_v
+                        ));
+                    } else if hi < req.min_v {
+                        report.error(format!(
+                            "{name}.{} gets {hi:.2} V, below its {:.2} V minimum",
+                            req.pin, req.min_v
+                        ));
+                    } else if lo < req.min_v {
+                        report.warn(format!(
+                            "{name}.{} drops to {lo:.2} V on a low battery, below its {:.2} V minimum",
+                            req.pin, req.min_v
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Worst-case current drawn from each power output, against its rating.
+fn check_current(net: &Netlist, report: &mut Report) {
+    for (i, (name, spec)) in net.parts.iter().enumerate() {
+        for (pin, def) in &spec.pins {
+            let id = (i, pin.clone());
+            let (limit, what) = match def {
+                Pin::PowerOut(PowerSource::Regulated { max_current_a, .. }) => {
+                    (*max_current_a, "rated")
+                }
+                Pin::PowerOut(PowerSource::Battery) => match &spec.model {
+                    Model::Battery {
+                        max_discharge_a,
+                        parallel,
+                        ..
+                    } => (*max_discharge_a * *parallel as f32, "max discharge"),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let peak = peak_current(net, &id, 0);
+            if peak > limit {
+                report.warn(format!(
+                    "{name}.{pin} may need {peak:.2} A at peak (motors stalled), above its {limit:.2} A {what} current"
+                ));
+            }
+        }
+    }
+}
+
+fn peak_current(net: &Netlist, out: &PinId, depth: usize) -> f32 {
+    if depth > 32 {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for (input, src) in &net.feeds {
+        if src != out {
+            continue;
+        }
+        total += peak_input_current(net, input, depth + 1);
+    }
+    if let Pin::PowerOut(PowerSource::Regulated { quiescent_a, .. }) = net.pin(out) {
+        total += quiescent_a;
+    }
+    total
+}
+
+fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
+    let (part, spec) = (input.0, &net.parts[input.0].1);
+    let mut total: f32 = spec
+        .power
+        .iter()
+        .filter(|r| r.pin == input.1)
+        .map(|r| r.current_a)
+        .sum();
+    for (pin, def) in &spec.pins {
+        if let Pin::PowerOut(PowerSource::Regulated {
+            from,
+            output_v,
+            efficiency,
+            ..
+        }) = def
+            && from == &input.1
+        {
+            let out_current = peak_current(net, &(part, pin.clone()), depth + 1);
+            total += match (efficiency, net.voltage_range(input)) {
+                (Some(eff), Some((lo, _))) if lo > 0.0 => output_v * out_current / (eff * lo),
+                _ => out_current,
+            };
+        }
+    }
+    if let Model::MotorDriver {
+        motor_supply,
+        channels,
+        ..
+    } = &spec.model
+        && motor_supply == &input.1
+        && let Some((_, hi)) = net.voltage_range(input)
+    {
+        for (c, _) in channels.iter().enumerate() {
+            for (motor, &(driver, channel)) in &net.motor_channel {
+                if driver == part
+                    && channel == c
+                    && let Model::DcMotor {
+                        rated_v,
+                        stall_current_a,
+                        ..
+                    } = net.parts[*motor].1.model
+                {
+                    total += stall_current_a * hi / rated_v;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn check_signal_net(net: &Netlist, members: &[PinId], report: &mut Report) {
+    let mut outputs = Vec::new();
+    let mut inputs = Vec::new();
+    let mut addresses: HashMap<u8, PinId> = HashMap::new();
+    for id in members {
+        match net.pin(id) {
+            Pin::Signal { dir, level, .. } => {
+                let Some(lv) = net.level(id, level) else {
+                    continue;
+                };
+                if matches!(dir, Dir::Out | Dir::InOut) {
+                    outputs.push((id.clone(), lv, *dir));
+                }
+                if matches!(dir, Dir::In | Dir::InOut) {
+                    inputs.push((id.clone(), lv));
+                }
+            }
+            Pin::I2c { address, level } => {
+                if let Some(lv) = net.level(id, level) {
+                    outputs.push((id.clone(), lv, Dir::InOut));
+                    inputs.push((id.clone(), lv));
+                }
+                if let Some(addr) = address
+                    && let Some(other) = addresses.insert(*addr, id.clone())
+                {
+                    report.error(format!(
+                        "I2C address 0x{addr:02x} is used by both {} and {}",
+                        net.label(&other),
+                        net.label(id)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let hard_outputs: Vec<_> = outputs.iter().filter(|o| o.2 == Dir::Out).collect();
+    if hard_outputs.len() > 1 {
+        report.error(format!(
+            "outputs {} and {} are wired together",
+            net.label(&hard_outputs[0].0),
+            net.label(&hard_outputs[1].0)
+        ));
+    }
+    for (out, (high_v, _, _), _) in &outputs {
+        for (input, (_, max_in_v, min_high_v)) in &inputs {
+            if out == input {
+                continue;
+            }
+            if high_v > max_in_v {
+                report.error(format!(
+                    "{} drives {high_v:.1} V into {}, which tolerates only {max_in_v:.1} V (use a level shifter)",
+                    net.label(out),
+                    net.label(input)
+                ));
+            } else if high_v < min_high_v {
+                report.warn(format!(
+                    "{}'s {high_v:.1} V high may not register on {} (needs {min_high_v:.1} V)",
+                    net.label(out),
+                    net.label(input)
+                ));
+            }
+        }
+    }
+}
+
+fn check_tie(net: &Netlist, src: &PinId, dst: &PinId, report: &mut Report) {
+    let (Some((_, hi)), Pin::Signal { level, .. }) = (net.voltage_range(src), net.pin(dst)) else {
+        report.error(format!("{} is tied to an unpowered rail", net.label(dst)));
+        return;
+    };
+    if let Some((_, max_in_v, _)) = net.level(dst, level)
+        && hi > max_in_v
+    {
+        report.error(format!(
+            "{} is tied to {hi:.1} V, above the {max_in_v:.1} V it tolerates",
+            net.label(dst)
+        ));
+    }
+}
+
+fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
+    for (a, b) in links {
+        let (driver_pin, motor_pin) = match (&net.parts[a.0].1.model, &net.parts[b.0].1.model) {
+            (Model::MotorDriver { .. }, Model::DcMotor { .. }) => (a, b),
+            (Model::DcMotor { .. }, Model::MotorDriver { .. }) => (b, a),
+            _ => {
+                report.error(format!(
+                    "{} and {} must be a driver output and a motor",
+                    net.label(a),
+                    net.label(b)
+                ));
+                continue;
+            }
+        };
+        let Model::MotorDriver {
+            channels,
+            motor_supply,
+            continuous_current_a,
+            peak_current_a,
+            ..
+        } = net.parts[driver_pin.0].1.model.clone()
+        else {
+            continue;
+        };
+        let Some(channel) = channels.iter().position(|c| c.out == driver_pin.1) else {
+            report.error(format!(
+                "{} is not a motor output channel",
+                net.label(driver_pin)
+            ));
+            continue;
+        };
+        if net
+            .motor_channel
+            .insert(motor_pin.0, (driver_pin.0, channel))
+            .is_some()
+        {
+            report.error(format!(
+                "{} is connected to two driver channels",
+                net.name(motor_pin.0)
+            ));
+        }
+        if let (
+            Some((_, supply_hi)),
+            Model::DcMotor {
+                rated_v,
+                stall_current_a,
+                ..
+            },
+        ) = (
+            net.voltage_range(&(driver_pin.0, motor_supply)),
+            &net.parts[motor_pin.0].1.model,
+        ) {
+            let motor = net.name(motor_pin.0).to_string();
+            if supply_hi > rated_v * 1.05 {
+                report.warn(format!(
+                    "{motor} is rated {rated_v:.1} V but its driver supplies up to {supply_hi:.1} V; keep PWM below {:.0}%",
+                    100.0 * rated_v / supply_hi
+                ));
+            }
+            let stall = stall_current_a * supply_hi / rated_v;
+            if stall > peak_current_a {
+                report.warn(format!(
+                    "{motor} can draw {stall:.2} A at stall, above the driver's {peak_current_a:.1} A peak"
+                ));
+            } else if stall > continuous_current_a {
+                report.warn(format!(
+                    "{motor} can draw {stall:.2} A at stall, above the driver's {continuous_current_a:.1} A continuous rating"
+                ));
+            }
+        }
+    }
+    for (i, (name, spec)) in net.parts.iter().enumerate() {
+        if matches!(spec.model, Model::DcMotor { .. }) && !net.motor_channel.contains_key(&i) {
+            report.error(format!("motor {name} is not connected to a motor driver"));
+        }
+    }
+}

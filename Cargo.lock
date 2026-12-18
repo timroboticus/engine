@@ -1675,7 +1675,7 @@ dependencies = [
  "bevy_reflect",
  "derive_more",
  "rand 0.10.5",
- "rand_distr",
+ "rand_distr 0.6.0",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2771,12 +2771,15 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avian3d",
  "bevy",
  "rand 0.9.5",
  "rand_chacha",
+ "rand_distr 0.5.1",
+ "ron",
+ "serde",
 ]
 
 [[package]]
@@ -5073,6 +5076,16 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
 
 [[package]]
 name = "rand_distr"

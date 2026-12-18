@@ -3,6 +3,10 @@ use std::time::Duration;
 use avian3d::prelude::*;
 use bevy::{mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy};
 
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+
+use crate::circuit::{CircuitPlugin, SimRng};
 use crate::motor::MotorPlugin;
 
 pub const TIMESTEP_HZ: f64 = 60.0;
@@ -14,7 +18,7 @@ pub const SUBSTEPS: u32 = 12;
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SimSeed(pub u64);
 
-/// Physics at a fixed 60 Hz step with [`SUBSTEPS`] substeps, gravity, motors. Works with or without a window.
+/// Physics at a fixed 60 Hz step with [`SUBSTEPS`] substeps, gravity, motors and circuits. Works with or without a window.
 pub struct SimPlugin {
     pub seed: u64,
 }
@@ -22,12 +26,14 @@ pub struct SimPlugin {
 impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(SimSeed(self.seed))
+            .insert_resource(SimRng(ChaCha8Rng::seed_from_u64(self.seed ^ 0x5EED)))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .insert_resource(Gravity(Vec3::NEG_Y * 9.81))
             .insert_resource(SubstepCount(SUBSTEPS))
             .add_plugins((
                 PhysicsPlugins::default().set(PhysicsInterpolationPlugin::interpolate_all()),
                 MotorPlugin,
+                CircuitPlugin,
             ));
     }
 }

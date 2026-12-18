@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use crate::catalog::Material;
 use crate::sim::SimSeed;
 use crate::visual::{ShapeVisual, VisualShape};
 
@@ -17,6 +18,9 @@ pub struct ArenaConfig {
     pub obstacle_max_size: f32,
     /// Radius around the origin kept free of obstacles, so robots can spawn there.
     pub spawn_clearance: f32,
+    /// Friction and restitution of the floor, and of walls and obstacles. Avian defaults if `None`.
+    pub floor_material: Option<Material>,
+    pub obstacle_material: Option<Material>,
 }
 
 impl Default for ArenaConfig {
@@ -29,6 +33,8 @@ impl Default for ArenaConfig {
             obstacle_min_size: 0.3,
             obstacle_max_size: 1.5,
             spawn_clearance: 2.0,
+            floor_material: None,
+            obstacle_material: None,
         }
     }
 }
@@ -128,20 +134,36 @@ impl Plugin for ArenaPlugin {
             Startup,
             move |mut commands: Commands, seed: Res<SimSeed>| {
                 let layout = ArenaLayout::generate(seed.0, &config);
-                spawn_arena(&mut commands, &layout);
+                spawn_arena(&mut commands, &layout, &config);
                 commands.insert_resource(Arena(layout));
             },
         );
     }
 }
 
-fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout) {
+/// Friction and restitution components for a material.
+pub fn surface(material: &Material) -> (Friction, Restitution) {
+    (
+        Friction::new(material.friction),
+        Restitution::new(material.restitution),
+    )
+}
+
+fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout, config: &ArenaConfig) {
     let floor = Vec3::new(layout.size + 2.0, 0.2, layout.size + 2.0);
+    let floor_surface = config
+        .floor_material
+        .as_ref()
+        .map_or((Friction::new(0.9), Restitution::default()), surface);
+    let obstacle_surface = config
+        .obstacle_material
+        .as_ref()
+        .map_or((Friction::default(), Restitution::default()), surface);
     commands.spawn((
         Name::new("floor"),
         RigidBody::Static,
         Collider::cuboid(floor.x, floor.y, floor.z),
-        Friction::new(0.9),
+        floor_surface,
         Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
         ShapeVisual::new(VisualShape::Cuboid(floor), Color::srgb(0.35, 0.37, 0.33)),
     ));
@@ -160,6 +182,7 @@ fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout) {
             Name::new(name),
             RigidBody::Static,
             Collider::cuboid(block.size.x, block.size.y, block.size.z),
+            obstacle_surface,
             Transform::from_translation(block.center)
                 .with_rotation(Quat::from_rotation_y(block.yaw)),
             ShapeVisual::new(VisualShape::Cuboid(block.size), color),

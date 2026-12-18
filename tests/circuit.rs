@@ -1,0 +1,267 @@
+use bevy::prelude::*;
+use engine::avian3d::prelude::*;
+use engine::prelude::*;
+
+const BATTERY: &str = r#"(
+    id: "pack", name: "2S pack", manufacturer: "test", datasheet: "-", mass_kg: 0.1,
+    size_m: (0.07, 0.02, 0.04), material: "abs",
+    pins: { "+": PowerOut(Battery) },
+    model: Battery(series: 2, parallel: 1, cell_capacity_ah: 0.01, cell_internal_resistance_ohm: 0.03,
+        cell_cutoff_v: 3.0, max_discharge_a: 10.0,
+        cell_ocv_curve: [(0.0, 3.0), (0.5, 3.7), (1.0, 4.2)]),
+)"#;
+
+const BUCK: &str = r#"(
+    id: "buck5", name: "5 V buck", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.04, 0.01, 0.02), material: "abs",
+    pins: { "VIN": PowerIn, "OUT": PowerOut(Regulated(from: "VIN", output_v: 5.0, dropout_v: 1.0,
+        max_current_a: 2.0, quiescent_a: 0.005, efficiency: Some(0.8))) },
+    power: [(pin: "VIN", min_v: 4.5, max_v: 40.0, current_a: 0.0)],
+    model: Passive,
+)"#;
+
+const MCU: &str = r#"(
+    id: "mcu", name: "3.3 V MCU board", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.05, 0.01, 0.03), material: "abs",
+    pins: {
+        "5V": PowerIn,
+        "3V3": PowerOut(Regulated(from: "5V", output_v: 3.3, dropout_v: 1.1, max_current_a: 0.8,
+            quiescent_a: 0.005, efficiency: None)),
+        "D1": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
+        "D2": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
+        "D3": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
+        "I2C": I2c(address: None, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5)),
+    },
+    power: [(pin: "5V", min_v: 4.4, max_v: 6.0, current_a: 0.0),
+            (pin: "3V3", min_v: 3.0, max_v: 3.6, current_a: 0.05)],
+    model: Microcontroller(loop_rate_hz: 1000.0, pwm_channels: 16),
+)"#;
+
+const TOF: &str = r#"(
+    id: "tof", name: "I2C range sensor", manufacturer: "test", datasheet: "-", mass_kg: 0.001,
+    size_m: (0.01, 0.01, 0.01), material: "abs",
+    pins: { "VIN": PowerIn, "I2C": I2c(address: Some(0x29), level: Rail("VIN")) },
+    power: [(pin: "VIN", min_v: 2.6, max_v: 5.5, current_a: 0.02)],
+    model: RangeSensor(interface: ["I2C"], min_range_m: 0.03, max_range_m: 2.0, fov_deg: 25.0,
+        rate_hz: 30.0, noise_fraction: 0.0, resolution_m: 0.001),
+)"#;
+
+const SONAR: &str = r#"(
+    id: "sonar", name: "5 V echo sensor", manufacturer: "test", datasheet: "-", mass_kg: 0.008,
+    size_m: (0.045, 0.02, 0.015), material: "abs",
+    pins: { "VCC": PowerIn,
+        "TRIG": Signal(dir: In, level: Fixed(high_v: 5.0, max_in_v: 5.5, min_high_v: 2.5)),
+        "ECHO": Signal(dir: Out, level: Fixed(high_v: 5.0, max_in_v: 5.5, min_high_v: 2.5)) },
+    power: [(pin: "VCC", min_v: 4.5, max_v: 5.5, current_a: 0.015)],
+    model: RangeSensor(interface: ["TRIG", "ECHO"], min_range_m: 0.02, max_range_m: 4.0, fov_deg: 15.0,
+        rate_hz: 16.0, noise_fraction: 0.0, resolution_m: 0.003),
+)"#;
+
+const DRIVER: &str = r#"(
+    id: "hbridge", name: "dual H-bridge", manufacturer: "test", datasheet: "-", mass_kg: 0.002,
+    size_m: (0.02, 0.005, 0.02), material: "abs",
+    pins: { "VM": PowerIn, "VCC": PowerIn,
+        "AIN1": Signal(dir: In, level: Rail("VCC")), "AIN2": Signal(dir: In, level: Rail("VCC")),
+        "PWMA": Signal(dir: In, level: Rail("VCC")), "STBY": Signal(dir: In, level: Rail("VCC")),
+        "AOUT": Motor },
+    power: [(pin: "VM", min_v: 2.5, max_v: 13.5, current_a: 0.0),
+            (pin: "VCC", min_v: 2.7, max_v: 5.5, current_a: 0.002)],
+    model: MotorDriver(motor_supply: "VM", standby: Some("STBY"), continuous_current_a: 1.2,
+        peak_current_a: 3.2, channels: [(in1: "AIN1", in2: "AIN2", pwm: "PWMA", out: "AOUT")]),
+)"#;
+
+const MOTOR: &str = r#"(
+    id: "gearmotor", name: "6 V gearmotor", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.012, 0.01, 0.03), material: "steel",
+    pins: { "M": Motor },
+    model: DcMotor(rated_v: 6.0, free_speed_rpm: 310.0, free_current_a: 0.1, stall_torque_nm: 0.167,
+        stall_current_a: 1.6, gear_ratio: 100.0, rotor_inertia_kg_m2: 1e-8),
+)"#;
+
+fn catalog() -> PartCatalog {
+    let mut catalog = PartCatalog::default();
+    for (name, text) in [
+        ("battery", BATTERY),
+        ("buck", BUCK),
+        ("mcu", MCU),
+        ("tof", TOF),
+        ("sonar", SONAR),
+        ("driver", DRIVER),
+        ("motor", MOTOR),
+    ] {
+        catalog.add_part_ron(name, text).unwrap();
+    }
+    catalog
+}
+
+fn assembly(extra_wires: &[(&str, &str)], skip: &[&str]) -> Assembly {
+    let parts = [
+        ("battery", "pack"),
+        ("buck", "buck5"),
+        ("mcu", "mcu"),
+        ("tof", "tof"),
+        ("driver", "hbridge"),
+        ("motor", "gearmotor"),
+    ];
+    let wires = [
+        ("battery.+", "buck.VIN"),
+        ("buck.OUT", "mcu.5V"),
+        ("mcu.3V3", "tof.VIN"),
+        ("mcu.I2C", "tof.I2C"),
+        ("battery.+", "driver.VM"),
+        ("mcu.3V3", "driver.VCC"),
+        ("mcu.D1", "driver.AIN1"),
+        ("mcu.D2", "driver.AIN2"),
+        ("mcu.D3", "driver.PWMA"),
+        ("mcu.3V3", "driver.STBY"),
+        ("driver.AOUT", "motor.M"),
+    ];
+    Assembly {
+        parts: parts
+            .iter()
+            .map(|(name, part)| PartInstance {
+                name: name.to_string(),
+                part: part.to_string(),
+            })
+            .collect(),
+        wires: wires
+            .iter()
+            .chain(extra_wires)
+            .filter(|(a, b)| !skip.contains(a) && !skip.contains(b))
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+    }
+}
+
+fn errors(assembly: &Assembly) -> Vec<String> {
+    let (_, report) = Netlist::build(assembly, &catalog());
+    report
+        .issues
+        .into_iter()
+        .filter(|i| i.severity == IssueSeverity::Error)
+        .map(|i| i.message)
+        .collect()
+}
+
+#[test]
+fn valid_assembly_has_no_errors() {
+    let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
+    assert!(net.is_some(), "{report}");
+    // A 6 V motor on a 2S pack is allowed, with a warning.
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.message.contains("keep PWM below"))
+    );
+}
+
+#[test]
+fn five_volt_echo_into_three_volt_pin_is_an_error() {
+    let mut a = assembly(&[], &[]);
+    a.parts.push(PartInstance {
+        name: "sonar".into(),
+        part: "sonar".into(),
+    });
+    a.wires.extend(
+        [
+            ("buck.OUT", "sonar.VCC"),
+            ("mcu.D1", "sonar.TRIG"),
+            ("mcu.D2", "sonar.ECHO"),
+        ]
+        .map(|(x, y)| (x.to_string(), y.to_string())),
+    );
+    let errors = errors(&a);
+    assert!(
+        errors.iter().any(|e| e.contains("sonar.ECHO drives 5.0 V")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn unpowered_and_unwired_parts_are_errors() {
+    let errors = errors(&assembly(&[], &["mcu.I2C", "driver.VM", "driver.AOUT"]));
+    let expect = [
+        "tof.I2C is not connected",
+        "driver.VM is not powered",
+        "motor motor is not connected to a motor driver",
+    ];
+    for e in expect {
+        assert!(
+            errors.iter().any(|m| m.contains(e)),
+            "missing `{e}` in {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn i2c_address_conflict_is_an_error() {
+    let mut a = assembly(&[("mcu.3V3", "tof2.VIN"), ("mcu.I2C", "tof2.I2C")], &[]);
+    a.parts.push(PartInstance {
+        name: "tof2".into(),
+        part: "tof".into(),
+    });
+    let errors = errors(&a);
+    assert!(errors.iter().any(|e| e.contains("0x29")), "{errors:?}");
+}
+
+struct Forward;
+
+impl Controller for Forward {
+    fn tick(&mut self, io: &mut McuIo) {
+        io.digital_write("D1", true);
+        io.digital_write("D2", false);
+        io.pwm_write("D3", 0.8);
+    }
+}
+
+/// A wheel on a fixed axle driven by the motor; returns (wheel speed, battery soc, circuit state).
+fn spin(soc: f32) -> (f32, f32) {
+    let mut app = headless_app(0);
+    let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
+    let net = net.unwrap_or_else(|| panic!("{report}"));
+    let anchor = app.world_mut().spawn(RigidBody::Static).id();
+    let wheel = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.03),
+            Mass(0.05),
+            AngularInertia::new(Vec3::splat(1e-4)),
+        ))
+        .id();
+    app.world_mut()
+        .spawn(RevoluteJoint::new(anchor, wheel).with_hinge_axis(Vec3::X));
+    let mut circuit = Circuit::new(net, Forward);
+    circuit.mount_motor("motor", wheel, Vec3::X).unwrap();
+    circuit.set_battery_soc("battery", soc);
+    app.world_mut().entity_mut(anchor).insert(circuit);
+    app.insert_resource(Gravity(Vec3::ZERO));
+    app.finish();
+    app.cleanup();
+    for _ in 0..120 {
+        app.update();
+    }
+    let speed = app.world().get::<AngularVelocity>(wheel).unwrap().0.x;
+    let soc = app
+        .world()
+        .get::<Circuit>(anchor)
+        .unwrap()
+        .state
+        .battery_soc[&0];
+    (speed, soc)
+}
+
+#[test]
+fn motor_spins_and_drains_battery() {
+    let (speed, soc) = spin(1.0);
+    // 80% of a full 8.4 V pack into a 6 V / 310 rpm motor: ~1.1 × free speed, less load.
+    assert!(speed > 25.0 && speed < 45.0, "speed {speed} rad/s");
+    assert!(soc < 1.0, "battery should drain");
+}
+
+#[test]
+fn empty_battery_runs_nothing() {
+    let (speed, _) = spin(0.0);
+    assert!(speed.abs() < 0.1, "speed {speed} rad/s");
+}
