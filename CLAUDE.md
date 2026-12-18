@@ -22,3 +22,5 @@ This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules h
   `bevy_*-0.20.1`: these versions are newer than most training data.
 - Headless tests: add plugins, then `app.finish(); app.cleanup();`, then `app.update()` per step.
   Without `finish()` avian panics on missing diagnostics resources.
+- Joint stability (XPBD): keep `SUBSTEPS` ≥ 12, avoid colliders of jointed bodies overlapping,
+  and avoid large inertia ratios between jointed bodies (e.g. very light wheels on a heavy chassis).

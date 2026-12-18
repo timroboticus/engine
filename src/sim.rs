@@ -7,11 +7,14 @@ use crate::motor::MotorPlugin;
 
 pub const TIMESTEP_HZ: f64 = 60.0;
 
+/// XPBD substeps per step. Jointed bodies (wheels) creep and wobble at avian's default of 6.
+pub const SUBSTEPS: u32 = 12;
+
 /// Seed for everything random in a simulation run (e.g. arena generation).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SimSeed(pub u64);
 
-/// Physics at a fixed 60 Hz step, gravity, motors. Works with or without a window.
+/// Physics at a fixed 60 Hz step with [`SUBSTEPS`] substeps, gravity, motors. Works with or without a window.
 pub struct SimPlugin {
     pub seed: u64,
 }
@@ -21,6 +24,7 @@ impl Plugin for SimPlugin {
         app.insert_resource(SimSeed(self.seed))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .insert_resource(Gravity(Vec3::NEG_Y * 9.81))
+            .insert_resource(SubstepCount(SUBSTEPS))
             .add_plugins((
                 PhysicsPlugins::default().set(PhysicsInterpolationPlugin::interpolate_all()),
                 MotorPlugin,
