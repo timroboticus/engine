@@ -1,6 +1,11 @@
 version: "3"
 
 tasks:
+  setup:
+    desc: Download dependencies
+    cmds:
+      - cargo fetch
+
   check:
     desc: Format check, lint, test
     cmds:
@@ -12,11 +17,6 @@ tasks:
     desc: Format code
     cmds:
       - cargo fmt --all
-
-  run:
-    desc: Run the default binary, if any
-    cmds:
-      - cargo run {{.CLI_ARGS}}
 
   arena:
     desc: "View a generated arena (pass -- --seed N)"

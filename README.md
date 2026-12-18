@@ -147,3 +147,7 @@ cargo run --release --example arena -- --seed 3
 ```sh
 task check   # fmt, clippy, tests
 ```
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

@@ -2,6 +2,7 @@
 name = "engine"
 version = "0.5.1"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 bevy = "0.20.1"
@@ -19,9 +20,11 @@ all = { level = "warn", priority = -1 }
 # Bevy is slow unoptimized; optimize dependencies even in dev builds.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 codegen-units = 1
