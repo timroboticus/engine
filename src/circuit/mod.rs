@@ -1,0 +1,369 @@
+//! Runs a validated [`Netlist`] on a physical body: power flow, sensors, motors and the
+//! controller program on the microcontroller.
+
+mod mcu;
+mod motors;
+mod power;
+mod sensors;
+
+use std::collections::{BTreeMap, HashSet};
+
+use bevy::prelude::*;
+use mujoco_rs::prelude::*;
+use rand_chacha::ChaCha8Rng;
+
+pub use mcu::{Controller, McuIo, Radio};
+pub use motors::DcMotorParams;
+pub use sensors::encoder_counts_per_rad;
+
+use crate::assembly::Netlist;
+use crate::catalog::Model;
+use crate::computer::{ComputerState, PolicyCommand, Workload};
+use crate::mj::{quat_to_mj, vec_to_mj};
+use crate::sim::{Data, JointExtras, ModelIds};
+use motors::Drive;
+use power::PowerNet;
+use sensors::{EncoderMount, SampleClock, cone};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImuReading {
+    /// Specific force in the sensor frame (reads +9.81 on Y when level and still).
+    pub accel_mps2: Vec3,
+    pub gyro_rad_s: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MotorState {
+    pub voltage_v: f32,
+    pub current_a: f32,
+    pub torque_nm: f32,
+    pub speed_rad_s: f32,
+    /// Current the driver draws from its motor supply for this motor.
+    pub supply_current_a: f32,
+}
+
+/// Everything observable about a running circuit, per part index.
+#[derive(Clone, Debug, Default)]
+pub struct CircuitState {
+    pub time_s: f32,
+    pub powered: Vec<bool>,
+    pub battery_soc: BTreeMap<usize, f32>,
+    pub battery_voltage_v: BTreeMap<usize, f32>,
+    pub battery_current_a: BTreeMap<usize, f32>,
+    pub ranges_m: BTreeMap<usize, Option<f32>>,
+    /// Rays of the last range measurement: (from, to, hit).
+    pub rays: BTreeMap<usize, Vec<(Vec3, Vec3, bool)>>,
+    pub imus: BTreeMap<usize, ImuReading>,
+    pub encoder_counts: BTreeMap<usize, i64>,
+    pub motors: BTreeMap<usize, MotorState>,
+    pub computers: BTreeMap<usize, ComputerState>,
+}
+
+struct MotorMount {
+    part: usize,
+    /// The body whose hinge joint the motor drives (relative to its parent).
+    body: String,
+    /// `None` without a driver: the motor turns freely.
+    drive: Option<Drive>,
+}
+
+struct SensorMount {
+    part: usize,
+    body: String,
+    local: Transform,
+    clock: SampleClock,
+    /// Rays of a range sensor.
+    cone: Vec<Quat>,
+}
+
+/// Model ids of the mounts, resolved when the scene compiles.
+#[derive(Default)]
+struct Links {
+    /// Per motor: actuator, qpos address, dof address.
+    motors: Vec<Option<(usize, usize, usize)>>,
+    range_bodies: Vec<Option<usize>>,
+    /// Per IMU: accelerometer and gyro sensor addresses.
+    imus: Vec<Option<(usize, usize)>>,
+    own_bodies: HashSet<usize>,
+}
+
+/// A robot's electronics. Put it on the root entity of the robot's
+/// [`BodyTree`](crate::scene::BodyTree); mounts name bodies of that tree.
+#[derive(Component)]
+pub struct Circuit {
+    pub netlist: Netlist,
+    pub state: CircuitState,
+    /// Levels the controller writes to its pins (0..1).
+    pub outputs: BTreeMap<String, f32>,
+    controller: Box<dyn Controller>,
+    range_mounts: Vec<SensorMount>,
+    imu_mounts: Vec<SensorMount>,
+    motors: Vec<MotorMount>,
+    encoders: Vec<EncoderMount>,
+    power: PowerNet,
+    next_tick_s: f32,
+    last_tick_s: f32,
+    controller_was_on: bool,
+    workload: Workload,
+    links: Links,
+}
+
+impl Circuit {
+    pub fn new(netlist: Netlist, controller: impl Controller) -> Self {
+        let mut state = CircuitState {
+            powered: vec![false; netlist.parts.len()],
+            ..default()
+        };
+        for (i, (_, spec)) in netlist.parts.iter().enumerate() {
+            if matches!(spec.model, Model::Battery { .. }) {
+                state.battery_soc.insert(i, 1.0);
+            }
+            if matches!(spec.model, Model::Computer { .. }) {
+                state
+                    .computers
+                    .insert(i, ComputerState::new(AmbientTemperature::default().0));
+            }
+        }
+        Self {
+            power: PowerNet::new(&netlist),
+            netlist,
+            state,
+            outputs: BTreeMap::new(),
+            controller: Box::new(controller),
+            range_mounts: Vec::new(),
+            imu_mounts: Vec::new(),
+            motors: Vec::new(),
+            encoders: Vec::new(),
+            next_tick_s: 0.0,
+            last_tick_s: 0.0,
+            controller_was_on: false,
+            workload: Workload::default(),
+            links: Links::default(),
+        }
+    }
+
+    fn part_with(&self, name: &str, want: fn(&Model) -> bool) -> Result<usize, String> {
+        match self.netlist.part(name) {
+            Some((i, spec)) if want(&spec.model) => Ok(i),
+            Some((_, spec)) => Err(format!("`{name}` ({}) can't be mounted that way", spec.id)),
+            None => Err(format!("no part named `{name}`")),
+        }
+    }
+
+    /// Places a range sensor on `body` at `local`; it looks along its local −Z.
+    pub fn mount_range_sensor(
+        &mut self,
+        name: &str,
+        body: &str,
+        local: Transform,
+    ) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::RangeSensor { .. }))?;
+        let Model::RangeSensor { fov_deg, .. } = self.netlist.parts[part].1.model else {
+            unreachable!()
+        };
+        self.range_mounts.push(SensorMount {
+            part,
+            body: body.into(),
+            local,
+            clock: SampleClock::default(),
+            cone: cone(fov_deg),
+        });
+        Ok(())
+    }
+
+    pub fn mount_imu(&mut self, name: &str, body: &str, local: Transform) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::Imu { .. }))?;
+        self.imu_mounts.push(SensorMount {
+            part,
+            body: body.into(),
+            local,
+            clock: SampleClock::default(),
+            cone: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Couples a motor's output shaft to the hinge joint of `body` (its housing sits on the
+    /// parent). Its rotor inertia (× gear ratio²) and friction are added to the joint.
+    pub fn mount_motor(&mut self, name: &str, body: &str) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::DcMotor { .. }))?;
+        self.motors.push(MotorMount {
+            part,
+            body: body.into(),
+            drive: Drive::new(&self.netlist, &self.power, part),
+        });
+        Ok(())
+    }
+
+    /// Puts an encoder on a mounted motor's shaft.
+    pub fn mount_encoder(&mut self, name: &str, motor: &str) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::Encoder { .. }))?;
+        let motor_part = self.part_with(motor, |m| matches!(m, Model::DcMotor { .. }))?;
+        let mount = self
+            .motors
+            .iter()
+            .position(|m| m.part == motor_part)
+            .ok_or(format!("mount motor `{motor}` before its encoder"))?;
+        let model = |part: usize| &self.netlist.parts[part].1.model;
+        self.encoders.push(EncoderMount {
+            part,
+            motor: mount,
+            counts_per_rad: encoder_counts_per_rad(model(part), model(motor_part))
+                .expect("checked above"),
+            last_angle: 0.0,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn joint_extras(&self) -> JointExtras {
+        self.motors
+            .iter()
+            .filter_map(|m| {
+                let p = DcMotorParams::from_model(&self.netlist.parts[m.part].1.model)?;
+                Some((
+                    m.body.clone(),
+                    (p.reflected_inertia_kg_m2, p.friction_torque_nm),
+                ))
+            })
+            .collect()
+    }
+
+    fn name(&self, part: usize) -> &str {
+        &self.netlist.parts[part].0
+    }
+
+    pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
+        for m in &self.motors {
+            spec.add_actuator()
+                .with_name(&format!("{prefix}{}", self.name(m.part)))
+                .with_trntype(MjtTrn::mjTRN_JOINT)
+                .with_target(&format!("{prefix}{}", m.body));
+        }
+        for imu in &self.imu_mounts {
+            let site = format!("{prefix}{}", self.name(imu.part));
+            let Some(body) = spec.body_mut(&format!("{prefix}{}", imu.body)) else {
+                continue;
+            };
+            body.add_site()
+                .with_name(&site)
+                .with_pos(vec_to_mj(imu.local.translation))
+                .with_quat(quat_to_mj(imu.local.rotation));
+            spec.add_sensor()
+                .with_name(&format!("{site} accel"))
+                .with_type(MjtSensor::mjSENS_ACCELEROMETER)
+                .with_objtype(MjtObjBase::mjOBJ_SITE)
+                .with_objname(&site);
+            spec.add_sensor()
+                .with_name(&format!("{site} gyro"))
+                .with_type(MjtSensor::mjSENS_GYRO)
+                .with_objtype(MjtObjBase::mjOBJ_SITE)
+                .with_objname(&site);
+        }
+    }
+
+    pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>) {
+        let model = ids.model;
+        let motors: Vec<_> = self
+            .motors
+            .iter()
+            .map(|m| {
+                let joint = ids.joint_of(&m.body)?;
+                let actuator = ids.actuator(self.name(m.part))?;
+                Some((
+                    actuator,
+                    model.jnt_qposadr()[joint] as usize,
+                    model.jnt_dofadr()[joint] as usize,
+                ))
+            })
+            .collect();
+        for (m, link) in self.motors.iter().zip(&motors) {
+            if link.is_none() {
+                warn!(
+                    "motor `{}`: body `{}` has no hinge joint",
+                    self.name(m.part),
+                    m.body
+                );
+            }
+        }
+        let sensor_adr = |name: String| ids.sensor(&name).map(|s| model.sensor_adr()[s] as usize);
+        let imus = self
+            .imu_mounts
+            .iter()
+            .map(|imu| {
+                let site = self.name(imu.part).to_string();
+                Some((
+                    sensor_adr(format!("{site} accel"))?,
+                    sensor_adr(format!("{site} gyro"))?,
+                ))
+            })
+            .collect();
+        let range_bodies = self
+            .range_mounts
+            .iter()
+            .map(|r| ids.body(&r.body))
+            .collect();
+        self.links = Links {
+            motors,
+            range_bodies,
+            imus,
+            own_bodies,
+        };
+    }
+
+    pub fn set_battery_soc(&mut self, part: &str, soc: f32) {
+        if let Some((i, _)) = self.netlist.part(part) {
+            self.state.battery_soc.insert(i, soc.clamp(0.0, 1.0));
+        }
+    }
+
+    /// The model that the onboard computers run.
+    pub fn set_workload(&mut self, workload: Workload) {
+        self.workload = workload;
+    }
+
+    /// Asks the onboard computers for a decision: `command` reaches the firmware once the
+    /// inference that computes it is done. While one is running, only the newest request waits.
+    pub fn send_command(&mut self, command: PolicyCommand) {
+        for (&i, computer) in &mut self.state.computers {
+            if self.state.powered[i] {
+                computer.request(command);
+            }
+        }
+    }
+}
+
+/// Temperature of the air around the robots, °C.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct AmbientTemperature(pub f32);
+
+impl Default for AmbientTemperature {
+    fn default() -> Self {
+        Self(25.0)
+    }
+}
+
+/// Simulation RNG for sensor noise, seeded from `SimSeed`.
+#[derive(Resource)]
+pub struct SimRng(pub ChaCha8Rng);
+
+impl Circuit {
+    /// Sensors, the controller and motor torques, before a physics step.
+    pub(crate) fn before_step(
+        &mut self,
+        data: &mut Data,
+        radio: Option<Radio>,
+        rng: &mut ChaCha8Rng,
+    ) {
+        self.sense(data, rng);
+        self.control(radio.unwrap_or_default());
+        self.drive_motors(data);
+    }
+
+    /// Encoders, computers and the power net, after a physics step of `dt`.
+    pub(crate) fn after_step(&mut self, data: &Data, ambient: AmbientTemperature, dt: f32) {
+        self.state.time_s += dt;
+        self.count_encoders(data);
+        self.run_computers(ambient.0, dt);
+        self.solve_power(dt);
+    }
+}

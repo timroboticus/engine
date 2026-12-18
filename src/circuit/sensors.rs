@@ -1,0 +1,218 @@
+//! Range sensors, IMUs and encoders.
+
+use std::collections::HashSet;
+use std::f32::consts::TAU;
+
+use bevy::prelude::*;
+use rand::Rng;
+use rand_chacha::ChaCha8Rng;
+use rand_distr::StandardNormal;
+
+use super::{Circuit, ImuReading};
+use crate::catalog::Model;
+use crate::mj::{quat_from_mj, vec_from_mj, vec_to_mj};
+use crate::sim::Data;
+
+/// When a sensor measures next.
+#[derive(Default)]
+pub(super) struct SampleClock(f32);
+
+impl SampleClock {
+    fn due(&mut self, now: f32, rate_hz: f32) -> bool {
+        if now + 1e-6 < self.0 {
+            return false;
+        }
+        self.0 = (self.0 + 1.0 / rate_hz).max(now);
+        true
+    }
+}
+
+pub(super) struct EncoderMount {
+    pub part: usize,
+    /// Index of the motor mount whose shaft it sits on.
+    pub motor: usize,
+    pub counts_per_rad: f32,
+    pub last_angle: f32,
+}
+
+/// Counts per radian of a geared motor's output shaft, for an encoder on its rotor.
+pub fn encoder_counts_per_rad(encoder: &Model, motor: &Model) -> Option<f32> {
+    match (encoder, motor) {
+        (
+            Model::Encoder {
+                counts_per_motor_rev,
+                ..
+            },
+            Model::DcMotor { gear_ratio, .. },
+        ) => Some(counts_per_motor_rev * gear_ratio / TAU),
+        _ => None,
+    }
+}
+
+impl Circuit {
+    fn body_pose(data: &Data, body: usize) -> Transform {
+        Transform::from_translation(vec_from_mj(&data.xpos()[body]))
+            .with_rotation(quat_from_mj(&data.xquat()[body]))
+    }
+
+    pub(super) fn sense(&mut self, data: &mut Data, rng: &mut ChaCha8Rng) {
+        let now = self.state.time_s;
+        for k in 0..self.range_mounts.len() {
+            let (part, local) = (self.range_mounts[k].part, self.range_mounts[k].local);
+            let Model::RangeSensor {
+                min_range_m,
+                max_range_m,
+                rate_hz,
+                noise_fraction,
+                resolution_m,
+                ..
+            } = self.netlist.parts[part].1.model
+            else {
+                continue;
+            };
+            if !self.range_mounts[k].clock.due(now, rate_hz) {
+                continue;
+            }
+            let Some(Some(body)) = self.links.range_bodies.get(k).copied() else {
+                continue;
+            };
+            if !self.state.powered[part] {
+                self.state.ranges_m.insert(part, None);
+                self.state.rays.remove(&part);
+                continue;
+            }
+            let pose = Self::body_pose(data, body) * local;
+            let mut nearest: Option<f32> = None;
+            let rays = self.state.rays.entry(part).or_default();
+            rays.clear();
+            for &ray in &self.range_mounts[k].cone {
+                let dir = pose.rotation * ray * Vec3::NEG_Z;
+                let distance = cast(
+                    data,
+                    pose.translation,
+                    dir,
+                    max_range_m,
+                    &self.links.own_bodies,
+                );
+                rays.push((
+                    pose.translation,
+                    pose.translation + dir * distance.unwrap_or(max_range_m),
+                    distance.is_some(),
+                ));
+                if let Some(d) = distance {
+                    nearest = Some(nearest.map_or(d, |n: f32| n.min(d)));
+                }
+            }
+            let reading = nearest.map(|d| {
+                let noise: f32 = rng.sample(StandardNormal);
+                let noisy = d * (1.0 + noise_fraction * noise);
+                ((noisy / resolution_m).round() * resolution_m).clamp(min_range_m, max_range_m)
+            });
+            self.state.ranges_m.insert(part, reading);
+        }
+
+        for k in 0..self.imu_mounts.len() {
+            let part = self.imu_mounts[k].part;
+            let Model::Imu {
+                rate_hz,
+                accel_range_g,
+                gyro_range_dps,
+                accel_noise_g_per_sqrt_hz,
+                gyro_noise_dps_per_sqrt_hz,
+                ..
+            } = self.netlist.parts[part].1.model
+            else {
+                continue;
+            };
+            let Some(Some((accel_adr, gyro_adr))) = self.links.imus.get(k).copied() else {
+                continue;
+            };
+            if !self.imu_mounts[k].clock.due(now, rate_hz) || !self.state.powered[part] {
+                continue;
+            }
+            let read = |adr: usize| {
+                let s = &data.sensordata()[adr..adr + 3];
+                vec_from_mj(&[s[0], s[1], s[2]])
+            };
+            // Noise density × sqrt(bandwidth), with the bandwidth at half the output rate.
+            let bandwidth = (rate_hz / 2.0).sqrt();
+            let mut noise = || {
+                Vec3::new(
+                    rng.sample(StandardNormal),
+                    rng.sample(StandardNormal),
+                    rng.sample(StandardNormal),
+                )
+            };
+            let g = 9.81;
+            let accel = (read(accel_adr) + noise() * accel_noise_g_per_sqrt_hz * g * bandwidth)
+                .clamp(
+                    Vec3::splat(-accel_range_g * g),
+                    Vec3::splat(accel_range_g * g),
+                );
+            let gyro_limit = gyro_range_dps.to_radians();
+            let gyro = (read(gyro_adr)
+                + noise() * gyro_noise_dps_per_sqrt_hz.to_radians() * bandwidth)
+                .clamp(Vec3::splat(-gyro_limit), Vec3::splat(gyro_limit));
+            self.state.imus.insert(
+                part,
+                ImuReading {
+                    accel_mps2: accel,
+                    gyro_rad_s: gyro,
+                },
+            );
+        }
+    }
+
+    pub(super) fn count_encoders(&mut self, data: &Data) {
+        for encoder in &mut self.encoders {
+            let Some(Some((_, qpos, _))) = self.links.motors.get(encoder.motor).copied() else {
+                continue;
+            };
+            let angle = data.qpos()[qpos] as f32;
+            if self.state.powered[encoder.part] {
+                let total = self.state.encoder_counts.entry(encoder.part).or_insert(0);
+                let before = (encoder.last_angle * encoder.counts_per_rad).floor() as i64;
+                let after = (angle * encoder.counts_per_rad).floor() as i64;
+                *total += after - before;
+            }
+            encoder.last_angle = angle;
+        }
+    }
+}
+
+/// Distance along a ray to the first geom not in `own` bodies, within `max`.
+fn cast(data: &mut Data, origin: Vec3, dir: Vec3, max: f32, own: &HashSet<usize>) -> Option<f32> {
+    let mut travelled = 0.0;
+    for _ in 0..8 {
+        let from = origin + dir * travelled;
+        let (geom, distance) = data.ray(&vec_to_mj(from), &vec_to_mj(dir), None, true, None, None);
+        let geom = geom?;
+        let reach = travelled + distance as f32;
+        if reach > max {
+            return None;
+        }
+        let body = data.model().geom_bodyid()[geom] as usize;
+        if !own.contains(&body) {
+            return Some(reach);
+        }
+        travelled = reach + 1e-4;
+    }
+    None
+}
+
+/// Rays covering a cone, relative to its axis: the axis plus two rings.
+pub(super) fn cone(fov_deg: f32) -> Vec<Quat> {
+    let half_angle = (fov_deg / 2.0).to_radians();
+    let ray = |yaw, pitch| Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let mut rays = vec![ray(0.0, 0.0)];
+    for (ring, count) in [(0.5, 6), (1.0, 10)] {
+        for k in 0..count {
+            let a = TAU * k as f32 / count as f32;
+            rays.push(ray(
+                half_angle * ring * a.cos(),
+                half_angle * ring * a.sin(),
+            ));
+        }
+    }
+    rays
+}
