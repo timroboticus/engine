@@ -52,6 +52,13 @@ const COMPUTER: &str = r#"(
             fan: Some((on_c: 60.0, off_c: 55.0, resistance_k_per_w: 3.8)))),
 )"#;
 
+const LAMP: &str = r#"(
+    id: "LAMP", name: "lamp", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.01, 0.01, 0.01), material: "abs",
+    pins: {"5V": PowerIn},
+    power: [(pin: "5V", min_v: 4.5, max_v: 5.5, current_a: AMPS)],
+    model: Passive,
+)"#;
 const TOF: &str = r#"(
     id: "tof", name: "I2C range sensor", manufacturer: "test", datasheet: "-", mass_kg: 0.001,
     size_m: (0.01, 0.01, 0.01), material: "abs",
@@ -116,6 +123,11 @@ fn catalog() -> PartCatalog {
         ("motor", MOTOR),
     ] {
         catalog.add_part_ron(name, text).unwrap();
+    }
+    // Different currents, so that the order they are added in shows in the last bit.
+    for (id, amps) in [("lamp1", "0.1"), ("lamp2", "0.2"), ("lamp3", "0.3")] {
+        let text = LAMP.replace("LAMP", id).replace("AMPS", amps);
+        catalog.add_part_ron(id, &text).unwrap();
     }
     catalog
 }
@@ -342,11 +354,25 @@ impl Controller for Obey {
 /// Runs the computer with an inference of `macs` requested 20 times per second.
 fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
     let mut app = headless_app(0);
-    let mut assembly = assembly(&[("buck.OUT", "pi.5V"), ("pi.TX", "mcu.RX")], &[]);
-    assembly.parts.push(PartInstance {
-        name: "pi".into(),
-        part: "computer".into(),
-    });
+    let wires = [
+        ("buck.OUT", "pi.5V"),
+        ("pi.TX", "mcu.RX"),
+        ("buck.OUT", "lamp1.5V"),
+        ("buck.OUT", "lamp2.5V"),
+        ("buck.OUT", "lamp3.5V"),
+    ];
+    let mut assembly = assembly(&wires, &[]);
+    for (name, part) in [
+        ("pi", "computer"),
+        ("lamp1", "lamp1"),
+        ("lamp2", "lamp2"),
+        ("lamp3", "lamp3"),
+    ] {
+        assembly.parts.push(PartInstance {
+            name: name.into(),
+            part: part.into(),
+        });
+    }
     let mut catalog = catalog();
     let battery = catalog.parts.get_mut("pack").unwrap();
     if let engine::catalog::Model::Battery {
@@ -411,4 +437,13 @@ fn hot_computer_throttles_then_shuts_down() {
     assert!(pi(&oven).shut_down);
     assert_eq!(pi(&oven).command, None);
     assert_eq!(oven.outputs["D3"], 0.0);
+}
+
+#[test]
+fn circuits_are_deterministic_to_the_last_bit() {
+    let run = || compute(1e8, 25.0, 0.1).state.battery_current_a[&0].to_bits();
+    let first = run();
+    for _ in 0..20 {
+        assert_eq!(run(), first);
+    }
 }

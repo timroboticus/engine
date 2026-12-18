@@ -1,6 +1,6 @@
 //! Wiring parts together, and checking the result the way an electronics engineer would.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -88,16 +88,16 @@ pub enum InputSource {
 #[derive(Clone, Debug)]
 pub struct Netlist {
     pub parts: Arc<Vec<(String, PartSpec)>>,
-    pub index: HashMap<String, usize>,
+    pub index: BTreeMap<String, usize>,
     /// Each powered input pin and the output pin feeding it.
-    pub feeds: HashMap<PinId, PinId>,
+    pub feeds: BTreeMap<PinId, PinId>,
     pub controller: Option<usize>,
     /// Devices whose interface pins all reach the controller.
     pub readable: BTreeSet<usize>,
     /// Driver input pins and what drives them.
-    pub driver_inputs: HashMap<PinId, InputSource>,
+    pub driver_inputs: BTreeMap<PinId, InputSource>,
     /// Motor part -> (driver part, channel index).
-    pub motor_channel: HashMap<usize, (usize, usize)>,
+    pub motor_channel: BTreeMap<usize, (usize, usize)>,
 }
 
 impl Netlist {
@@ -113,7 +113,7 @@ impl Netlist {
     pub fn build(assembly: &Assembly, catalog: &PartCatalog) -> (Option<Netlist>, Report) {
         let mut report = Report::default();
         let mut parts = Vec::new();
-        let mut index = HashMap::new();
+        let mut index = BTreeMap::new();
         for instance in &assembly.parts {
             match catalog.parts.get(&instance.part) {
                 Some(spec) => {
@@ -131,11 +131,11 @@ impl Netlist {
         let mut net = Netlist {
             parts: Arc::new(parts),
             index,
-            feeds: HashMap::new(),
+            feeds: BTreeMap::new(),
             controller: None,
             readable: BTreeSet::new(),
-            driver_inputs: HashMap::new(),
-            motor_channel: HashMap::new(),
+            driver_inputs: BTreeMap::new(),
+            motor_channel: BTreeMap::new(),
         };
         let mut checker = Checker::new(&net);
         for (a, b) in &assembly.wires {
@@ -246,9 +246,9 @@ impl Netlist {
 }
 
 struct Checker {
-    feeds: HashMap<PinId, PinId>,
+    feeds: BTreeMap<PinId, PinId>,
     /// Union-find over signal pins.
-    parent: HashMap<PinId, PinId>,
+    parent: BTreeMap<PinId, PinId>,
     ties: Vec<(PinId, PinId)>,
     motor_links: Vec<(PinId, PinId)>,
 }
@@ -256,8 +256,8 @@ struct Checker {
 impl Checker {
     fn new(_net: &Netlist) -> Self {
         Self {
-            feeds: HashMap::new(),
-            parent: HashMap::new(),
+            feeds: BTreeMap::new(),
+            parent: BTreeMap::new(),
             ties: Vec::new(),
             motor_links: Vec::new(),
         }
@@ -337,7 +337,7 @@ impl Checker {
         for members in nets.values() {
             check_signal_net(net, members, report);
         }
-        let tied: HashMap<PinId, PinId> = self
+        let tied: BTreeMap<PinId, PinId> = self
             .ties
             .iter()
             .map(|(src, dst)| (dst.clone(), src.clone()))
@@ -618,7 +618,7 @@ fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
 fn check_signal_net(net: &Netlist, members: &[PinId], report: &mut Report) {
     let mut outputs = Vec::new();
     let mut inputs = Vec::new();
-    let mut addresses: HashMap<u8, PinId> = HashMap::new();
+    let mut addresses: BTreeMap<u8, PinId> = BTreeMap::new();
     for id in members {
         match net.pin(id) {
             Pin::Signal { dir, level, .. } => {
