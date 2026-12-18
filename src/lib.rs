@@ -6,6 +6,7 @@ pub mod arena;
 pub mod assembly;
 pub mod catalog;
 pub mod circuit;
+pub mod computer;
 mod mj;
 pub mod scene;
 pub mod sim;
@@ -19,8 +20,10 @@ pub mod prelude {
     pub use crate::assembly::{Assembly, Issue, IssueSeverity, Netlist, PartInstance, Report};
     pub use crate::catalog::{MaterialSpec, PartCatalog, PartSpec};
     pub use crate::circuit::{
-        Circuit, CircuitState, Controller, DcMotorParams, ImuReading, McuIo, MotorState, Radio,
+        AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading, McuIo,
+        MotorState, Radio,
     };
+    pub use crate::computer::{ComputerState, PolicyCommand, Workload};
     pub use crate::scene::{
         BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies, ball_caster,
     };

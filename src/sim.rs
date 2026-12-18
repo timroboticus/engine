@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bevy::{mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy};
+use bevy::{
+    ecs::schedule::SingleThreadedExecutor, mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy,
+};
 use mujoco_rs::prelude::*;
 use mujoco_rs::wrappers::mj_editing::MjsBody;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-use crate::circuit::{Circuit, Radio, SimRng};
+use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies};
 use crate::visual::{ShapeVisual, VisualShape};
@@ -36,6 +38,7 @@ impl Plugin for SimPlugin {
             .insert_resource(SimRng(ChaCha8Rng::seed_from_u64(self.seed ^ 0x5EED)))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .init_resource::<Physics>()
+            .init_resource::<AmbientTemperature>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
@@ -55,7 +58,15 @@ pub fn headless_app(seed: u64) -> App {
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1.0 / TIMESTEP_HZ,
     )));
+    // Training runs many of these at once, one per thread; parallel systems would only compete.
+    app.add_plugins(single_threaded);
     app
+}
+
+fn single_threaded(app: &mut App) {
+    for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
+        schedule.set_executor(SingleThreadedExecutor::new());
+    }
 }
 
 /// The MuJoCo world: everything spawned as [`BodyTree`] and [`StaticGeom`], compiled into one
@@ -68,6 +79,9 @@ pub struct Physics {
     compiled: Vec<Entity>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
+    /// Per geom: the [`BodyTree`] or [`StaticGeom`] entity it belongs to.
+    geom_owner: Vec<Entity>,
+    touches: BTreeSet<(Entity, Entity)>,
 }
 
 impl Default for Physics {
@@ -78,6 +92,8 @@ impl Default for Physics {
             data: None,
             compiled: Vec::new(),
             bodies: Vec::new(),
+            geom_owner: Vec::new(),
+            touches: BTreeSet::new(),
         }
     }
 }
@@ -91,6 +107,27 @@ impl Physics {
     /// The compiled model, e.g. to save it as MJCF for inspection.
     pub fn model(&self) -> Option<&MjModel> {
         self.model.as_deref()
+    }
+
+    /// The static geoms and other trees that a tree touched at any moment of the last update.
+    pub fn touching(&self, tree: Entity) -> impl Iterator<Item = Entity> + '_ {
+        self.touches.iter().filter_map(move |&(a, b)| {
+            if a == tree {
+                Some(b)
+            } else {
+                (b == tree).then_some(a)
+            }
+        })
+    }
+
+    fn record_touches(&mut self) {
+        let Some(data) = &self.data else { return };
+        for contact in data.contact() {
+            let [a, b] = contact.geom.map(|g| self.geom_owner[g as usize]);
+            if a != b {
+                self.touches.insert((a.min(b), a.max(b)));
+            }
+        }
     }
 
     /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
@@ -233,8 +270,20 @@ fn compile(world: &mut World) {
                 .insert(ShapeVisual::new(visual_shape(&geom.shape), geom.color));
         }
     }
-    world.resource_mut::<Physics>().bodies = bodies;
+    // Static geoms are compiled first, in order; the rest belong to trees.
+    let mut geom_owner: Vec<Entity> = statics.iter().map(|(e, _, _)| *e).collect();
+    for (entity, def) in &trees {
+        geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def)));
+    }
+    assert_eq!(geom_owner.len(), model.ffi().ngeom as usize);
+    let mut physics = world.resource_mut::<Physics>();
+    physics.bodies = bodies;
+    physics.geom_owner = geom_owner;
     sync_transforms(world);
+}
+
+fn geom_count(def: &BodyDef) -> usize {
+    def.geoms.len() + def.children.iter().map(geom_count).sum::<usize>()
 }
 
 fn all_names(def: &BodyDef) -> Vec<String> {
@@ -406,22 +455,28 @@ fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut
 
 fn step(world: &mut World) {
     let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
+    let ambient = *world.resource::<AmbientTemperature>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
-        let Some(data) = physics.data.as_mut() else {
+        let physics = &mut *physics;
+        physics.touches.clear();
+        let Some(dt) = physics.data.as_ref().map(|d| d.model().ffi().opt.timestep) else {
             return;
         };
-        let dt = data.model().ffi().opt.timestep;
         let steps = (fixed_dt / dt).round().max(1.0) as usize;
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
             let mut circuits = world.query::<(&mut Circuit, Option<&Radio>)>();
             for _ in 0..steps {
+                let Some(data) = physics.data.as_mut() else {
+                    return;
+                };
                 for (mut circuit, radio) in circuits.iter_mut(world) {
                     circuit.before_step(data, radio.copied(), &mut rng.0);
                 }
                 data.step();
                 for (mut circuit, _) in circuits.iter_mut(world) {
-                    circuit.after_step(data, dt as f32);
+                    circuit.after_step(data, ambient, dt as f32);
                 }
+                physics.record_touches();
             }
         });
     });

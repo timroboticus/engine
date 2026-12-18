@@ -118,6 +118,48 @@ impl ArenaLayout {
             obstacles,
         }
     }
+
+    /// Spawns the floor, walls and obstacles as static geoms. Despawn every `StaticGeom` first
+    /// to replace an arena.
+    pub fn spawn(&self, commands: &mut Commands, config: &ArenaConfig) {
+        let floor = Vec3::new(self.size + 2.0, 0.2, self.size + 2.0);
+        let floor_material = config
+            .floor_material
+            .clone()
+            .unwrap_or_else(|| default_material("floor", 0.9));
+        let obstacle_material = config
+            .obstacle_material
+            .clone()
+            .unwrap_or_else(|| default_material("obstacle", 0.5));
+        commands.spawn((
+            Name::new("floor"),
+            StaticGeom(
+                GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)
+                    .colored(Color::srgb(0.35, 0.37, 0.33)),
+            ),
+            Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
+        ));
+        let blocks = self
+            .walls
+            .iter()
+            .map(|b| ("wall", b, Color::srgb(0.55, 0.55, 0.6)))
+            .chain(
+                self.obstacles
+                    .iter()
+                    .map(|b| ("obstacle", b, Color::srgb(0.7, 0.45, 0.25))),
+            );
+        for (name, block, color) in blocks {
+            commands.spawn((
+                Name::new(name),
+                StaticGeom(
+                    GeomDef::new(name, Shape::Box(block.size), 0.0, obstacle_material.clone())
+                        .colored(color),
+                ),
+                Transform::from_translation(block.center)
+                    .with_rotation(Quat::from_rotation_y(block.yaw)),
+            ));
+        }
+    }
 }
 
 /// Spawns a floor, walls and obstacles generated from [`SimSeed`] as static geoms.
@@ -133,7 +175,7 @@ impl Plugin for ArenaPlugin {
             Startup,
             move |mut commands: Commands, seed: Res<SimSeed>| {
                 let layout = ArenaLayout::generate(seed.0, &config);
-                spawn_arena(&mut commands, &layout, &config);
+                layout.spawn(&mut commands, &config);
                 commands.insert_resource(Arena(layout));
             },
         );
@@ -147,47 +189,6 @@ fn default_material(id: &str, friction: f32) -> MaterialSpec {
         friction,
         restitution: 0.0,
         source: String::new(),
-    }
-}
-
-fn spawn_arena(commands: &mut Commands, layout: &ArenaLayout, config: &ArenaConfig) {
-    let floor = Vec3::new(layout.size + 2.0, 0.2, layout.size + 2.0);
-    let floor_material = config
-        .floor_material
-        .clone()
-        .unwrap_or_else(|| default_material("floor", 0.9));
-    let obstacle_material = config
-        .obstacle_material
-        .clone()
-        .unwrap_or_else(|| default_material("obstacle", 0.5));
-    commands.spawn((
-        Name::new("floor"),
-        StaticGeom(
-            GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)
-                .colored(Color::srgb(0.35, 0.37, 0.33)),
-        ),
-        Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
-    ));
-    let blocks = layout
-        .walls
-        .iter()
-        .map(|b| ("wall", b, Color::srgb(0.55, 0.55, 0.6)))
-        .chain(
-            layout
-                .obstacles
-                .iter()
-                .map(|b| ("obstacle", b, Color::srgb(0.7, 0.45, 0.25))),
-        );
-    for (name, block, color) in blocks {
-        commands.spawn((
-            Name::new(name),
-            StaticGeom(
-                GeomDef::new(name, Shape::Box(block.size), 0.0, obstacle_material.clone())
-                    .colored(color),
-            ),
-            Transform::from_translation(block.center)
-                .with_rotation(Quat::from_rotation_y(block.yaw)),
-        ));
     }
 }
 

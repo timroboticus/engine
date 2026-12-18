@@ -11,7 +11,8 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 
 use crate::assembly::{InputSource, Netlist, PinId};
-use crate::catalog::{Model, Pin, PowerSource, interpolate};
+use crate::catalog::{Model, PartSpec, Pin, PowerSource, interpolate};
+use crate::computer::{ComputerSpec, ComputerState, PolicyCommand, Workload};
 use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::sim::{Data, JointExtras, ModelIds};
 
@@ -60,6 +61,7 @@ pub struct CircuitState {
     pub imus: BTreeMap<usize, ImuReading>,
     pub encoder_counts: BTreeMap<usize, i64>,
     pub motors: BTreeMap<usize, MotorState>,
+    pub computers: BTreeMap<usize, ComputerState>,
 }
 
 /// DC motor constants at the output shaft, derived from datasheet values.
@@ -141,6 +143,7 @@ pub struct Circuit {
     next_tick_s: f32,
     last_tick_s: f32,
     controller_was_on: bool,
+    workload: Workload,
     links: Links,
 }
 
@@ -153,6 +156,11 @@ impl Circuit {
         for (i, (_, spec)) in netlist.parts.iter().enumerate() {
             if matches!(spec.model, Model::Battery { .. }) {
                 state.battery_soc.insert(i, 1.0);
+            }
+            if matches!(spec.model, Model::Computer { .. }) {
+                state
+                    .computers
+                    .insert(i, ComputerState::new(AmbientTemperature::default().0));
             }
         }
         Self {
@@ -168,6 +176,7 @@ impl Circuit {
             next_tick_s: 0.0,
             last_tick_s: 0.0,
             controller_was_on: false,
+            workload: Workload::default(),
             links: Links::default(),
         }
     }
@@ -331,6 +340,65 @@ impl Circuit {
         }
     }
 
+    /// The model that the onboard computers run.
+    pub fn set_workload(&mut self, workload: Workload) {
+        self.workload = workload;
+    }
+
+    /// Asks the onboard computers for a decision: `command` reaches the firmware once the
+    /// inference that computes it is done. While one is running, only the newest request waits.
+    pub fn send_command(&mut self, command: PolicyCommand) {
+        for (&i, computer) in &mut self.state.computers {
+            if self.state.powered[i] {
+                computer.request(command);
+            }
+        }
+    }
+
+    /// Sets the computers to the temperature they reach when the workload has been running at
+    /// `rate_hz` for an hour, instead of starting cold.
+    pub fn warm_up(&mut self, rate_hz: f32, ambient: AmbientTemperature) {
+        for (&i, computer) in &mut self.state.computers {
+            let part = &self.netlist.parts[i].1;
+            let (Some(spec), Model::Computer { supply, .. }) =
+                (ComputerSpec::from_model(&part.model), &part.model)
+            else {
+                continue;
+            };
+            if let Some(Pin::PowerIn) = part.pins.get(supply)
+                && let Some((_, volts)) = self.netlist.voltage_range(&(i, supply.clone()))
+            {
+                let idle_a = idle_current(part, supply);
+                computer.warm_up(&spec, self.workload, rate_hz, ambient.0, volts, idle_a);
+            }
+        }
+    }
+
+    fn run_computers(&mut self, ambient_c: f32, dt: f32) {
+        let mut computers = std::mem::take(&mut self.state.computers);
+        for (&i, computer) in &mut computers {
+            let part = &self.netlist.parts[i].1;
+            let (Some(spec), Model::Computer { supply, .. }) =
+                (ComputerSpec::from_model(&part.model), &part.model)
+            else {
+                continue;
+            };
+            let volts = self.voltage(&(i, supply.clone()));
+            if volts == 0.0 {
+                computer.shut_down = false;
+            }
+            let mut power_w = 0.0;
+            if self.state.powered[i] {
+                computer.compute(&spec, self.workload, self.state.time_s, dt);
+                power_w = volts * (idle_current(part, supply) + computer.load_current_a);
+            } else {
+                computer.stop();
+            }
+            computer.heat(&spec, power_w, ambient_c, dt);
+        }
+        self.state.computers = computers;
+    }
+
     /// Voltage at a pin right now (0 when unpowered).
     pub fn voltage(&self, id: &PinId) -> f32 {
         self.voltage_depth(id, 0)
@@ -414,7 +482,7 @@ impl Circuit {
             let on = spec.power.iter().all(|r| {
                 let v = self.voltage(&(i, r.pin.clone()));
                 v >= r.min_v && v <= r.max_v
-            });
+            }) && !self.state.computers.get(&i).is_some_and(|c| c.shut_down);
             self.state.powered[i] = on;
         }
         for (i, (_, spec)) in parts.iter().enumerate() {
@@ -495,6 +563,12 @@ impl Circuit {
                     };
             }
         }
+        if let Model::Computer { supply, .. } = &spec.model
+            && supply == &input.1
+            && let Some(computer) = self.state.computers.get(&part)
+        {
+            total += computer.load_current_a;
+        }
         if let Model::MotorDriver { motor_supply, .. } = &spec.model
             && motor_supply == &input.1
         {
@@ -505,6 +579,24 @@ impl Circuit {
             }
         }
         total
+    }
+}
+
+fn idle_current(part: &PartSpec, supply: &str) -> f32 {
+    part.power
+        .iter()
+        .filter(|r| r.pin == supply)
+        .map(|r| r.current_a)
+        .sum()
+}
+
+/// Temperature of the air around the robots, °C.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct AmbientTemperature(pub f32);
+
+impl Default for AmbientTemperature {
+    fn default() -> Self {
+        Self(25.0)
     }
 }
 
@@ -545,6 +637,14 @@ impl McuIo<'_> {
             .and_then(|i| self.state.encoder_counts.get(&i).copied())
     }
 
+    /// Latest command from an onboard computer and its age in seconds. `None` before the first
+    /// one, and when the computer is off or not wired.
+    pub fn command(&self, device: &str) -> Option<(PolicyCommand, f32)> {
+        let i = self.device(device)?;
+        let (command, at) = self.state.computers.get(&i)?.command?;
+        Some((command, self.time_s - at))
+    }
+
     pub fn digital_write(&mut self, pin: &str, high: bool) {
         self.outputs
             .insert(pin.to_string(), if high { 1.0 } else { 0.0 });
@@ -573,10 +673,11 @@ impl Circuit {
         self.drive_motors(data);
     }
 
-    /// Encoders and the power net, after a physics step of `dt`.
-    pub(crate) fn after_step(&mut self, data: &Data, dt: f32) {
+    /// Encoders, computers and the power net, after a physics step of `dt`.
+    pub(crate) fn after_step(&mut self, data: &Data, ambient: AmbientTemperature, dt: f32) {
         self.state.time_s += dt;
         self.count_encoders(data);
+        self.run_computers(ambient.0, dt);
         self.solve_power(dt);
     }
 

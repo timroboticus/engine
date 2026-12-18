@@ -20,9 +20,10 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   gravity −9.81 Y) at `PHYSICS_HZ` (960 Hz), advanced 16 steps per fixed 60 Hz update
   (`TIMESTEP_HZ`). Circuits run inside each physics step. Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
-  `model()`; set `physics_hz` before the first update to change the rate.
+  `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
+  trees' roots and static geoms, including the floor); set `physics_hz` before the first update to change the rate.
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
-  Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
+  Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
 
@@ -49,6 +50,8 @@ What is simulated, in the Bevy frame:
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
   optional `floor_material` / `obstacle_material`.
 - `ArenaLayout::generate(seed, &config)`: deterministic layout (`walls`, `obstacles` as `Block`s).
+- `ArenaLayout::spawn(&mut Commands, &config)`: spawns a layout yourself, for example to replace
+  an arena (despawn the old `StaticGeom`s first).
 - `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
   inserts the layout as the `Arena` resource.
 
@@ -61,7 +64,7 @@ What is simulated, in the Bevy frame:
   `I2c{address, level}`, `Motor`. `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `LevelShifter`, `BallCaster`. These are the behaviours the engine simulates; a new kind of
+  `MotorDriver`, `LevelShifter`, `BallCaster`, `Computer`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution }`. In a contact the higher of the two
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is kept for reference only.
@@ -93,8 +96,27 @@ What is simulated, in the Bevy frame:
 - `McuIo`: `range_m(device)`, `imu(device)`, `encoder_count(device)` (only if the device is wired
   to the MCU and powered), `digital_write(pin, high)`, `pwm_write(pin, duty)`, `radio(channel)`,
   `time_s`, `dt_s`.
+- `Circuit::send_command(PolicyCommand)`: hands an input to the model on the robot's computer;
+  firmware reads the answer with `McuIo::command(computer) -> Option<(PolicyCommand, age_s)>`
+  once the inference is done.
 - `Radio { channels }`: host input the MCU can read, like an RC receiver.
 - `DcMotorParams::from_model`: motor constants at the output shaft.
+
+### Onboard computers (`computer`)
+A `Model::Computer` part (such as a Raspberry Pi) isn't simulated beyond what its work costs the
+robot: weight, current, heat and delay. Describe the work, and the rest follows:
+- `Circuit::set_workload(Workload { macs })`: the size of the model it runs, in
+  multiply-accumulates per inference. One inference takes `overhead_s + 2·macs / (gflops ·
+  inference_efficiency · speed)`. While busy, the newest request waits and older ones are
+  dropped, so a model that is too big lowers the real control rate.
+- Supply current rises from idle to full load with the share of time spent computing. All of it
+  becomes heat in one thermal mass, `C·dT/dt = P − (T − T_ambient)/R`, where a fan lowers `R`.
+- It slows down between `throttle_start_c` and `throttle_full_c`. At `shutdown_c` it turns off
+  until its power is cut.
+- `Circuit::warm_up(rate_hz, AmbientTemperature)`: starts at the temperature it settles at when
+  asked `rate_hz` times per second, instead of at air temperature.
+- `CircuitState.computers[part]: ComputerState`: temperature, fan, speed, latency, utilisation,
+  `shut_down`, last command. Resource `AmbientTemperature(°C)`, default 25.
 
 ### Visuals (`visual`)
 - `ShapeVisual { shape: VisualShape, color }`: how an entity looks. Ignored when headless. Geoms
@@ -112,7 +134,7 @@ What is simulated, in the Bevy frame:
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.4.1" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.5.0" }
 bevy = "0.20.1"
 ```
 

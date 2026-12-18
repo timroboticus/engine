@@ -1,6 +1,7 @@
 //! Wiring parts together, and checking the result the way an electronics engineer would.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -86,7 +87,7 @@ pub enum InputSource {
 /// A validated assembly, resolved for simulation.
 #[derive(Clone, Debug)]
 pub struct Netlist {
-    pub parts: Vec<(String, PartSpec)>,
+    pub parts: Arc<Vec<(String, PartSpec)>>,
     pub index: HashMap<String, usize>,
     /// Each powered input pin and the output pin feeding it.
     pub feeds: HashMap<PinId, PinId>,
@@ -128,7 +129,7 @@ impl Netlist {
             }
         }
         let mut net = Netlist {
-            parts,
+            parts: Arc::new(parts),
             index,
             feeds: HashMap::new(),
             controller: None,
@@ -388,6 +389,7 @@ impl Checker {
             let spec = net.parts[i].1.clone();
             match &spec.model {
                 Model::RangeSensor { interface, .. }
+                | Model::Computer { interface, .. }
                 | Model::Imu { interface, .. }
                 | Model::Encoder { interface, .. } => {
                     let mut ok = true;
@@ -530,7 +532,7 @@ fn check_current(net: &Netlist, report: &mut Report) {
             let peak = peak_current(net, &id, 0);
             if peak > limit {
                 report.warn(format!(
-                    "{name}.{pin} may need {peak:.2} A at peak (motors stalled), above its {limit:.2} A {what} current"
+                    "{name}.{pin} may need {peak:.2} A at peak (motors stalled, computer busy), above its {limit:.2} A {what} current"
                 ));
             }
         }
@@ -577,6 +579,15 @@ fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
                 _ => out_current,
             };
         }
+    }
+    if let Model::Computer {
+        supply,
+        full_load_extra_a,
+        ..
+    } = &spec.model
+        && supply == &input.1
+    {
+        total += full_load_extra_a;
     }
     if let Model::MotorDriver {
         motor_supply,

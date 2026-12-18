@@ -166,6 +166,22 @@ pub enum Model {
         continuous_current_a: f32,
         peak_current_a: f32,
     },
+    /// An onboard computer running a trained model. Its idle current is the `power` entry of
+    /// `supply`.
+    Computer {
+        /// Pins that must reach the microcontroller for it to receive commands.
+        interface: Vec<String>,
+        supply: String,
+        /// Drawn from `supply` on top of idle when fully busy.
+        full_load_extra_a: f32,
+        /// Sustained speed, such as its Linpack result.
+        gflops: f32,
+        /// Part of `gflops` that neural network inference reaches.
+        inference_efficiency: f32,
+        /// Time per inference that doesn't depend on the model's size.
+        overhead_s: f32,
+        thermal: Thermal,
+    },
     /// Passes signals between paired pins, translating levels.
     LevelShifter { pairs: Vec<(String, String)> },
     /// A ball rolling freely in a housing (`material` is the housing's).
@@ -175,6 +191,30 @@ pub enum Model {
         height_m: f32,
         ball_material: String,
     },
+}
+
+/// One lump of heat capacity, cooled by the ambient air.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Thermal {
+    /// To ambient, with the fan off.
+    pub resistance_k_per_w: f32,
+    #[serde(default)]
+    pub fan: Option<Fan>,
+    pub heat_capacity_j_per_k: f32,
+    /// The clock slows down linearly from `throttle_start_c` to `throttle_full_c`, where it runs
+    /// at `throttled_speed` (a fraction of full speed).
+    pub throttle_start_c: f32,
+    pub throttle_full_c: f32,
+    pub throttled_speed: f32,
+    pub shutdown_c: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Fan {
+    pub on_c: f32,
+    pub off_c: f32,
+    /// To ambient, with the fan running.
+    pub resistance_k_per_w: f32,
 }
 
 /// One H-bridge: `in1`/`in2` pick direction, `pwm` sets duty, `out` goes to the motor.

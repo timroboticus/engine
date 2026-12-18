@@ -29,6 +29,13 @@ fn drop_box(seed: u64) -> Transform {
     for _ in 0..(3.0 * TIMESTEP_HZ) as usize {
         app.update();
     }
+    let names: Vec<_> = app
+        .world()
+        .resource::<Physics>()
+        .touching(entity)
+        .map(|e| app.world().get::<Name>(e).unwrap().as_str())
+        .collect();
+    assert_eq!(names, ["floor"]);
     *app.world().get::<Transform>(entity).unwrap()
 }
 

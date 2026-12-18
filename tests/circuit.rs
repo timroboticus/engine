@@ -29,11 +29,27 @@ const MCU: &str = r#"(
         "D1": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
         "D2": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
         "D3": Signal(dir: InOut, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5), pwm: true),
+        "RX": Signal(dir: In, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5)),
         "I2C": I2c(address: None, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.5)),
     },
     power: [(pin: "5V", min_v: 4.4, max_v: 6.0, current_a: 0.0),
             (pin: "3V3", min_v: 3.0, max_v: 3.6, current_a: 0.05)],
     model: Microcontroller(loop_rate_hz: 1000.0, pwm_channels: 16),
+)"#;
+
+const COMPUTER: &str = r#"(
+    id: "computer", name: "onboard computer", manufacturer: "test", datasheet: "-", mass_kg: 0.05,
+    size_m: (0.05, 0.02, 0.05), material: "abs",
+    pins: {
+        "5V": PowerIn,
+        "TX": Signal(dir: Out, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.0)),
+    },
+    power: [(pin: "5V", min_v: 4.6, max_v: 5.5, current_a: 0.56)],
+    model: Computer(interface: ["TX"], supply: "5V", full_load_extra_a: 1.38, gflops: 40.0,
+        inference_efficiency: 0.25, overhead_s: 0.0005,
+        thermal: (resistance_k_per_w: 7.0, heat_capacity_j_per_k: 22.0,
+            throttle_start_c: 80.0, throttle_full_c: 85.0, throttled_speed: 0.6, shutdown_c: 110.0,
+            fan: Some((on_c: 60.0, off_c: 55.0, resistance_k_per_w: 3.8)))),
 )"#;
 
 const TOF: &str = r#"(
@@ -93,6 +109,7 @@ fn catalog() -> PartCatalog {
         ("battery", BATTERY),
         ("buck", BUCK),
         ("mcu", MCU),
+        ("computer", COMPUTER),
         ("tof", TOF),
         ("sonar", SONAR),
         ("driver", DRIVER),
@@ -310,4 +327,88 @@ fn range_sensor_sees_a_wall() {
     let range = circuit.state.ranges_m.values().next().copied().flatten();
     let range = range.expect("the wall is in range");
     assert!((range - 0.6).abs() < 0.05, "range {range} m");
+}
+
+/// Drives a pin with the first channel of the computer's commands.
+struct Obey;
+
+impl Controller for Obey {
+    fn tick(&mut self, io: &mut McuIo) {
+        let duty = io.command("pi").map_or(0.0, |(c, _)| c[0]);
+        io.pwm_write("D3", duty);
+    }
+}
+
+/// Runs the computer with an inference of `macs` requested 20 times per second.
+fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
+    let mut app = headless_app(0);
+    let mut assembly = assembly(&[("buck.OUT", "pi.5V"), ("pi.TX", "mcu.RX")], &[]);
+    assembly.parts.push(PartInstance {
+        name: "pi".into(),
+        part: "computer".into(),
+    });
+    let mut catalog = catalog();
+    let battery = catalog.parts.get_mut("pack").unwrap();
+    if let engine::catalog::Model::Battery {
+        cell_capacity_ah, ..
+    } = &mut battery.model
+    {
+        *cell_capacity_ah = 10.0;
+    }
+    let (net, report) = Netlist::build(&assembly, &catalog);
+    let mut circuit = Circuit::new(net.unwrap_or_else(|| panic!("{report}")), Obey);
+    circuit.set_workload(Workload { macs });
+    app.insert_resource(AmbientTemperature(ambient_c));
+    circuit.warm_up(20.0, AmbientTemperature(ambient_c));
+    let body = BodyTree(BodyDef::new("board", JointDef::Fixed));
+    let robot = app.world_mut().spawn((body, circuit)).id();
+    app.finish();
+    app.cleanup();
+    for i in 0..(seconds * TIMESTEP_HZ as f32) as usize {
+        if i % 3 == 1 {
+            let mut circuit = app.world_mut().get_mut::<Circuit>(robot).unwrap();
+            circuit.send_command([0.5; 8]);
+        }
+        app.update();
+    }
+    app.world_mut().entity_mut(robot).take::<Circuit>().unwrap()
+}
+
+fn pi(circuit: &Circuit) -> &ComputerState {
+    circuit.state.computers.values().next().unwrap()
+}
+
+#[test]
+fn computer_heats_with_the_size_of_its_model() {
+    let small = compute(1e4, 25.0, 2.0);
+    let large = compute(1e9, 25.0, 2.0);
+    assert!(
+        (pi(&small).temperature_c - 45.0).abs() < 1.5,
+        "{:?}",
+        pi(&small)
+    );
+    assert!(
+        (pi(&large).temperature_c - 62.0).abs() < 2.0,
+        "{:?}",
+        pi(&large)
+    );
+    assert_eq!(small.outputs["D3"], 0.5);
+    let current = |c: &Circuit| c.state.battery_current_a[&0];
+    assert!(
+        current(&large) > current(&small) + 0.5,
+        "the battery feels the load"
+    );
+}
+
+#[test]
+fn hot_computer_throttles_then_shuts_down() {
+    let warm = compute(1e8, 25.0, 2.0);
+    let hot = compute(1e8, 60.0, 2.0);
+    assert!(pi(&hot).speed < 1.0, "{:?}", pi(&hot));
+    assert!(pi(&hot).latency_s > pi(&warm).latency_s);
+
+    let oven = compute(1e8, 100.0, 2.0);
+    assert!(pi(&oven).shut_down);
+    assert_eq!(pi(&oven).command, None);
+    assert_eq!(oven.outputs["D3"], 0.0);
 }

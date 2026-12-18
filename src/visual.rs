@@ -192,6 +192,15 @@ fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut
                     m.speed_rad_s * 60.0 / std::f32::consts::TAU
                 )
             }),
+            Model::Computer { .. } => state.computers.get(&i).map_or("-".into(), |c| {
+                format!(
+                    "{:4.1} C  {:4.1}% busy  {:.1} ms/decision{}",
+                    c.temperature_c,
+                    100.0 * c.utilisation,
+                    1000.0 * c.latency_s,
+                    if c.speed < 1.0 { "  THROTTLED" } else { "" }
+                )
+            }),
             _ => String::new(),
         };
         lines.push(format!("{power} {name:<12} {detail}"));
