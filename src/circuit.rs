@@ -12,6 +12,7 @@ use rand_distr::StandardNormal;
 
 use crate::assembly::{InputSource, Netlist, PinId};
 use crate::catalog::{Model, Pin, PowerSource, interpolate};
+use crate::wheel::{Wheels, apply_wheel_forces, step_wheels};
 
 /// The program running on a robot's microcontroller.
 pub trait Controller: Send + Sync + 'static {
@@ -100,10 +101,15 @@ impl DcMotorParams {
 
 struct MotorMount {
     part: usize,
-    wheel: Entity,
-    /// Spin axis in the chassis frame; positive speed is right-handed about it.
-    axis: Vec3,
+    shaft: Shaft,
     angle: f32,
+}
+
+enum Shaft {
+    /// A separate body on a joint, spinning about `axis` (chassis frame).
+    Body { wheel: Entity, axis: Vec3 },
+    /// An entry of the chassis' [`Wheels`].
+    Wheel(usize),
 }
 
 /// A robot's electronics. Put it on the chassis body.
@@ -183,11 +189,24 @@ impl Circuit {
         let part = self.part_with(name, |m| matches!(m, Model::DcMotor { .. }))?;
         self.motors.push(MotorMount {
             part,
-            wheel,
-            axis: axis.normalize(),
+            shaft: Shaft::Body {
+                wheel,
+                axis: axis.normalize(),
+            },
             angle: 0.0,
         });
         self.bodies.push(wheel);
+        Ok(())
+    }
+
+    /// Couples a motor's output shaft to wheel `index` of the chassis' [`Wheels`].
+    pub fn mount_motor_on_wheel(&mut self, name: &str, index: usize) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::DcMotor { .. }))?;
+        self.motors.push(MotorMount {
+            part,
+            shaft: Shaft::Wheel(index),
+            angle: 0.0,
+        });
         Ok(())
     }
 
@@ -402,7 +421,16 @@ impl Plugin for CircuitPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             FixedUpdate,
-            (sense, control, drive_motors, apply_torques, power).chain(),
+            (
+                sense,
+                control,
+                drive_motors,
+                step_wheels,
+                apply_torques,
+                apply_wheel_forces,
+                power,
+            )
+                .chain(),
         );
     }
 }
@@ -676,22 +704,33 @@ fn control(time: Res<Time>, mut circuits: Query<(&mut Circuit, Option<&Radio>)>)
 
 fn drive_motors(
     time: Res<Time>,
-    mut circuits: Query<(Entity, &mut Circuit, &Rotation, &AngularVelocity)>,
-    wheels: Query<&AngularVelocity, Without<Circuit>>,
+    mut circuits: Query<(
+        Entity,
+        &mut Circuit,
+        &Rotation,
+        &AngularVelocity,
+        Option<&mut Wheels>,
+    )>,
+    wheel_bodies: Query<&AngularVelocity, Without<Circuit>>,
 ) {
     let dt = time.delta_secs();
-    for (chassis, mut circuit, rotation, chassis_spin) in &mut circuits {
+    for (chassis, mut circuit, rotation, chassis_spin, mut sim_wheels) in &mut circuits {
         let circuit = &mut *circuit;
         circuit.pending_torques.clear();
         for m in 0..circuit.motors.len() {
-            let (part, wheel, axis) = {
-                let mount = &circuit.motors[m];
-                (mount.part, mount.wheel, rotation.0 * mount.axis)
+            let part = circuit.motors[m].part;
+            let speed = match &circuit.motors[m].shaft {
+                Shaft::Body { wheel, axis } => {
+                    let Ok(wheel_spin) = wheel_bodies.get(*wheel) else {
+                        continue;
+                    };
+                    (wheel_spin.0 - chassis_spin.0).dot(rotation.0 * *axis)
+                }
+                Shaft::Wheel(i) => match sim_wheels.as_ref().and_then(|w| w.wheels.get(*i)) {
+                    Some(wheel) => wheel.spin_rad_s,
+                    None => continue,
+                },
             };
-            let Ok(wheel_spin) = wheels.get(wheel) else {
-                continue;
-            };
-            let speed = (wheel_spin.0 - chassis_spin.0).dot(axis);
             circuit.motors[m].angle += speed * dt;
             let Some(params) = DcMotorParams::from_model(&circuit.netlist.parts[part].1.model)
             else {
@@ -750,8 +789,19 @@ fn drive_motors(
                     supply_current_a: supply_current,
                 },
             );
-            circuit.pending_torques.push((wheel, axis * torque));
-            circuit.pending_torques.push((chassis, -axis * torque));
+            match &circuit.motors[m].shaft {
+                Shaft::Body { wheel, axis } => {
+                    let axis = rotation.0 * *axis;
+                    let wheel = *wheel;
+                    circuit.pending_torques.push((wheel, axis * torque));
+                    circuit.pending_torques.push((chassis, -axis * torque));
+                }
+                Shaft::Wheel(i) => {
+                    if let Some(w) = sim_wheels.as_mut().and_then(|w| w.wheels.get_mut(*i)) {
+                        w.drive_torque_nm += torque;
+                    }
+                }
+            }
         }
     }
 }

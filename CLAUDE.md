@@ -30,3 +30,4 @@ This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules h
   Without `finish()` avian panics on missing diagnostics resources.
 - Joint stability (XPBD): keep `SUBSTEPS` ≥ 12, avoid colliders of jointed bodies overlapping,
   and avoid large inertia ratios between jointed bodies (e.g. very light wheels on a heavy chassis).
+  Real small robots break that rule: use `Wheels` (simulated wheels on the chassis body) instead.
