@@ -89,7 +89,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   range-sensor rays, and a HUD with the followed robot's circuit telemetry.
 - `WheelVisual { index }`: on a child of a body with `Wheels`; placed at and turned with that
   wheel (model its children with the spin axis along local Y).
-- `CameraTarget`: marker; the viewer camera follows this entity.
+- `CameraTarget`: marker; the viewer camera follows this entity. Add `ChaseCamera { distance_m,
+  height_m }` next to it to change how far behind and above (default 4 m and 2.5 m).
 
 ## Conventions
 
@@ -99,7 +100,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.3.0" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.3.1" }
 bevy = "0.20.1"
 ```
 

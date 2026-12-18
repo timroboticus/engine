@@ -23,6 +23,8 @@ pub mod prelude {
     };
     pub use crate::motor::WheelMotor;
     pub use crate::sim::{SUBSTEPS, SimPlugin, SimSeed, TIMESTEP_HZ, headless_app};
-    pub use crate::visual::{CameraTarget, ShapeVisual, ViewerPlugin, VisualShape, WheelVisual};
+    pub use crate::visual::{
+        CameraTarget, ChaseCamera, ShapeVisual, ViewerPlugin, VisualShape, WheelVisual,
+    };
     pub use crate::wheel::{Wheel, Wheels};
 }

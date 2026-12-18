@@ -32,6 +32,22 @@ impl ShapeVisual {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CameraTarget;
 
+/// Optional on the [`CameraTarget`]: where the chase camera sits, behind and above it.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct ChaseCamera {
+    pub distance_m: f32,
+    pub height_m: f32,
+}
+
+impl Default for ChaseCamera {
+    fn default() -> Self {
+        Self {
+            distance_m: 4.0,
+            height_m: 2.5,
+        }
+    }
+}
+
 /// Renders [`ShapeVisual`]s with lighting and a chase camera. Needs `DefaultPlugins`.
 pub struct ViewerPlugin;
 
@@ -110,16 +126,18 @@ fn add_meshes(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn follow_target(
     time: Res<Time>,
-    target: Query<&Transform, (With<CameraTarget>, Without<ViewerCamera>)>,
+    target: Query<(&Transform, Option<&ChaseCamera>), (With<CameraTarget>, Without<ViewerCamera>)>,
     mut camera: Query<&mut Transform, With<ViewerCamera>>,
 ) {
-    let (Ok(target), Ok(mut camera)) = (target.single(), camera.single_mut()) else {
+    let (Ok((target, chase)), Ok(mut camera)) = (target.single(), camera.single_mut()) else {
         return;
     };
+    let chase = chase.copied().unwrap_or_default();
     let back = -target.forward().with_y(0.0).normalize_or(Vec3::NEG_Z);
-    let desired = target.translation + back * 4.0 + Vec3::Y * 2.5;
+    let desired = target.translation + back * chase.distance_m + Vec3::Y * chase.height_m;
     let blend = 1.0 - (-4.0 * time.delta_secs()).exp();
     camera.translation = camera.translation.lerp(desired, blend);
     camera.look_at(target.translation, Vec3::Y);
