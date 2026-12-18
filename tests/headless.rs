@@ -49,6 +49,19 @@ fn box_falls_and_rests_on_floor() {
 }
 
 #[test]
+fn every_update_is_one_step() {
+    let mut app = headless_app(0);
+    app.add_plugins(ArenaPlugin::default());
+    app.finish();
+    app.cleanup();
+    for updates in 1..4 {
+        app.update();
+        let time_s = app.world().resource::<Physics>().time_s();
+        assert!((time_s * TIMESTEP_HZ - updates as f64).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn runs_are_deterministic() {
     assert_eq!(drop_box(3), drop_box(3));
 }

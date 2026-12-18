@@ -12,7 +12,9 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
-use crate::scene::{BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies};
+use crate::scene::{
+    BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
+};
 use crate::visual::{ShapeVisual, VisualShape};
 
 /// ECS fixed-update rate: controllers, sensors and rendering see the world at this rate or
@@ -58,6 +60,11 @@ pub fn headless_app(seed: u64) -> App {
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1.0 / TIMESTEP_HZ,
     )));
+    // The first update of a clock only sets its starting point, so do that here. Otherwise the
+    // first `update()` would simulate nothing.
+    let mut clock = app.world_mut().resource_mut::<Time<Real>>();
+    let startup = clock.startup();
+    clock.update_with_instant(startup);
     // Training runs many of these at once, one per thread; parallel systems would only compete.
     app.add_plugins(single_threaded);
     app
@@ -178,27 +185,35 @@ fn prefix(tree: Entity) -> String {
     format!("{}/", tree.to_bits())
 }
 
+fn in_spawn_order<T: Component>(world: &mut World) -> Vec<Entity> {
+    let mut entities: Vec<(SpawnOrder, Entity)> = world
+        .query_filtered::<(&SpawnOrder, Entity), With<T>>()
+        .iter(world)
+        .map(|(order, entity)| (*order, entity))
+        .collect();
+    entities.sort_unstable();
+    entities.into_iter().map(|(_, entity)| entity).collect()
+}
+
 fn compile(world: &mut World) {
-    let mut trees: Vec<(Entity, BodyDef)> = world
-        .query::<(Entity, &BodyTree)>()
-        .iter(world)
-        .map(|(e, t)| (e, t.0.clone()))
-        .collect();
-    trees.sort_by_key(|(e, _)| *e);
-    let mut statics: Vec<(Entity, GeomDef, Transform)> = world
-        .query::<(Entity, &StaticGeom, &Transform)>()
-        .iter(world)
-        .map(|(e, g, t)| (e, g.0.clone(), *t))
-        .collect();
-    statics.sort_by_key(|(e, _, _)| *e);
-    let current: Vec<Entity> = trees
-        .iter()
-        .map(|(e, _)| *e)
-        .chain(statics.iter().map(|(e, _, _)| *e))
-        .collect();
+    let tree_entities = in_spawn_order::<BodyTree>(world);
+    let static_entities = in_spawn_order::<StaticGeom>(world);
+    let current = [tree_entities.as_slice(), &static_entities].concat();
     if current == world.resource::<Physics>().compiled {
         return;
     }
+    let trees: Vec<(Entity, BodyDef)> = tree_entities
+        .into_iter()
+        .filter_map(|e| Some((e, world.get::<BodyTree>(e)?.0.clone())))
+        .collect();
+    let statics: Vec<(Entity, GeomDef, Transform)> = static_entities
+        .into_iter()
+        .filter_map(|e| {
+            let geom = world.get::<StaticGeom>(e)?.0.clone();
+            let pose = world.get::<Transform>(e).copied().unwrap_or_default();
+            Some((e, geom, pose))
+        })
+        .collect();
 
     let physics_hz = world.resource::<Physics>().physics_hz;
     let mut spec = MjSpec::new();

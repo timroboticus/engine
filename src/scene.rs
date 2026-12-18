@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bevy::prelude::*;
 
@@ -99,6 +100,18 @@ pub enum JointDef {
     Ball { damping: f32 },
 }
 
+/// Scenes compile in this order. Entity ids won't do: they are recycled, so a reused world would
+/// order the same scene differently than a fresh one, and contact forces would add up differently.
+#[derive(Component, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SpawnOrder(u64);
+
+impl Default for SpawnOrder {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BodyDef {
     /// Unique within its tree.
@@ -149,7 +162,7 @@ impl BodyDef {
 /// Spawn this to simulate a tree of bodies. The entity becomes the root body: its `Transform`
 /// follows the simulation, and it gets [`TreeBodies`] once compiled.
 #[derive(Component, Clone, Debug)]
-#[require(Transform, Visibility)]
+#[require(SpawnOrder, Transform, Visibility)]
 pub struct BodyTree(pub BodyDef);
 
 /// Entities of a tree's bodies by name, the root included. Every body entity carries a
@@ -168,7 +181,7 @@ pub struct SimBody {
 /// A geom fixed in the world (floors, walls, obstacles). Its pose is the entity's `Transform`
 /// at spawn.
 #[derive(Component, Clone, Debug)]
-#[require(Transform, Visibility)]
+#[require(SpawnOrder, Transform, Visibility)]
 pub struct StaticGeom(pub GeomDef);
 
 /// A ball caster from a [`Model::BallCaster`] part, hanging below a mounting surface: a housing
