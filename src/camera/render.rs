@@ -14,6 +14,7 @@ use super::scene::{GRID_M, KEYS, Prim, Scene};
 use super::{Photo, Picture, Shot};
 use crate::catalog::interpolate;
 use crate::light::{Lamp, blackbody_rgb};
+use crate::mesh::Bounds;
 use crate::scene::Shape;
 
 /// Side of a texel of stored light, and the most of them along one side.
@@ -25,6 +26,8 @@ const RAYS: u32 = 256;
 const PROBE_TEXELS: u32 = 6;
 const PROBE: u32 = u32::MAX;
 const GRID: u32 = u32::MAX - 1;
+/// Added around everything that a ray is tested against, for rounding errors.
+const MARGIN_M: f32 = 1e-3;
 const SUN_RADIUS: f32 = 0.004_65;
 /// Pictures that meter a scene before the first real one.
 const METER_SIZE: (u32, u32) = (64, 36);
@@ -59,19 +62,20 @@ struct GpuPicture {
     noise: V4,
     balance: V4,
     correction: [V4; 3],
-    shading: [f32; 16],
-    tone: [V4; 16],
     /// Lowest point; w: first texel after the slot.
     grid_low: V4,
     grid: [u32; 4],
     grid_step: V4,
+    shading: [f32; 16],
+    tone: [V4; 16],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuBody {
     prims: [u32; 4],
-    sphere: V4,
+    low: V4,
+    high: V4,
     poses: [[V4; 2]; KEYS],
 }
 
@@ -84,6 +88,8 @@ struct GpuPrim {
     albedo: V4,
     cache: [u32; 4],
     tiles: [u32; 4],
+    low: V4,
+    high: V4,
 }
 
 #[repr(C)]
@@ -538,28 +544,28 @@ fn texel_count(scene: &Scene) -> u32 {
 
 fn gpu_prim(prim: &Prim, assets: &Assets) -> GpuPrim {
     let mut cache = [0; 4];
-    let mut radius = 0.0;
     let (kind, half) = match &prim.shape {
         Shape::Box(size) => (0.0, size / 2.0),
         Shape::Cylinder { radius, length } => (1.0, Vec3::new(*radius, length / 2.0, 0.0)),
         Shape::Sphere(radius) => (2.0, Vec3::new(*radius, 0.0, 0.0)),
         Shape::Mesh(mesh) => {
             cache[0] = assets.root(mesh);
-            let (low, high) = mesh.bounds();
-            radius = low.distance(high) / 2.0 * 1.001;
-            (3.0, prim.pose.transform_point((low + high) / 2.0))
+            (3.0, Vec3::ZERO)
         }
     };
+    let Bounds(low, high) = prim.bounds().padded(MARGIN_M);
     GpuPrim {
         pos: v4(prim.pose.translation, kind),
         rot: prim.pose.rotation.into(),
-        half: v4(half, radius),
+        half: v4(half, 0.0),
         albedo: v4(
             prim.albedo,
             prim.roughness.map_or(0.0, |r| r.clamp(0.3, 1.0)),
         ),
         cache,
         tiles: assets.tiles(prim.tiles.as_ref()),
+        low: v4(low, 0.0),
+        high: v4(high, 0.0),
     }
 }
 
@@ -650,9 +656,11 @@ impl Batch {
                 .extend(body.prims.iter().map(|p| gpu_prim(p, assets)));
             // The shader blends quaternions linearly, so neighbours must be on the same side.
             let mut last = motion[0].1;
+            let Bounds(low, high) = body.bounds_during(motion).padded(MARGIN_M);
             self.bodies.push(GpuBody {
                 prims: [start, self.prims.len() as u32, 1, 0],
-                sphere: v4(body.center, body.radius),
+                low: v4(low, 0.0),
+                high: v4(high, 0.0),
                 poses: motion.map(|pose| {
                     last = if pose.1.dot(last) < 0.0 {
                         -pose.1

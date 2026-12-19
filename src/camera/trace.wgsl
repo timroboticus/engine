@@ -17,15 +17,16 @@ struct Picture {
   noise: vec4f,       // variance per level, constant variance, sensor pixels per pixel, full level
   balance: vec4f,     // white balance gains; w: part of the shading that is corrected
   correction: mat3x3f,
-  shading: array<vec4f, 4>,
-  tone: array<vec4f, 16>,
   grid_low: vec4f,    // light stored in the air: lowest point
   grid: vec4u,        // points along x, y, z (0: none), first texel
   grid_step: vec4f,
 }
-struct Body { prims: vec4u, sphere: vec4f, poses: array<vec4f, 16> }  // prims.z: it moves
-// half: of a mesh, the sphere around it, in its body.
-struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u, tiles: vec4u }
+struct Curves { shading: array<vec4f, 4>, tone: array<vec4f, 16> }
+struct Job { picture: Picture, curves: Curves }
+// low, high: corners of a box around it, wherever it is during the picture. Of a fixed prim and of
+// a moving body, in the world.
+struct Body { prims: vec4u, low: vec4f, high: vec4f, poses: array<vec4f, 16> }  // prims.z: it moves
+struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u, tiles: vec4u, low: vec4f, high: vec4f }
 struct Node { low: vec3f, first: u32, high: vec3f, count: u32 }
 // a.w, b.w: texture position of a. c.w: how much of the texture fits in a meter.
 struct Triangle { a: vec4f, b: vec4f, c: vec4f, uv: vec4f, normals: vec3u, look: u32 }
@@ -41,7 +42,7 @@ struct Lamp {
 struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
 
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> pictures: array<Picture>;
+@group(0) @binding(1) var<storage, read> jobs: array<Job>;
 @group(0) @binding(2) var<storage, read> bodies: array<Body>;
 @group(0) @binding(3) var<storage, read> prims: array<Prim>;
 @group(0) @binding(4) var<storage, read> lamps: array<Lamp>;
@@ -174,14 +175,9 @@ fn hit_mesh(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> 
   }
   return found;
 }
-fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
-  if (p.pos.w == 3.0) {
-    let oc = o0 - p.half.xyz;
-    let b = dot(oc, d0);
-    let c = dot(oc, oc) - p.half.w * p.half.w;
-    let disc = b * b - c;
-    if (disc < 0.0 || (c > 0.0 && b > 0.0) || -b - sqrt(disc) > (*h).t) { return false; }
-  }
+struct Placed { pos: vec4f, rot: vec4f, half: vec4f }
+fn hit_prim(k: u32, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
+  let p = Placed(prims[k].pos, prims[k].rot, prims[k].half);
   let q = inv(p.rot);
   let o = rot(q, o0 - p.pos.xyz);
   let d = rot(q, d0);
@@ -231,7 +227,7 @@ fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> 
     return true;
   }
   if (p.pos.w == 3.0) {
-    if (!hit_mesh(p.cache.x, o, d, h, any)) { return false; }
+    if (!hit_mesh(prims[k].cache.x, o, d, h, any)) { return false; }
     if (any) { return true; }
     let t = triangles[(*h).part];
     let side = select(1.0, -1.0, (*h).back);
@@ -256,8 +252,10 @@ fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> 
 // `range`: bodies to look at. `any`: stop at the first hit, for shadows.
 fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any: bool) -> Hit {
   var h = Hit(tmax, -1, vec3f(0.0), vec3f(0.0), false, vec3f(0.0), false, 0u, vec2f(0.0));
+  let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
   for (var i = range.x; i < range.y; i++) {
     let moves = bodies[i].prims.z == 1u;
+    if (moves && enters(bodies[i].low.xyz, bodies[i].high.xyz, o, iv, h.t) > FAR) { continue; }
     var oo = o;
     var dd = d;
     var q = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -266,14 +264,10 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
       q = pose.rot;
       oo = rot(inv(q), o - pose.pos);
       dd = rot(inv(q), d);
-      let s = bodies[i].sphere;
-      let oc = oo - s.xyz;
-      let b = dot(oc, dd);
-      let c = dot(oc, oc) - s.w * s.w;
-      if (b * b - c < 0.0 || (c > 0.0 && b > 0.0)) { continue; }
     }
     for (var k = bodies[i].prims.x; k < bodies[i].prims.y; k++) {
-      if (hit_prim(prims[k], oo, dd, &h, any)) {
+      if (!moves && enters(prims[k].low.xyz, prims[k].high.xyz, o, iv, h.t) > FAR) { continue; }
+      if (hit_prim(k, oo, dd, &h, any)) {
         h.prim = i32(k);
         if (prims[k].pos.w != 3.0) {
           h.flat_n = h.n;
@@ -512,7 +506,7 @@ fn bake(@builtin(global_invocation_id) g: vec3u) {
   let id = g.x + g.y * 4194240u;
   if (id >= P.texels) { return; }
   let t = texels[id];
-  let p = pictures[t.picture];
+  let p = jobs[t.picture].picture;
   let range = vec2u(p.scene.x, p.scene.x + 1u);
   let side = select(-1.0, 1.0, (t.face & 1u) == 1u);
   let axis = t.face / 2u;
@@ -567,7 +561,7 @@ fn bake(@builtin(global_invocation_id) g: vec3u) {
 
 struct Pixel { p: u32, x: u32, y: u32, ok: bool }
 fn pixel(group: vec3u, local: vec3u) -> Pixel {
-  let size = pictures[0].size;  // the same for a whole batch
+  let size = jobs[0].picture.size;  // the same for a whole batch
   let across = (size.x + 7u) / 8u;
   let down = (size.y + 7u) / 8u;
   let tile = group.x + group.y * 32768u;
@@ -575,8 +569,8 @@ fn pixel(group: vec3u, local: vec3u) -> Pixel {
   let px = Pixel(tile / (across * down), (i % across) * 8u + local.x, (i / across) * 8u + local.y, false);
   return Pixel(px.p, px.x, px.y, px.p < P.pictures && px.x < size.x && px.y < size.y);
 }
-fn pixel_index(i: u32, x: u32, y: u32) -> u32 { return (i * pictures[0].size.y + y) * pictures[0].size.x + x; }
-fn zone_index(i: u32, z: u32) -> u32 { return P.pictures * pictures[0].size.x * pictures[0].size.y + i * ZX * ZY + z; }
+fn pixel_index(i: u32, x: u32, y: u32) -> u32 { return (i * jobs[0].picture.size.y + y) * jobs[0].picture.size.x + x; }
+fn zone_index(i: u32, z: u32) -> u32 { return P.pictures * jobs[0].picture.size.x * jobs[0].picture.size.y + i * ZX * ZY + z; }
 
 fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) -> vec3f {
   var h = trace(range, p.time.x, o, d, FAR, m.time, false);
@@ -679,22 +673,20 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
   return look.xyz / PI * e * (1.0 - mirrored) + gloss;
 }
 
-fn table4(t: array<vec4f, 4>, at: f32) -> f32 {
-  var v = t;
-  let k = clamp(at, 0.0, 1.0) * 15.0;
-  let i = min(u32(k), 14u);
-  return mix(v[i / 4u][i % 4u], v[(i + 1u) / 4u][(i + 1u) % 4u], k - f32(i));
-}
-fn shading(p: Picture, x: u32, y: u32) -> f32 {
-  let uv = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(p.size.xy) * 2.0 - 1.0;
-  return table4(p.shading, length(uv * p.optics.xy) / length(p.optics.xy));
+fn shading(i: u32, x: u32, y: u32) -> f32 {
+  let size = vec2f(jobs[i].picture.size.xy);
+  let optics = jobs[i].picture.optics.xy;
+  let uv = (vec2f(f32(x), f32(y)) + 0.5) / size * 2.0 - 1.0;
+  let k = clamp(length(uv * optics) / length(optics), 0.0, 1.0) * 15.0;
+  let a = min(u32(k), 14u);
+  return mix(jobs[i].curves.shading[a / 4u][a % 4u], jobs[i].curves.shading[(a + 1u) / 4u][(a + 1u) % 4u], k - f32(a));
 }
 
 @compute @workgroup_size(8, 8)
 fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
   let px = pixel(group, local);
   if (!px.ok) { return; }
-  let p = pictures[px.p];
+  let p = jobs[px.p].picture;
   let range = p.scene.xy;
   rng = pcg(px.x + pcg(px.y + pcg(p.size.w)));
   let side = u32(sqrt(f32(p.size.z)) + 0.5);
@@ -704,7 +696,7 @@ fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) loc
   var scattered = 0.0;
   // No pixel reads more than full, so a sample needs no more either: it keeps edges of lamps clean.
   let gray = p.response * vec3f(1.0);
-  let full = p.noise.w * shading(p, px.x, px.y) / min(gray.x, min(gray.y, gray.z));
+  let full = p.noise.w * shading(px.p, px.x, px.y) / min(gray.x, min(gray.y, gray.z));
   for (var s = 0u; s < p.size.z; s++) {
     let j = (vec2f(f32(s % side), f32(s / side)) + vec2f(rnd(), rnd())) / f32(side);
     let uv = (vec2f(f32(px.x), f32(px.y)) + j) / vec2f(p.size.xy);
@@ -730,7 +722,7 @@ fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) loc
 }
 
 fn zone_bounds(z: u32) -> vec4u {
-  let size = pictures[0].size.xy;
+  let size = jobs[0].picture.size.xy;
   let at = vec2u(z % ZX, z / ZX);
   return vec4u(at * size / vec2u(ZX, ZY), (at + 1u) * size / vec2u(ZX, ZY));
 }
@@ -748,7 +740,7 @@ fn zones(@builtin(global_invocation_id) g: vec3u) {
   }
   let mean = sum / f32((b.z - b.x) * (b.w - b.y));
   light[zone_index(i, z)] = mean;
-  let o = pictures[i].scene.w + pictures[0].size.x * pictures[0].size.y + 3u * z;
+  let o = jobs[i].picture.scene.w + jobs[0].picture.size.x * jobs[0].picture.size.y + 3u * z;
   output[o] = bitcast<u32>(mean.x);
   output[o + 1u] = bitcast<u32>(mean.y);
   output[o + 2u] = bitcast<u32>(mean.z);
@@ -758,7 +750,7 @@ fn zones(@builtin(global_invocation_id) g: vec3u) {
 fn develop(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
   let px = pixel(group, local);
   if (!px.ok) { return; }
-  let p = pictures[px.p];
+  let p = jobs[px.p].picture;
   let i = pixel_index(px.p, px.x, px.y);
   rng = pcg(px.x + pcg(px.y + pcg(p.size.w ^ 0x9e3779b9u)));
 
@@ -775,7 +767,7 @@ fn develop(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lo
     }
     haze *= p.ground.w / weights;
   }
-  let dark = shading(p, px.x, px.y);
+  let dark = shading(px.p, px.x, px.y);
   let exact = p.response * (light[i].xyz * (1.0 - p.ground.w) + haze) / dark;
   // Half of the sensor's pixels are green, a quarter red and a quarter blue.
   let count = p.noise.z * vec3f(0.25, 0.5, 0.25);
@@ -785,12 +777,11 @@ fn develop(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lo
 
   let corrected = level * (1.0 + (dark - 1.0) * p.balance.w) / p.noise.w;
   let rgb = clamp(p.correction * min(corrected * p.balance.xyz, vec3f(1.0)), vec3f(0.0), vec3f(1.0));
-  var tone = p.tone;
   var word = 255u << 24u;
   for (var c = 0u; c < 3u; c++) {
     let k = sqrt(rgb[c]) * 63.0;
     let a = min(u32(k), 62u);
-    let v = mix(tone[a / 4u][a % 4u], tone[(a + 1u) / 4u][(a + 1u) % 4u], k - f32(a));
+    let v = mix(jobs[px.p].curves.tone[a / 4u][a % 4u], jobs[px.p].curves.tone[(a + 1u) / 4u][(a + 1u) % 4u], k - f32(a));
     word |= u32(v * 255.0 + 0.5) << (8u * c);
   }
   output[p.scene.w + px.y * p.size.x + px.x] = word;
