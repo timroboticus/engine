@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bevy::prelude::*;
 
 use crate::light::{Lamp, Sky};
-use crate::scene::{BodyDef, GeomDef, Shape};
+use crate::scene::{BodyDef, GeomDef, Shape, Tiles};
 
 /// Poses per body and picture, evenly spaced from the first to the last moment of it.
 pub(crate) const KEYS: usize = 8;
+/// Distance between the points of [`Scene::light_grid`].
+pub(crate) const GRID_M: Vec3 = Vec3::new(0.5, 0.45, 0.5);
 /// Moving bodies are remembered this often.
 const RECORD_S: f64 = 1.0 / 240.0;
 const MEMORY_S: f64 = 0.12;
@@ -26,23 +28,26 @@ pub(crate) struct Prim {
     /// Linear sRGB reflectance.
     pub albedo: Vec3,
     pub roughness: Option<f32>,
+    pub tiles: Option<Tiles>,
 }
 
 impl Prim {
     pub fn new(geom: &GeomDef, pose: Transform) -> Self {
         let c = geom.color.to_linear();
         Self {
-            shape: geom.shape,
+            shape: geom.shape.clone(),
             pose,
             albedo: Vec3::new(c.red, c.green, c.blue),
             roughness: geom.material.roughness,
+            tiles: geom.texture.clone(),
         }
     }
 
     fn radius(&self) -> f32 {
-        match self.shape {
+        match &self.shape {
             Shape::Box(size) => size.length() / 2.0,
-            Shape::Sphere(r) => r,
+            Shape::Sphere(r) => *r,
+            Shape::Mesh(mesh) => mesh.reach(),
             Shape::Cylinder { radius, length } => radius.hypot(length / 2.0),
         }
     }
@@ -114,6 +119,26 @@ impl Scene {
 }
 
 impl Scene {
+    /// Where the light of the room is stored for shapes that don't store their own: the lowest
+    /// point of a grid and its points along x, y and z. `None` in simple scenes, which make do with
+    /// the light at the center.
+    pub fn light_grid(&self) -> Option<(Vec3, [u32; 3])> {
+        let is_mesh = |p: &Prim| matches!(p.shape, Shape::Mesh(_));
+        if !self.fixed.iter().any(is_mesh) {
+            return None;
+        }
+        let reach = |p: &Prim| p.pose.translation.abs().xz().max_element();
+        let side = self
+            .fixed
+            .iter()
+            .map(reach)
+            .fold(0.0, f32::max)
+            .clamp(1.0, 5.0);
+        let n = (2.0 * side / GRID_M.x).ceil() as u32 + 1;
+        let start = -(n as f32 - 1.0) * GRID_M.x / 2.0;
+        Some((Vec3::new(start, 0.08, start), [n, 4, n]))
+    }
+
     pub fn with_sky(&self, sky: Sky) -> Self {
         Self {
             id: next_id(),

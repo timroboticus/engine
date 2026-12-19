@@ -8,8 +8,9 @@ use bevy::math::{Mat3, Quat, Vec3};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use super::assets::Assets;
 use super::control::{CameraSettings, ZONES, settle};
-use super::scene::{KEYS, Prim, Scene};
+use super::scene::{GRID_M, KEYS, Prim, Scene};
 use super::{Photo, Picture, Shot};
 use crate::catalog::interpolate;
 use crate::light::{Lamp, blackbody_rgb};
@@ -23,13 +24,14 @@ const RAYS: u32 = 256;
 /// Texels of the light at the arena's center, before those of the geoms.
 const PROBE_TEXELS: u32 = 6;
 const PROBE: u32 = u32::MAX;
+const GRID: u32 = u32::MAX - 1;
 const SUN_RADIUS: f32 = 0.004_65;
 /// Pictures that meter a scene before the first real one.
 const METER_SIZE: (u32, u32) = (64, 36);
 const MAX_PIXELS: usize = 4_000_000;
 const ZONE_COUNT: usize = ZONES.0 * ZONES.1;
 
-type V4 = [f32; 4];
+pub(super) type V4 = [f32; 4];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -59,6 +61,10 @@ struct GpuPicture {
     correction: [V4; 3],
     shading: [f32; 16],
     tone: [V4; 16],
+    /// Lowest point; w: first texel after the slot.
+    grid_low: V4,
+    grid: [u32; 4],
+    grid_step: V4,
 }
 
 #[repr(C)]
@@ -77,6 +83,7 @@ struct GpuPrim {
     half: V4,
     albedo: V4,
     cache: [u32; 4],
+    tiles: [u32; 4],
 }
 
 #[repr(C)]
@@ -99,7 +106,7 @@ struct GpuTexel {
     index: u32,
 }
 
-fn v4(v: Vec3, w: f32) -> V4 {
+pub(super) fn v4(v: Vec3, w: f32) -> V4 {
     [v.x, v.y, v.z, w]
 }
 
@@ -122,6 +129,7 @@ pub struct Renderer {
     render: wgpu::ComputePipeline,
     zones: wgpu::ComputePipeline,
     develop: wgpu::ComputePipeline,
+    assets: Assets,
     cache: wgpu::Buffer,
     /// Texels of every slot in `cache`, and the number of slots.
     slot_size: u32,
@@ -165,7 +173,7 @@ impl Renderer {
             label: Some("robot cameras"),
             source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
         });
-        let entries: Vec<_> = (0..9)
+        let mut entries: Vec<_> = (0..12)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -181,6 +189,24 @@ impl Renderer {
                 count: None,
             })
             .collect();
+        let visible = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        entries.push(visible(
+            12,
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+        ));
+        entries.push(visible(
+            13,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        ));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &entries,
@@ -205,6 +231,7 @@ impl Renderer {
             render: pipeline("render"),
             zones: pipeline("zones"),
             develop: pipeline("develop"),
+            assets: Assets::new(&device),
             cache: storage(&device, 16, wgpu::BufferUsages::empty()),
             slot_size: 0,
             slot_count: 0,
@@ -280,6 +307,11 @@ impl Renderer {
             ZONES.0,
             ZONES.1
         );
+        self.assets.add(
+            &self.device,
+            &self.queue,
+            shots.iter().map(|(s, _)| &s.scene),
+        );
         let fresh = self.make_room(shots.iter().map(|(s, _)| &s.scene));
         let pixels = (width * height) as usize;
         let words = pixels + 3 * ZONE_COUNT;
@@ -288,7 +320,15 @@ impl Renderer {
             let slot = self.slots[&shot.scene.id].start;
             let bake = fresh.contains(&shot.scene.id)
                 && !shots[..i].iter().any(|(s, _)| s.scene.id == shot.scene.id);
-            batch.add(shot, *settings, (width, height), slot, i * words, bake);
+            batch.add(
+                shot,
+                *settings,
+                (width, height),
+                slot,
+                i * words,
+                bake,
+                &self.assets,
+            );
         }
 
         let device = &self.device;
@@ -342,8 +382,11 @@ impl Renderer {
             &light,
             &output,
             &texels,
+            &self.assets.node_buffer,
+            &self.assets.triangle_buffer,
+            &self.assets.look_buffer,
         ];
-        let entries: Vec<_> = buffers
+        let mut entries: Vec<_> = buffers
             .iter()
             .enumerate()
             .map(|(i, buffer)| wgpu::BindGroupEntry {
@@ -351,6 +394,14 @@ impl Renderer {
                 resource: buffer.as_entire_binding(),
             })
             .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 12,
+            resource: wgpu::BindingResource::TextureView(&self.assets.view),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 13,
+            resource: wgpu::BindingResource::Sampler(&self.assets.sampler),
+        });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
@@ -458,7 +509,7 @@ fn storage(device: &wgpu::Device, size: u64, extra: wgpu::BufferUsages) -> wgpu:
 }
 
 /// Grid of stored light along the edges of a box.
-fn cells(shape: Shape) -> Option<[u32; 3]> {
+fn cells(shape: &Shape) -> Option<[u32; 3]> {
     let Shape::Box(size) = shape else { return None };
     let along = |m: f32| ((m / TEXEL_M).ceil() as u32).clamp(1, MAX_TEXELS);
     Some([along(size.x), along(size.y), along(size.z)])
@@ -473,15 +524,23 @@ fn box_texels(cells: [u32; 3]) -> u32 {
 }
 
 fn texel_count(scene: &Scene) -> u32 {
-    let boxes = scene.fixed.iter().filter_map(|p| cells(p.shape));
-    PROBE_TEXELS + boxes.map(box_texels).sum::<u32>()
+    let boxes = scene.fixed.iter().filter_map(|p| cells(&p.shape));
+    let grid = scene
+        .light_grid()
+        .map_or(0, |(_, n)| 6 * n.iter().product::<u32>());
+    PROBE_TEXELS + boxes.map(box_texels).sum::<u32>() + grid
 }
 
-fn gpu_prim(prim: &Prim) -> GpuPrim {
-    let (kind, half) = match prim.shape {
+fn gpu_prim(prim: &Prim, assets: &Assets) -> GpuPrim {
+    let mut cache = [0; 4];
+    let (kind, half) = match &prim.shape {
         Shape::Box(size) => (0.0, size / 2.0),
-        Shape::Cylinder { radius, length } => (1.0, Vec3::new(radius, length / 2.0, 0.0)),
-        Shape::Sphere(radius) => (2.0, Vec3::new(radius, 0.0, 0.0)),
+        Shape::Cylinder { radius, length } => (1.0, Vec3::new(*radius, length / 2.0, 0.0)),
+        Shape::Sphere(radius) => (2.0, Vec3::new(*radius, 0.0, 0.0)),
+        Shape::Mesh(mesh) => {
+            cache[0] = assets.root(mesh);
+            (3.0, Vec3::ZERO)
+        }
     };
     GpuPrim {
         pos: v4(prim.pose.translation, kind),
@@ -491,7 +550,8 @@ fn gpu_prim(prim: &Prim) -> GpuPrim {
             prim.albedo,
             prim.roughness.map_or(0.0, |r| r.clamp(0.3, 1.0)),
         ),
-        cache: [0; 4],
+        cache,
+        tiles: assets.tiles(prim.tiles.as_ref()),
     }
 }
 
@@ -515,6 +575,7 @@ fn gpu_lamp(lamp: &Lamp, pos: Vec3, rot: Quat, body: f32, end_s: f64) -> GpuLamp
 }
 
 impl Batch {
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         shot: &Shot,
@@ -523,6 +584,7 @@ impl Batch {
         slot: u32,
         output: usize,
         bake: bool,
+        assets: &Assets,
     ) {
         let scene = &shot.scene;
         let spec = &shot.spec;
@@ -540,8 +602,8 @@ impl Batch {
             }));
         }
         for prim in &scene.fixed {
-            let mut gpu = gpu_prim(prim);
-            if let Some(cells) = cells(prim.shape) {
+            let mut gpu = gpu_prim(prim, assets);
+            if let Some(cells) = cells(&prim.shape) {
                 gpu.cache = [texel, cells[0], cells[1], cells[2]];
                 if bake {
                     let prim = self.prims.len() as u32;
@@ -560,13 +622,24 @@ impl Batch {
             }
             self.prims.push(gpu);
         }
+        let (grid_low, grid) = scene.light_grid().unwrap_or_default();
+        if bake {
+            let points = grid.iter().product::<u32>();
+            self.texels.extend((0..6 * points).map(|i| GpuTexel {
+                picture,
+                prim: GRID,
+                face: i % 6,
+                index: i / 6,
+            }));
+        }
         self.bodies.push(GpuBody {
             prims: [first_prim, self.prims.len() as u32, 0, 0],
             ..GpuBody::zeroed()
         });
         for (body, motion) in scene.bodies.iter().zip(&shot.motion) {
             let start = self.prims.len() as u32;
-            self.prims.extend(body.prims.iter().map(gpu_prim));
+            self.prims
+                .extend(body.prims.iter().map(|p| gpu_prim(p, assets)));
             // The shader blends quaternions linearly, so neighbours must be on the same side.
             let mut last = motion[0].1;
             self.bodies.push(GpuBody {
@@ -681,6 +754,9 @@ impl Batch {
             correction: mat(spec.color_matrix(kelvin)),
             shading: std::array::from_fn(|i| interpolate(&spec.shading, i as f32 / 15.0)),
             tone: std::array::from_fn(|i| std::array::from_fn(|j| curve(4 * i + j))),
+            grid_low: v4(grid_low, 0.0),
+            grid: [grid[0], grid[1], grid[2], slot + texel],
+            grid_step: v4(GRID_M, 0.0),
         });
     }
 }

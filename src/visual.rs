@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::f32::consts::PI;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, visibility::RenderLayers};
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
@@ -9,18 +12,33 @@ use crate::camera::{Picture, Preview};
 use crate::catalog::Model;
 use crate::circuit::Circuit;
 use crate::light::{Lamp, Lighting, Room, Sky, blackbody_rgb};
-use crate::scene::Shape;
+use crate::mesh::{MeshAsset, Texture};
+use crate::panels::{PanelColumn, PanelsPlugin};
+use crate::scene::{GeomDef, Shape, Tiles};
 
 /// How an entity looks. Headless apps ignore it; [`ViewerPlugin`] turns it into a mesh.
 #[derive(Component, Clone, Debug)]
 pub struct ShapeVisual {
     pub shape: Shape,
     pub color: Color,
+    pub texture: Option<Tiles>,
 }
 
 impl ShapeVisual {
     pub fn new(shape: Shape, color: Color) -> Self {
-        Self { shape, color }
+        Self {
+            shape,
+            color,
+            texture: None,
+        }
+    }
+
+    pub(crate) fn of(geom: &GeomDef) -> Self {
+        Self {
+            shape: geom.shape.clone(),
+            color: geom.color,
+            texture: geom.texture.clone(),
+        }
     }
 }
 
@@ -49,7 +67,8 @@ pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClearColor(Color::srgb(0.55, 0.7, 0.85)))
+        app.add_plugins(PanelsPlugin)
+            .insert_resource(ClearColor(Color::srgb(0.55, 0.7, 0.85)))
             .insert_resource(WhitePoint(5500.0))
             .add_systems(Startup, setup_scene)
             .add_systems(
@@ -85,19 +104,23 @@ fn setup_scene(mut commands: Commands) {
         lit(),
         Transform::default(),
     ));
-    commands.spawn((
+    let column = Node {
+        position_type: PositionType::Absolute,
+        top: Val::Px(8.0),
+        right: Val::Px(8.0),
+        width: Val::Vw(22.0),
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(4.0),
+        ..default()
+    };
+    commands.spawn((PanelColumn, column)).with_child((
         RobotPicture::default(),
         ImageNode::default(),
-        Visibility::Hidden,
         Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(8.0),
-            right: Val::Px(8.0),
-            width: Val::Px(384.0),
-            border: UiRect::all(Val::Px(2.0)),
+            width: Val::Percent(100.0),
+            display: Display::None,
             ..default()
         },
-        BorderColor::all(Color::WHITE),
     ));
     commands.spawn((
         Hud,
@@ -252,7 +275,22 @@ fn aim_headlights(
     }
 }
 
-/// The newest picture of the followed robot's camera, in a corner.
+pub(crate) fn picture_image(width: u32, height: u32, rgb: &[u8]) -> Image {
+    let pixels = rgb.as_chunks::<3>().0.iter();
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels.flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// The newest picture of the followed robot's camera.
 #[derive(Component, Default)]
 struct RobotPicture(Option<std::sync::Arc<Picture>>);
 
@@ -260,7 +298,7 @@ fn show_picture(
     circuits: Query<&Circuit, With<CameraTarget>>,
     preview: Option<Res<Preview>>,
     mut images: ResMut<Assets<Image>>,
-    mut shown: Query<(&mut RobotPicture, &mut ImageNode, &mut Visibility)>,
+    mut shown: Query<(&mut RobotPicture, &mut ImageNode, &mut Node)>,
 ) {
     let seen = circuits.iter().next().and_then(|circuit| {
         let camera = circuit.state.cameras.values().next()?;
@@ -268,12 +306,12 @@ fn show_picture(
     });
     let large = preview.and_then(|p| p.0.clone());
     let newest = seen.map(|seen| large.unwrap_or(seen));
-    for (mut current, mut node, mut visibility) in &mut shown {
+    for (mut current, mut image, mut node) in &mut shown {
         let Some(picture) = &newest else {
-            *visibility = Visibility::Hidden;
+            node.display = Display::None;
             continue;
         };
-        *visibility = Visibility::Visible;
+        node.display = Display::Flex;
         if current
             .0
             .as_ref()
@@ -281,43 +319,160 @@ fn show_picture(
         {
             continue;
         }
-        let rgba = picture
-            .rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect();
-        node.image = images.add(Image::new(
-            Extent3d {
-                width: picture.width,
-                height: picture.height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            rgba,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        ));
+        image.image = images.add(picture_image(picture.width, picture.height, &picture.rgb));
         current.0 = newest.clone();
     }
+}
+
+type Look = (Handle<Mesh>, Handle<StandardMaterial>);
+
+/// Meshes and textures that the viewer has seen, so that objects of one kind share them.
+#[derive(Default)]
+struct Shared {
+    textures: HashMap<u64, Handle<Image>>,
+    meshes: HashMap<u64, Vec<Look>>,
+}
+
+impl Shared {
+    fn texture(&mut self, texture: &Texture, images: &mut Assets<Image>) -> Handle<Image> {
+        let add = || {
+            let side = Texture::SIDE;
+            let mut image = Image::new(
+                Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                texture.rgba.clone(),
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                ..ImageSamplerDescriptor::linear()
+            });
+            images.add(image)
+        };
+        self.textures.entry(texture.id).or_insert_with(add).clone()
+    }
+}
+
+fn material(
+    color: Color,
+    roughness: Option<f32>,
+    texture: Option<Handle<Image>>,
+) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color,
+        base_color_texture: texture,
+        perceptual_roughness: roughness.unwrap_or(0.9),
+        alpha_mode: AlphaMode::Mask(0.5),
+        ..default()
+    }
+}
+
+/// The triangles that share a surface.
+fn surface_mesh(mesh: &MeshAsset, surface: u32) -> Mesh {
+    let corners: Vec<_> = mesh
+        .triangles
+        .iter()
+        .filter(|t| t.surface == surface)
+        .flat_map(|t| t.vertices.map(|v| mesh.vertices[v as usize]))
+        .collect();
+    let positions: Vec<[f32; 3]> = corners.iter().map(|v| v.position.into()).collect();
+    let normals: Vec<[f32; 3]> = corners.iter().map(|v| v.normal.into()).collect();
+    let uvs: Vec<[f32; 2]> = corners.iter().map(|v| v.uv.into()).collect();
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+}
+
+/// A box with texture positions in repetitions of `side_m`, as the robots' cameras see it.
+fn tiled_box(size: Vec3, side_m: f32) -> Mesh {
+    let mut mesh = Cuboid::from_size(size).mesh().build();
+    let read = |name| {
+        mesh.attribute(name)
+            .and_then(|a| a.as_float3())
+            .map(<[_]>::to_vec)
+    };
+    let (Some(positions), Some(normals)) =
+        (read(Mesh::ATTRIBUTE_POSITION), read(Mesh::ATTRIBUTE_NORMAL))
+    else {
+        return mesh;
+    };
+    let uvs: Vec<[f32; 2]> = positions
+        .iter()
+        .zip(&normals)
+        .map(|(&[x, y, z], n)| {
+            let (u, v) = if n[0] != 0.0 {
+                (z, y)
+            } else if n[1] != 0.0 {
+                (x, z)
+            } else {
+                (x, y)
+            };
+            [u / side_m, -v / side_m]
+        })
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh
 }
 
 fn add_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut shared: Local<Shared>,
     visuals: Query<(Entity, &ShapeVisual, Has<Room>), Added<ShapeVisual>>,
 ) {
     for (entity, visual, is_room) in &visuals {
-        let mesh = match visual.shape {
-            Shape::Box(size) => meshes.add(Cuboid::from_size(size)),
-            Shape::Cylinder { radius, length } => meshes.add(Cylinder::new(radius, length)),
-            Shape::Sphere(radius) => meshes.add(Sphere::new(radius)),
+        if let Shape::Mesh(mesh) = &visual.shape {
+            if !shared.meshes.contains_key(&mesh.id) {
+                let parts = (0..).zip(&mesh.surfaces).map(|(i, surface)| {
+                    let texture = surface.texture.as_ref();
+                    let texture = texture.map(|t| shared.texture(t, &mut images));
+                    (
+                        meshes.add(surface_mesh(mesh, i)),
+                        materials.add(material(surface.color, surface.roughness, texture)),
+                    )
+                });
+                let parts = parts.collect();
+                shared.meshes.insert(mesh.id, parts);
+            }
+            commands.entity(entity).insert(Visibility::default());
+            for (part, look) in &shared.meshes[&mesh.id] {
+                commands.spawn((
+                    ChildOf(entity),
+                    Mesh3d(part.clone()),
+                    MeshMaterial3d(look.clone()),
+                ));
+            }
+            continue;
+        }
+        let mesh = match (&visual.shape, &visual.texture) {
+            (Shape::Box(size), Some(tiles)) => tiled_box(*size, tiles.side_m),
+            (Shape::Box(size), None) => Cuboid::from_size(*size).into(),
+            (Shape::Cylinder { radius, length }, _) => Cylinder::new(*radius, *length).into(),
+            (Shape::Sphere(radius), _) => Sphere::new(*radius).into(),
+            (Shape::Mesh(_), _) => unreachable!("handled above"),
+        };
+        let look = match &visual.texture {
+            Some(tiles) => {
+                let texture = shared.texture(&tiles.texture, &mut images);
+                materials.add(material(visual.color, None, Some(texture)))
+            }
+            None => materials.add(visual.color),
         };
         commands
             .entity(entity)
-            .insert((Mesh3d(mesh), MeshMaterial3d(materials.add(visual.color))));
+            .insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(look)));
         if is_room {
             commands.entity(entity).insert(ROOM_LAYER);
         }

@@ -39,11 +39,17 @@ What is simulated, in the Bevy frame:
   frictionloss }`, `Ball { damping }`. Contacts between a body and its parent are ignored.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
-  `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y. A body's
+  `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's
   mass and inertia come from its geoms.
 - `BodyTree(BodyDef)`: spawn it to simulate the tree. The entity is the root body; on compile it
   gets `TreeBodies` (body name → entity). Every body entity has a `SimBody { tree, name }`, a
   `Transform` that follows the simulation, and children showing its geoms.
+- `MeshAsset::new(vertices, triangles, surfaces, hulls)`: a detailed object. Cameras and the viewer see
+  its triangles; collisions and distance sensors use `hulls`, the corners of convex pieces. Each
+  `Surface { color, texture, roughness }` may have a `Texture` (1024×1024 RGBA; holes where alpha is
+  below one half). Make one per kind of object and share it between worlds: the physics, the
+  cameras and the viewer then keep one copy. No glass or metal.
+- `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already
   simulated keep their motion.
@@ -90,7 +96,7 @@ balance, colour, tone curve).
   that reached the computer. `CircuitState.lamps[part]`: brightness 0..1.
 - `Model::Lamp`: `control` pin dims it by PWM (its flicker isn't modelled), inverted with
   `active_low`.
-- `CameraPlugin { preview }`: computes the pictures of a world after every step, and with `preview:
+- `CameraPlugin { preview }`: computes the pictures of a world in the background, and with `preview:
   Some((width, height))` a large one for the viewer. To compute those of many worlds at
   once: `take_shots(&mut World) -> Vec<Shot>`, one `Renderer::new()?` with
   `render(&[Shot]) -> Vec<Photo>`, and `deliver(&mut World, photos)`. Do it at least once per picture
@@ -163,10 +169,14 @@ balance, colour, tone curve).
 ### Onboard computers (`computer`)
 A `Model::Computer` part (such as a Raspberry Pi) isn't simulated beyond what its work costs the
 robot: weight, current, heat and delay. Describe the work, and the rest follows:
-- `Circuit::set_workload(Workload { macs })`: the size of the model it runs, in
+- `Circuit::set_workload(Workload::macs(macs))`: the size of the model it runs, in
   multiply-accumulates per inference. One inference takes `overhead_s + 2·macs / (gflops ·
-  inference_efficiency · speed)`. While busy, the newest request waits and older ones are
+  inference_efficiency · speed)`. `Workload::measured(seconds)` uses a measured time instead. While busy, the newest request waits and older ones are
   dropped, so a model that is too big lowers the real control rate.
+- `Circuit::set_vision(Some(Vision { workload, rate_hz }))` and `look_at(picture)`: a second, slower
+  model for pictures, such as an object detector. It gets the time that decisions leave over. The
+  number of the picture is `ComputerState::looking_at()` while it is worked on and turns up in
+  `ComputerState.seen: Option<(u64, time_s)>` when it is done; act on its result from then on.
 - Supply current rises from idle to full load with the share of time spent computing. All of it
   becomes heat in one thermal mass, `C·dT/dt = P − (T − T_ambient)/R`, where a fan lowers `R`.
 - It slows down between `throttle_start_c` and `throttle_full_c`. At `shutdown_c` it turns off
@@ -180,7 +190,10 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 - `ShapeVisual { shape: Shape, color }`: how an entity looks. Ignored when headless. Geoms
   get one automatically.
 - `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, the light of the scene, chase camera,
-  range-sensor rays, the followed robot's camera picture, and a HUD with the followed robot's circuit telemetry.
+  range-sensor rays, the followed robot's camera picture, its distance and motion sensors drawn as
+  pictures, and a HUD with its circuit telemetry. `V` hides and shows the pictures.
+- Resource `Panels(Vec<Panel { title, width, height, rgb, marks }>)`: your own pictures below the
+  camera's, with `Mark { area, label, color }` around what a program found in them.
 - `CameraTarget`: marker; the viewer camera follows this entity. Add `ChaseCamera { distance_m,
   height_m }` next to it to change how far behind and above (default 4 m and 2.5 m).
 

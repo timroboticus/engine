@@ -20,7 +20,7 @@ pub use sensors::encoder_counts_per_rad;
 use crate::assembly::Netlist;
 use crate::camera::{CameraMount, CameraState};
 use crate::catalog::Model;
-use crate::computer::{ComputerState, PolicyCommand, Workload};
+use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::sim::{Data, JointExtras, ModelIds};
 use motors::Drive;
@@ -114,6 +114,7 @@ pub struct Circuit {
     last_tick_s: f32,
     controller_was_on: bool,
     workload: Workload,
+    vision: Option<Vision>,
     links: Links,
 }
 
@@ -149,6 +150,7 @@ impl Circuit {
             last_tick_s: 0.0,
             controller_was_on: false,
             workload: Workload::default(),
+            vision: None,
             links: Links::default(),
         }
     }
@@ -332,6 +334,22 @@ impl Circuit {
     /// The model that the onboard computers run.
     pub fn set_workload(&mut self, workload: Workload) {
         self.workload = workload;
+    }
+
+    /// The model that the onboard computers run on pictures.
+    pub fn set_vision(&mut self, vision: Option<Vision>) {
+        self.vision = vision;
+    }
+
+    /// Hands a picture to the vision model. `picture` is any number; it turns up in
+    /// [`ComputerState::seen`] once the inference is done. While one is running, only the newest
+    /// picture waits.
+    pub fn look_at(&mut self, picture: u64) {
+        for (&i, computer) in &mut self.state.computers {
+            if self.state.powered[i] {
+                computer.look_at(picture);
+            }
+        }
     }
 
     /// Asks the onboard computers for a decision: `command` reaches the firmware once the

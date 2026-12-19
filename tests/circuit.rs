@@ -354,6 +354,11 @@ impl Controller for Obey {
 
 /// Runs the computer with an inference of `macs` requested 20 times per second.
 fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
+    compute_and_look(macs, None, ambient_c, seconds)
+}
+
+/// Also hands it a numbered picture, 30 times per second.
+fn compute_and_look(macs: f64, vision: Option<Vision>, ambient_c: f32, seconds: f32) -> Circuit {
     let mut app = headless_app(0);
     let wires = [
         ("buck.OUT", "pi.5V"),
@@ -384,7 +389,8 @@ fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
     }
     let (net, report) = Netlist::build(&assembly, &catalog);
     let mut circuit = Circuit::new(net.unwrap_or_else(|| panic!("{report}")), Obey);
-    circuit.set_workload(Workload { macs });
+    circuit.set_workload(Workload::macs(macs));
+    circuit.set_vision(vision);
     app.insert_resource(AmbientTemperature(ambient_c));
     circuit.warm_up(20.0, AmbientTemperature(ambient_c));
     let body = BodyTree(BodyDef::new("board", JointDef::Fixed));
@@ -395,6 +401,10 @@ fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
         if i % 3 == 1 {
             let mut circuit = app.world_mut().get_mut::<Circuit>(robot).unwrap();
             circuit.send_command([0.5; COMMAND_CHANNELS]);
+        }
+        if i % 2 == 0 {
+            let mut circuit = app.world_mut().get_mut::<Circuit>(robot).unwrap();
+            circuit.look_at(i as u64 / 2);
         }
         app.update();
     }
@@ -438,6 +448,22 @@ fn hot_computer_throttles_then_shuts_down() {
     assert!(pi(&oven).shut_down);
     assert_eq!(pi(&oven).command, None);
     assert_eq!(oven.outputs["D3"], 0.0);
+}
+
+#[test]
+fn vision_lags_behind_and_heats_the_computer() {
+    let vision = Vision {
+        workload: Workload::measured(0.1),
+        rate_hz: 30.0,
+    };
+    let blind = compute(1e4, 25.0, 2.0);
+    let seeing = compute_and_look(1e4, Some(vision), 25.0, 2.0);
+    let (picture, done_s) = pi(&seeing).seen.unwrap();
+    let lag = done_s - picture as f32 / 30.0;
+    // It starts on the newest picture, which is up to a frame old.
+    assert!((0.1..0.16).contains(&lag), "{lag} s");
+    assert!(pi(&seeing).temperature_c > pi(&blind).temperature_c + 5.0);
+    assert_eq!(seeing.outputs["D3"], 0.5, "decisions go on meanwhile");
 }
 
 #[test]

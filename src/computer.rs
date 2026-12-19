@@ -8,6 +8,33 @@ use crate::catalog::{Model, Thermal};
 pub struct Workload {
     /// Multiply-accumulate operations per inference.
     pub macs: f64,
+    /// Time of one inference on this computer at full speed, if somebody measured it. Used instead
+    /// of `macs`: large models use a processor better than the estimate for small ones assumes.
+    pub measured_s: Option<f32>,
+}
+
+impl Workload {
+    pub fn macs(macs: f64) -> Self {
+        Self {
+            macs,
+            measured_s: None,
+        }
+    }
+
+    pub fn measured(seconds: f32) -> Self {
+        Self {
+            macs: 0.0,
+            measured_s: Some(seconds),
+        }
+    }
+}
+
+/// A model that looks at pictures beside the one that makes decisions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vision {
+    pub workload: Workload,
+    /// Pictures it gets per second. Only for [`crate::circuit::Circuit::warm_up`].
+    pub rate_hz: f32,
 }
 
 /// Enough for one target per joint of a humanoid.
@@ -30,10 +57,44 @@ pub struct ComputerState {
     pub command: Option<(PolicyCommand, f32)>,
     /// Current drawn on top of idle.
     pub load_current_a: f32,
+    /// The last picture that the vision model finished, and when.
+    pub seen: Option<(u64, f32)>,
+    decisions: Job<PolicyCommand>,
+    vision: Job<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Job<T> {
     /// The running inference and the time it still needs at full speed.
-    running: Option<(PolicyCommand, f32)>,
+    running: Option<(T, f32)>,
     /// Requested while busy. Only the newest waits: a robot wants the latest decision.
-    waiting: Option<PolicyCommand>,
+    waiting: Option<T>,
+}
+
+impl<T: Copy> Job<T> {
+    /// Computes for as long as there is work and time `left`. Returns the last finished one and
+    /// the time that was left then.
+    fn run(&mut self, inference_s: f32, speed: f32, left: &mut f32) -> Option<(T, f32)> {
+        let mut finished = None;
+        while *left > 0.0 {
+            if self.running.is_none() {
+                self.running = self.waiting.take().map(|input| (input, inference_s));
+            }
+            let Some((input, work_s)) = self.running.as_mut() else {
+                break;
+            };
+            let needed = *work_s / speed;
+            if needed > *left {
+                *work_s -= *left * speed;
+                *left = 0.0;
+            } else {
+                *left -= needed;
+                finished = Some((*input, *left));
+                self.running = None;
+            }
+        }
+        finished
+    }
 }
 
 /// The constants of a [`Model::Computer`].
@@ -70,6 +131,9 @@ impl<'a> ComputerSpec<'a> {
 
     /// Time per inference at full speed. A multiply-accumulate is two operations.
     pub fn inference_s(&self, workload: Workload) -> f32 {
+        if let Some(seconds) = workload.measured_s {
+            return seconds;
+        }
         let flops = 2.0 * workload.macs;
         self.overhead_s + (flops / (self.gflops * self.inference_efficiency) as f64 / 1e9) as f32
     }
@@ -85,38 +149,48 @@ impl ComputerState {
     }
 
     pub fn request(&mut self, command: PolicyCommand) {
-        self.waiting = Some(command);
+        self.decisions.waiting = Some(command);
+    }
+
+    /// The picture that the vision model is working on.
+    pub fn looking_at(&self) -> Option<u64> {
+        self.vision.running.map(|(picture, _)| picture)
+    }
+
+    pub fn look_at(&mut self, picture: u64) {
+        self.vision.waiting = Some(picture);
     }
 
     /// Loses its work, as when the power is cut.
     pub(crate) fn stop(&mut self) {
-        self.running = None;
-        self.waiting = None;
+        self.decisions = Job::default();
+        self.vision = Job::default();
         self.command = None;
+        self.seen = None;
         self.load_current_a = 0.0;
         self.utilisation = 0.0;
     }
 
-    /// Computes for `dt`; finished commands become available.
-    pub(crate) fn compute(&mut self, spec: &ComputerSpec, workload: Workload, now_s: f32, dt: f32) {
+    /// Computes for `dt`; finished commands and pictures become available. Decisions go first, as
+    /// with a higher priority for that program.
+    pub(crate) fn compute(
+        &mut self,
+        spec: &ComputerSpec,
+        workload: Workload,
+        vision: Option<Vision>,
+        now_s: f32,
+        dt: f32,
+    ) {
         let inference_s = spec.inference_s(workload);
         self.latency_s = inference_s / self.speed;
         let mut left = dt;
-        while left > 0.0 {
-            if self.running.is_none() {
-                self.running = self.waiting.take().map(|c| (c, inference_s));
-            }
-            let Some((command, work_s)) = self.running.as_mut() else {
-                break;
-            };
-            let needed = *work_s / self.speed;
-            if needed > left {
-                *work_s -= left * self.speed;
-                left = 0.0;
-            } else {
-                left -= needed;
-                self.command = Some((*command, now_s + dt - left));
-                self.running = None;
+        if let Some((command, rest)) = self.decisions.run(inference_s, self.speed, &mut left) {
+            self.command = Some((command, now_s + dt - rest));
+        }
+        if let Some(v) = vision {
+            let inference_s = spec.inference_s(v.workload);
+            if let Some((picture, rest)) = self.vision.run(inference_s, self.speed, &mut left) {
+                self.seen = Some((picture, now_s + dt - rest));
             }
         }
         let busy = 1.0 - left / dt;
@@ -148,18 +222,18 @@ impl ComputerState {
         }
     }
 
-    /// Jumps to the temperature reached after running at `rate_hz` for an hour.
+    /// Jumps to the temperature reached after an hour with `work_s` of computing (at full speed) to
+    /// do every second.
     pub(crate) fn warm_up(
         &mut self,
         spec: &ComputerSpec,
-        workload: Workload,
-        rate_hz: f32,
+        work_s: f32,
         ambient_c: f32,
         supply_v: f32,
         idle_a: f32,
     ) {
         for _ in 0..3600 {
-            let busy = (spec.inference_s(workload) / self.speed * rate_hz).min(1.0);
+            let busy = (work_s / self.speed).min(1.0);
             let current = idle_a + busy * self.speed * spec.full_load_extra_a;
             self.utilisation = busy;
             self.heat(spec, supply_v * current, ambient_c, 1.0);

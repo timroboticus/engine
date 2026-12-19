@@ -3,13 +3,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bevy::prelude::*;
 
 use crate::catalog::{MaterialSpec, Model, PartSpec};
+use crate::mesh::{MeshAsset, Texture};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A mesh equals only itself.
+#[derive(Clone, Debug)]
 pub enum Shape {
     /// Full extents.
     Box(Vec3),
@@ -19,16 +22,45 @@ pub enum Shape {
         radius: f32,
         length: f32,
     },
+    /// Cameras and people see its triangles, everything else its convex pieces.
+    Mesh(Arc<MeshAsset>),
+}
+
+impl PartialEq for Shape {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Box(a), Self::Box(b)) => a == b,
+            (Self::Sphere(a), Self::Sphere(b)) => a == b,
+            (
+                Self::Cylinder { radius, length },
+                Self::Cylinder {
+                    radius: r,
+                    length: l,
+                },
+            ) => (radius, length) == (r, l),
+            (Self::Mesh(a), Self::Mesh(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
 }
 
 impl Shape {
     pub fn volume(&self) -> f32 {
-        match *self {
+        match self {
             Shape::Box(size) => size.x * size.y * size.z,
             Shape::Sphere(r) => 4.0 / 3.0 * PI * r * r * r,
             Shape::Cylinder { radius, length } => PI * radius * radius * length,
+            Shape::Mesh(mesh) => mesh.volume(),
         }
     }
+}
+
+/// A texture that repeats over a surface. Its color is multiplied with the geom's.
+#[derive(Clone, Debug)]
+pub struct Tiles {
+    pub texture: Arc<Texture>,
+    /// Real size of one repetition.
+    pub side_m: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +72,8 @@ pub struct GeomDef {
     pub mass_kg: f32,
     pub material: MaterialSpec,
     pub color: Color,
+    /// Covers boxes; meshes bring their own.
+    pub texture: Option<Tiles>,
     /// False for geoms that only add mass and looks (e.g. a part fully inside another).
     pub collides: bool,
 }
@@ -59,6 +93,7 @@ impl GeomDef {
             mass_kg,
             material,
             color: Color::srgb(0.6, 0.6, 0.6),
+            texture: None,
             collides: true,
         }
     }
@@ -71,6 +106,11 @@ impl GeomDef {
 
     pub fn at(mut self, pose: Transform) -> Self {
         self.pose = pose;
+        self
+    }
+
+    pub fn textured(mut self, texture: Arc<Texture>, side_m: f32) -> Self {
+        self.texture = Some(Tiles { texture, side_m });
         self
     }
 

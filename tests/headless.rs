@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use engine::bevy::prelude::*;
 use engine::prelude::*;
 
@@ -12,18 +14,57 @@ fn concrete() -> MaterialSpec {
     }
 }
 
+/// A cube of triangles, made of two convex pieces.
+fn cube(side: f32) -> Shape {
+    let corner = |i: u32| {
+        let sign = |bit: u32| if i & bit == 0 { -0.5 } else { 0.5 };
+        Vec3::new(sign(1), sign(2), sign(4)) * side
+    };
+    let vertices = (0..8)
+        .map(|i| Vertex {
+            position: corner(i),
+            normal: corner(i).normalize(),
+            uv: Vec2::ZERO,
+        })
+        .collect();
+    let faces = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    let triangles = faces
+        .iter()
+        .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+        .map(|vertices| Triangle {
+            vertices,
+            surface: 0,
+        })
+        .collect();
+    let half = |offset: f32| {
+        let squeeze = |v: Vec3| Vec3::new(v.x / 2.0 + offset * side, v.y, v.z);
+        (0..8).map(|i| squeeze(corner(i))).collect()
+    };
+    let surface = Surface {
+        color: Color::WHITE,
+        texture: None,
+        roughness: None,
+    };
+    let pieces = vec![half(-0.25), half(0.25)];
+    Shape::Mesh(Arc::new(
+        MeshAsset::new(vertices, triangles, vec![surface], pieces).unwrap(),
+    ))
+}
+
 /// Drops a tumbling box; returns its final pose.
-fn drop_box(seed: u64) -> Transform {
+fn drop_box(shape: Shape, seed: u64) -> Transform {
     let mut app = headless_app(seed);
     app.add_plugins(ArenaPlugin::default());
     let mut body = BodyDef::new("box", JointDef::Free).at(Transform::from_xyz(0.0, 1.0, 0.0)
         .with_rotation(Quat::from_euler(EulerRot::XYZ, 0.4, 0.2, 0.1)));
-    body.geoms.push(GeomDef::new(
-        "box",
-        Shape::Box(Vec3::splat(0.5)),
-        2.0,
-        concrete(),
-    ));
+    body.geoms.push(GeomDef::new("box", shape, 2.0, concrete()));
     let entity = app.world_mut().spawn(BodyTree(body)).id();
     app.finish();
     app.cleanup();
@@ -42,11 +83,15 @@ fn drop_box(seed: u64) -> Transform {
 
 #[test]
 fn box_falls_and_rests_on_floor() {
-    let y = drop_box(0).translation.y;
-    assert!(
-        (y - 0.25).abs() < 0.005,
-        "box should rest on the floor, y = {y}"
-    );
+    let mesh = cube(0.5);
+    assert!((mesh.volume() - 0.125).abs() < 1e-6);
+    for shape in [Shape::Box(Vec3::splat(0.5)), mesh] {
+        let y = drop_box(shape, 0).translation.y;
+        assert!(
+            (y - 0.25).abs() < 0.005,
+            "box should rest on the floor, y = {y}"
+        );
+    }
 }
 
 #[test]
@@ -64,7 +109,8 @@ fn every_update_is_one_step() {
 
 #[test]
 fn runs_are_deterministic() {
-    assert_eq!(drop_box(3), drop_box(3));
+    let shape = cube(0.5);
+    assert_eq!(drop_box(shape.clone(), 3), drop_box(shape, 3));
 }
 
 const CASTER: &str = r#"(

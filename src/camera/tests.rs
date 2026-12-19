@@ -8,7 +8,8 @@ use super::scene::{Body, KEYS};
 use super::*;
 use crate::catalog::{Model, PartCatalog};
 use crate::light::{Flicker, Sky};
-use crate::scene::Shape;
+use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
+use crate::scene::{Shape, Tiles};
 
 const DAYLIGHT: CameraSettings = CameraSettings {
     exposure_s: 0.01,
@@ -33,6 +34,7 @@ fn wall(size: Vec3, at: Vec3, albedo: f32) -> Prim {
         pose: Transform::from_translation(at),
         albedo: Vec3::splat(albedo),
         roughness: None,
+        tiles: None,
     }
 }
 
@@ -86,6 +88,7 @@ fn shot(
         motion: vec![[Pose(Vec3::ZERO, Quat::IDENTITY); KEYS]],
         lamps: Vec::new(),
         end_s: 1.0,
+        due_s: 1.0,
         window_s: spec.readout_s + settings.exposure_s,
         settings: Some(settings),
         max_exposure_s: 0.05,
@@ -325,4 +328,119 @@ fn a_shot_gives_the_same_picture_in_any_batch() {
     let elsewhere = Renderer::new().unwrap().render(&[a]);
     assert_eq!(alone[0].picture, batch[1].picture);
     assert_eq!(alone[0].picture, elsewhere[0].picture);
+}
+
+/// A box made of triangles, with the corners also as its convex piece.
+fn box_mesh(size: Vec3, color: Color, texture: Option<Arc<Texture>>) -> Arc<MeshAsset> {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for (normal, right) in [
+        (Vec3::X, Vec3::NEG_Z),
+        (Vec3::NEG_X, Vec3::Z),
+        (Vec3::Y, Vec3::X),
+        (Vec3::NEG_Y, Vec3::X),
+        (Vec3::Z, Vec3::X),
+        (Vec3::NEG_Z, Vec3::NEG_X),
+    ] {
+        let up = normal.cross(right);
+        let first = vertices.len() as u32;
+        for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            vertices.push(Vertex {
+                position: (normal * 0.5 + right * x + up * y) * size,
+                normal,
+                uv: Vec2::new(x + 0.5, 0.5 - y),
+            });
+        }
+        triangles.extend([[0, 1, 2], [0, 2, 3]].map(|t: [u32; 3]| Triangle {
+            vertices: t.map(|v| v + first),
+            surface: 0,
+        }));
+    }
+    let hull = vertices.iter().map(|v| v.position).collect();
+    let surface = Surface {
+        color,
+        texture,
+        roughness: None,
+    };
+    Arc::new(MeshAsset::new(vertices, triangles, vec![surface], vec![hull]).unwrap())
+}
+
+#[test]
+fn a_box_of_triangles_looks_like_a_box() {
+    let gray = Color::linear_rgb(0.5, 0.5, 0.5);
+    let size = Vec3::new(0.8, 0.6, 0.4);
+    let pose = Transform::from_xyz(0.1, 0.0, -1.5).with_rotation(Quat::from_rotation_y(0.6));
+    let picture = |shape: Shape| {
+        let block = Prim {
+            shape,
+            pose,
+            albedo: Vec3::splat(0.5),
+            roughness: None,
+            tiles: None,
+        };
+        // Lamps only, since light that bounces is stored differently for the two.
+        let at = Transform::from_xyz(0.5, 1.0, 0.5);
+        let mut shot = shot(
+            vec![block],
+            vec![(lamp(20_000.0), at)],
+            Sky::dark(),
+            DAYLIGHT,
+        );
+        (shot.width, shot.height) = (64, 36);
+        renderer().render(&[shot])[0].picture.rgb.clone()
+    };
+    let (a, b) = (
+        picture(Shape::Box(size)),
+        picture(Shape::Mesh(box_mesh(size, gray, None))),
+    );
+    assert!(a.iter().any(|&v| v > 60), "nothing to see");
+    let differ = a
+        .iter()
+        .zip(&b)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+    assert!(
+        differ < a.len() / 100,
+        "{differ} of {} values differ",
+        a.len()
+    );
+}
+
+#[test]
+fn textures_are_upright_and_keep_their_brightness() {
+    // White above, 18% grey below.
+    let side = Texture::SIDE as usize;
+    let rgba = (0..side * side)
+        .flat_map(|i| {
+            if i < side * side / 2 {
+                [255; 4]
+            } else {
+                [118, 118, 118, 255]
+            }
+        })
+        .collect();
+    let texture = Arc::new(Texture::new(rgba).unwrap());
+    let size = Vec3::new(50.0, 50.0, 0.1);
+    let card = |shape, tiles| Prim {
+        shape,
+        tiles,
+        albedo: Vec3::ONE,
+        ..wall(size, Vec3::new(0.0, 0.0, -1.05), 1.0)
+    };
+    let mesh = Shape::Mesh(box_mesh(size, Color::WHITE, Some(texture.clone())));
+    let tiles = Tiles {
+        texture,
+        side_m: 50.0,
+    };
+    for prim in [card(mesh, None), card(Shape::Box(size), Some(tiles))] {
+        let tiled = prim.tiles.is_some();
+        let zones = zones(&shot(vec![prim], vec![], sunny(300.0), DAYLIGHT));
+        let (above, below) = (zones[2 * ZONES.0 + 16].y, zones[15 * ZONES.0 + 16].y);
+        // The tiles repeat from the middle of the box, so they are the other way up there.
+        let ratio = if tiled { below / above } else { above / below };
+        assert!(
+            (ratio * 0.181 - 1.0).abs() < 0.05,
+            "tiled {tiled}: {above} and {below}"
+        );
+    }
 }

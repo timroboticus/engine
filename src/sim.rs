@@ -11,6 +11,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::light::{Lamp, Sky};
+use crate::mesh::MeshAsset;
 use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
@@ -233,6 +234,13 @@ fn compile(world: &mut World) {
         opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
         opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
     }
+    let mut meshes = HashSet::new();
+    for (_, geom, _) in &statics {
+        add_mesh(&mut spec, &mut meshes, geom);
+    }
+    for (_, def) in &trees {
+        add_meshes(&mut spec, &mut meshes, def);
+    }
     for (entity, geom, pose) in &statics {
         add_geom(
             spec.world_body_mut(),
@@ -290,13 +298,14 @@ fn compile(world: &mut World) {
     }
     for (entity, geom, _) in &statics {
         if world.get::<ShapeVisual>(*entity).is_none() {
-            world
-                .entity_mut(*entity)
-                .insert(ShapeVisual::new(geom.shape, geom.color));
+            world.entity_mut(*entity).insert(ShapeVisual::of(geom));
         }
     }
     // Static geoms are compiled first, in order; the rest belong to trees.
-    let mut geom_owner: Vec<Entity> = statics.iter().map(|(e, _, _)| *e).collect();
+    let mut geom_owner: Vec<Entity> = statics
+        .iter()
+        .flat_map(|(e, geom, _)| std::iter::repeat_n(*e, pieces(geom)))
+        .collect();
     for (entity, def) in &trees {
         geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def)));
     }
@@ -367,8 +376,16 @@ fn refresh_sky(world: &mut World) {
     }
 }
 
+/// MuJoCo geoms that a geom becomes.
+fn pieces(geom: &GeomDef) -> usize {
+    match &geom.shape {
+        Shape::Mesh(mesh) => mesh.hulls.len(),
+        _ => 1,
+    }
+}
+
 fn geom_count(def: &BodyDef) -> usize {
-    def.geoms.len() + def.children.iter().map(geom_count).sum::<usize>()
+    def.geoms.iter().map(pieces).sum::<usize>() + def.children.iter().map(geom_count).sum::<usize>()
 }
 
 fn all_names(def: &BodyDef) -> Vec<String> {
@@ -410,7 +427,7 @@ fn register_bodies(
                     Name::new(geom.name.clone()),
                     ChildOf(e),
                     geom.pose,
-                    ShapeVisual::new(geom.shape, geom.color),
+                    ShapeVisual::of(geom),
                 ));
             }
             map.0.insert(def.name.clone(), e);
@@ -471,8 +488,68 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
     }
 }
 
+fn add_meshes(spec: &mut MjSpec, known: &mut HashSet<u64>, def: &BodyDef) {
+    for geom in &def.geoms {
+        add_mesh(spec, known, geom);
+    }
+    for child in &def.children {
+        add_meshes(spec, known, child);
+    }
+}
+
+fn piece_name(mesh: &MeshAsset, piece: usize) -> String {
+    format!("mesh/{}/{piece}", mesh.id)
+}
+
+fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
+    let Shape::Mesh(mesh) = &geom.shape else {
+        return;
+    };
+    if !known.insert(mesh.id) {
+        return;
+    }
+    for (i, hull) in mesh.hulls.iter().enumerate() {
+        let corners: Vec<f32> = hull
+            .iter()
+            .flat_map(|&v| vec_to_mj(v).map(|x| x as f32))
+            .collect();
+        spec.add_mesh()
+            .with_name(&piece_name(mesh, i))
+            .set_uservert(&corners);
+    }
+}
+
 fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
+    if let Shape::Mesh(mesh) = &geom.shape {
+        // Each piece weighs in proportion to the box around it.
+        let sizes: Vec<f32> = mesh
+            .hulls
+            .iter()
+            .map(|hull| {
+                let low = hull.iter().copied().reduce(Vec3::min).unwrap_or_default();
+                let high = hull.iter().copied().reduce(Vec3::max).unwrap_or_default();
+                (high - low).element_product().max(1e-12)
+            })
+            .collect();
+        let total: f32 = sizes.iter().sum();
+        for (i, size) in sizes.iter().enumerate() {
+            let g = body
+                .add_geom()
+                .with_name(&format!("{name}/{i}"))
+                .with_type(MjtGeomBase::mjGEOM_MESH)
+                .with_meshname(&piece_name(mesh, i))
+                .with_pos(vec_to_mj(geom.pose.translation))
+                .with_quat(quat_to_mj(geom.pose.rotation))
+                .with_mass((geom.mass_kg * size / total) as f64)
+                .with_friction([geom.material.friction as f64, 0.005, 0.0001]);
+            if !geom.collides {
+                g.with_contype(0).with_conaffinity(0);
+            }
+        }
+        return;
+    }
     let (kind, size) = match geom.shape {
+        Shape::Mesh(_) => unreachable!("handled above"),
         // MuJoCo sizes are half extents in its own (Z-up) local frame.
         Shape::Box(s) => (
             MjtGeomBase::mjGEOM_BOX,

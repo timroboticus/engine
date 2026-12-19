@@ -355,7 +355,10 @@ impl Circuit {
                 && let Some((_, volts)) = self.netlist.voltage_range(&(part, supply.clone()))
                 && let Some(computer) = self.state.computers.get_mut(&part)
             {
-                computer.warm_up(&spec, self.workload, rate_hz, ambient.0, volts, idle_a);
+                let vision = self.vision;
+                let looking = vision.map_or(0.0, |v| spec.inference_s(v.workload) * v.rate_hz);
+                let work_s = spec.inference_s(self.workload) * rate_hz + looking;
+                computer.warm_up(&spec, work_s, ambient.0, volts, idle_a);
             }
         }
     }
@@ -375,7 +378,7 @@ impl Circuit {
             }
             let mut power_w = 0.0;
             if powered {
-                computer.compute(&spec, self.workload, self.state.time_s, dt);
+                computer.compute(&spec, self.workload, self.vision, self.state.time_s, dt);
                 power_w = volts * (idle_a + computer.load_current_a);
             } else {
                 computer.stop();

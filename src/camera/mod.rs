@@ -4,6 +4,7 @@
 //! [`Renderer`] turns the shots of any number of worlds into pictures. [`CameraPlugin`] does all
 //! of it for a single world.
 
+mod assets;
 mod control;
 mod render;
 mod scene;
@@ -12,7 +13,9 @@ mod spec;
 mod tests;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use bevy::prelude::*;
 use rand::Rng;
@@ -24,7 +27,7 @@ pub use spec::{Calibration, CameraSpec};
 
 use crate::circuit::Circuit;
 use crate::light::Lamp;
-use crate::sim::Physics;
+use crate::sim::{Physics, TIMESTEP_HZ};
 use control::AutoControl;
 pub(crate) use scene::{Film, Pose, Prim, Scene};
 
@@ -87,6 +90,8 @@ pub struct Shot {
     /// Lamps on robots: brightness now, body and pose on it.
     lamps: Vec<(Lamp, usize, Transform)>,
     end_s: f64,
+    /// When the robot gets the picture or sets up the next one, whichever is first.
+    due_s: f64,
     /// Time covered by `motion`.
     window_s: f32,
     /// `None` for the first picture, which is measured first.
@@ -210,6 +215,7 @@ impl CameraMount {
             motion: film.motion(now - window_s as f64, now),
             lamps: lamps.to_vec(),
             end_s: now,
+            due_s: now + f64::from(self.spec.delay_s.min(1.0 / self.format.rate_hz)),
             window_s,
             settings,
             max_exposure_s,
@@ -275,7 +281,8 @@ pub fn deliver(world: &mut World, photos: impl IntoIterator<Item = Photo>) {
     }
 }
 
-/// Computes the pictures of every camera in the world, right after each simulation step.
+/// Computes the pictures of every camera in the world. They are computed in the background, and
+/// the simulation only waits for one that a robot would already have.
 #[derive(Default)]
 pub struct CameraPlugin {
     /// Also computes each picture in this size, for people to look at. Programs that use small
@@ -303,36 +310,114 @@ impl Plugin for CameraPlugin {
 enum GpuSlot {
     #[default]
     Unopened,
-    Open(Box<Renderer>),
+    Open(Worker),
     Missing,
 }
 
-fn take_pictures(world: &mut World) {
-    let mut shots = take_shots(world);
-    if shots.is_empty() {
-        return;
+struct Worker {
+    /// `None` only while it is dropped.
+    shots: Option<Sender<Vec<Shot>>>,
+    thread: Option<JoinHandle<()>>,
+    photos: Mutex<Receiver<Vec<Photo>>>,
+    running: Option<Running>,
+}
+
+struct Running {
+    due_s: f64,
+    with_preview: bool,
+}
+
+impl Worker {
+    fn start() -> Result<Self, String> {
+        let mut renderer = Renderer::new()?;
+        let (shots, to_do) = channel::<Vec<Shot>>();
+        let (done, photos) = channel();
+        let thread = std::thread::spawn(move || {
+            for shots in to_do {
+                if done.send(renderer.render(&shots)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            shots: Some(shots),
+            thread: Some(thread),
+            photos: Mutex::new(photos),
+            running: None,
+        })
     }
+
+    /// Hands over finished pictures, and waits for them if `now` is the last moment.
+    fn collect(&mut self, world: &mut World, now: f64) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let photos = self.photos.get_mut().expect("only used here");
+        let next_update = now + 1.0 / TIMESTEP_HZ + 1e-6;
+        let photos = if running.due_s <= next_update {
+            photos.recv().ok()
+        } else {
+            photos.try_recv().ok()
+        };
+        let Some(mut photos) = photos else {
+            return;
+        };
+        if running.with_preview {
+            world.resource_mut::<Preview>().0 = photos.pop().map(|photo| photo.picture);
+        }
+        self.running = None;
+        deliver(world, photos);
+    }
+}
+
+impl Drop for Worker {
+    /// Graphics drivers crash if the program ends while a thread still closes the graphics card.
+    fn drop(&mut self) {
+        self.shots = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn take_pictures(world: &mut World) {
+    let now = world.resource::<Physics>().time_s();
     let mut gpu = world.remove_resource::<GpuSlot>().unwrap_or_default();
-    if matches!(gpu, GpuSlot::Unopened) {
-        gpu = match Renderer::new() {
-            Ok(renderer) => GpuSlot::Open(Box::new(renderer)),
+    if let GpuSlot::Open(worker) = &mut gpu {
+        worker.collect(world, now);
+    }
+    let mut shots = take_shots(world);
+    if !shots.is_empty() && matches!(gpu, GpuSlot::Unopened) {
+        gpu = match Worker::start() {
+            Ok(worker) => GpuSlot::Open(worker),
             Err(error) => {
                 error!("{error}");
                 GpuSlot::Missing
             }
         };
     }
-    if let GpuSlot::Open(renderer) = &mut gpu {
-        let size = world.resource::<PreviewSize>().0;
-        let small = shots.len();
-        if let Some((width, height)) = size {
+    if let GpuSlot::Open(worker) = &mut gpu
+        && !shots.is_empty()
+    {
+        // Of several robots, some may take a picture while those of others are computed.
+        if let Some(running) = &mut worker.running {
+            running.due_s = now;
+            worker.collect(world, now);
+        }
+        let preview = world.resource::<PreviewSize>().0;
+        // The first picture sets up the camera and arrives at once.
+        let first = shots.iter().any(|shot| shot.settings.is_none());
+        let due_s = shots.iter().map(|s| s.due_s).fold(f64::INFINITY, f64::min);
+        if let Some((width, height)) = preview {
             shots.push(shots[0].resized(width, height, PictureFormat::default().samples));
         }
-        let mut photos = renderer.render(&shots);
-        if photos.len() > small {
-            world.resource_mut::<Preview>().0 = photos.pop().map(|photo| photo.picture);
+        worker.running = Some(Running {
+            due_s: if first { now } else { due_s },
+            with_preview: preview.is_some(),
+        });
+        if worker.shots.as_ref().is_some_and(|s| s.send(shots).is_ok()) {
+            worker.collect(world, now);
         }
-        deliver(world, photos);
     }
     world.insert_resource(gpu);
 }

@@ -9,7 +9,9 @@ pub mod catalog;
 pub mod circuit;
 pub mod computer;
 pub mod light;
+pub mod mesh;
 mod mj;
+pub mod panels;
 pub mod scene;
 pub mod sim;
 pub mod visual;
@@ -26,8 +28,10 @@ pub mod prelude {
         AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading, McuIo,
         MotorState, Radio, encoder_counts_per_rad,
     };
-    pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Workload};
+    pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
+    pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
+    pub use crate::panels::{Mark, Panel, Panels};
     pub use crate::scene::{
         BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies, ball_caster,
     };

@@ -19,9 +19,16 @@ struct Picture {
   correction: mat3x3f,
   shading: array<vec4f, 4>,
   tone: array<vec4f, 16>,
+  grid_low: vec4f,    // light stored in the air: lowest point
+  grid: vec4u,        // points along x, y, z (0: none), first texel
+  grid_step: vec4f,
 }
 struct Body { prims: vec4u, sphere: vec4f, poses: array<vec4f, 16> }  // prims.z: it moves
-struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u }
+struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u, tiles: vec4u }
+struct Node { low: vec3f, first: u32, high: vec3f, count: u32 }
+// a.w, b.w: texture position of a. c.w: how much of the texture fits in a meter.
+struct Triangle { a: vec4f, b: vec4f, c: vec4f, uv: vec4f, normals: vec3u, look: u32 }
+struct Look { color: vec4f, texture: vec4u }  // color.w: roughness; texture: layer + 1, has holes
 struct Lamp {
   pos: vec4f,    // w: radius
   dir: vec4f,    // w: 0 lamp, 1 sun, 2 window
@@ -41,6 +48,11 @@ struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
 @group(0) @binding(6) var<storage, read_write> light: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> output: array<u32>;
 @group(0) @binding(8) var<storage, read> texels: array<Texel>;
+@group(0) @binding(9) var<storage, read> nodes: array<Node>;
+@group(0) @binding(10) var<storage, read> triangles: array<Triangle>;
+@group(0) @binding(11) var<storage, read> looks: array<Look>;
+@group(0) @binding(12) var textures: texture_2d_array<f32>;
+@group(0) @binding(13) var repeating: sampler;
 
 const PI = 3.14159265;
 const FAR = 1000.0;
@@ -48,6 +60,7 @@ const KEYS = 8u;
 const ZX = 32u;
 const ZY = 18u;
 const PROBE = 0xffffffffu;
+const GRID = 0xfffffffeu;
 const LUMINANCE = vec3f(0.2126, 0.7152, 0.0722);
 
 var<private> rng: u32;
@@ -82,8 +95,84 @@ fn pose_of(b: u32, start: f32, time: f32) -> Pose {
   return Pose(p, normalize(mix(bodies[b].poses[2u * i + 1u], bodies[b].poses[2u * i + 3u], f)));
 }
 
-struct Hit { t: f32, prim: i32, n: vec3f, local: vec3f, moves: bool }
-fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>) -> bool {
+// n: for shading, smoothed over a mesh. flat: of the surface itself. back: hit from behind, so from
+// inside of something. part, uv: triangle of a mesh and place on it.
+struct Hit {
+  t: f32, prim: i32, n: vec3f, local: vec3f, moves: bool,
+  flat_n: vec3f, back: bool, part: u32, uv: vec2f,
+}
+
+fn unpack_normal(code: u32) -> vec3f {
+  let e = unpack2x16snorm(code);
+  var v = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * select(vec2f(-1.0), vec2f(1.0), v.xy >= vec2f(0.0)), v.z); }
+  return normalize(v);
+}
+fn enters(low: vec3f, high: vec3f, o: vec3f, iv: vec3f, tmax: f32) -> f32 {
+  let a = (low - o) * iv;
+  let b = (high - o) * iv;
+  let lo = min(a, b);
+  let hi = max(a, b);
+  let near = max(max(lo.x, lo.y), max(lo.z, 0.0));
+  return select(FAR * 2.0, near, near <= min(min(hi.x, hi.y), min(hi.z, tmax)));
+}
+fn texture_at(t: Triangle, uv: vec2f) -> vec2f {
+  return (1.0 - uv.x - uv.y) * vec2f(t.a.w, t.b.w) + uv.x * t.uv.xy + uv.y * t.uv.zw;
+}
+fn hit_mesh(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
+  let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
+  if (enters(nodes[root].low, nodes[root].high, o, iv, (*h).t) > FAR) { return false; }
+  var stack: array<u32, 32>;
+  var depth = 0u;
+  var at = root;
+  var found = false;
+  loop {
+    let node = nodes[at];
+    if (node.count > 0u) {
+      for (var i = node.first; i < node.first + node.count; i++) {
+        let a = triangles[i].a.xyz;
+        let e1 = triangles[i].b.xyz - a;
+        let e2 = triangles[i].c.xyz - a;
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        if (abs(det) < 1e-14) { continue; }
+        let s = (o - a) / det;
+        let u = dot(s, p);
+        if (u < 0.0 || u > 1.0) { continue; }
+        let q = cross(s, e1);
+        let v = dot(d, q);
+        if (v < 0.0 || u + v > 1.0) { continue; }
+        let t = dot(e2, q);
+        if (t <= 1e-4 || t >= (*h).t) { continue; }
+        let look = looks[triangles[i].look].texture;
+        if (look.y == 1u) {
+          let place = texture_at(triangles[i], vec2f(u, v));
+          if (textureSampleLevel(textures, repeating, place, look.x - 1u, 1.0).w < 0.5) { continue; }
+        }
+        (*h).t = t;
+        (*h).part = i;
+        (*h).uv = vec2f(u, v);
+        (*h).back = det < 0.0;
+        found = true;
+        if (any) { return true; }
+      }
+    } else {
+      let l = enters(nodes[node.first].low, nodes[node.first].high, o, iv, (*h).t);
+      let r = enters(nodes[node.first + 1u].low, nodes[node.first + 1u].high, o, iv, (*h).t);
+      let near = node.first + u32(r < l);
+      if (min(l, r) < FAR) {
+        if (max(l, r) < FAR) { stack[depth] = node.first + u32(r >= l); depth++; }
+        at = near;
+        continue;
+      }
+    }
+    if (depth == 0u) { break; }
+    depth--;
+    at = stack[depth];
+  }
+  return found;
+}
+fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
   let q = inv(p.rot);
   let o = rot(q, o0 - p.pos.xyz);
   let d = rot(q, d0);
@@ -132,6 +221,20 @@ fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>) -> bool {
     (*h).t = best; (*h).n = rot(p.rot, n); (*h).local = o + d * best;
     return true;
   }
+  if (p.pos.w == 3.0) {
+    if (!hit_mesh(p.cache.x, o, d, h, any)) { return false; }
+    if (any) { return true; }
+    let t = triangles[(*h).part];
+    let side = select(1.0, -1.0, (*h).back);
+    let flat_n = side * normalize(cross(t.b.xyz - t.a.xyz, t.c.xyz - t.a.xyz));
+    let uv = (*h).uv;
+    var n = side * ((1.0 - uv.x - uv.y) * unpack_normal(t.normals.x) + uv.x * unpack_normal(t.normals.y) + uv.y * unpack_normal(t.normals.z));
+    // Smoothed normals may point away from the viewer near an outline.
+    if (dot(n, d) > -1e-3 * length(n) || dot(n, flat_n) <= 0.0) { n = flat_n; }
+    (*h).n = rot(p.rot, normalize(n));
+    (*h).flat_n = rot(p.rot, flat_n);
+    return true;
+  }
   let b = dot(o, d);
   let disc = b * b - dot(o, o) + p.half.x * p.half.x;
   if (disc < 0.0) { return false; }
@@ -143,7 +246,7 @@ fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>) -> bool {
 
 // `range`: bodies to look at. `any`: stop at the first hit, for shadows.
 fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any: bool) -> Hit {
-  var h = Hit(tmax, -1, vec3f(0.0), vec3f(0.0), false);
+  var h = Hit(tmax, -1, vec3f(0.0), vec3f(0.0), false, vec3f(0.0), false, 0u, vec2f(0.0));
   for (var i = range.x; i < range.y; i++) {
     let moves = bodies[i].prims.z == 1u;
     var oo = o;
@@ -161,15 +264,41 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
       if (b * b - c < 0.0 || (c > 0.0 && b > 0.0)) { continue; }
     }
     for (var k = bodies[i].prims.x; k < bodies[i].prims.y; k++) {
-      if (hit_prim(prims[k], oo, dd, &h)) {
+      if (hit_prim(prims[k], oo, dd, &h, any)) {
         h.prim = i32(k);
+        if (prims[k].pos.w != 3.0) {
+          h.flat_n = h.n;
+          h.back = dot(h.n, dd) > 0.0;
+        }
         h.n = rot(q, h.n);
+        h.flat_n = rot(q, h.flat_n);
         h.moves = moves;
         if (any) { return h; }
       }
     }
   }
   return h;
+}
+
+// Reflectance where a ray hit, averaged over `width` meters. w: roughness.
+fn look_at(h: Hit, width: f32) -> vec4f {
+  let p = prims[h.prim];
+  if (p.pos.w == 3.0) {
+    let t = triangles[h.part];
+    let look = looks[t.look];
+    if (look.texture.x == 0u) { return look.color; }
+    let level = log2(max(width * t.c.w * 1024.0, 1.0));
+    let c = textureSampleLevel(textures, repeating, texture_at(t, h.uv), look.texture.x - 1u, level);
+    return vec4f(look.color.xyz * c.xyz, look.color.w);
+  }
+  if (p.tiles.x == 0u) { return p.albedo; }
+  let a = abs(h.local / p.half.xyz);
+  var uv = h.local.xy;
+  if (a.x >= a.y && a.x >= a.z) { uv = h.local.zy; } else if (a.y >= a.z) { uv = h.local.xz; }
+  let repeats = bitcast<f32>(p.tiles.y);
+  let level = log2(max(width * repeats * 1024.0, 1.0));
+  let c = textureSampleLevel(textures, repeating, uv * repeats * vec2f(1.0, -1.0), p.tiles.x - 1u, level);
+  return vec4f(p.albedo.xyz * c.xyz, p.albedo.w);
 }
 
 fn outside(p: Picture, d: vec3f) -> vec3f { return select(p.ground.xyz, p.sky.xyz, d.y >= 0.0); }
@@ -256,7 +385,7 @@ fn sunlit_patch(p: Picture, range: vec2u, x: vec3f, n: vec3f) -> vec3f {
     if (trace(range, p.time.x, at, -sun.dir.xyz, FAR, 0.0, true).prim >= 0) { continue; }
     let h = trace(range, p.time.x, at, sun.dir.xyz, FAR, 0.0, false);
     if (h.prim < 0) { continue; }
-    let y = at + sun.dir.xyz * h.t + h.n * 1e-4;
+    let y = at + sun.dir.xyz * h.t + h.flat_n * 1e-4;
     let v = y - x;
     let dist = length(v);
     let d = v / dist;
@@ -265,7 +394,7 @@ fn sunlit_patch(p: Picture, range: vec2u, x: vec3f, n: vec3f) -> vec3f {
     if (cx <= 0.0 || cy <= 0.0) { continue; }
     if (trace(range, p.time.x, x, d, dist - 1e-3, 0.0, true).prim >= 0) { continue; }
     let lumens = sun.flux.xyz * 4.0 * length(cross(l.right.xyz, l.up.xyz)) * abs(dot(l.dir.xyz, sun.dir.xyz));
-    e += lumens * prims[h.prim].albedo.xyz / PI * cx * cy / max(dist * dist, 0.04);
+    e += lumens * look_at(h, 0.2).xyz / PI * cx * cy / max(dist * dist, 0.04);
   }
   return e;
 }
@@ -293,12 +422,12 @@ fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result:
       if (p.sky.w == 0.0) { e += f * PI * outside(p, d); }
       break;
     }
-    if (dot(h.n, d) > 0.0) { if (b == 0) { return false; } break; }
-    let albedo = prims[h.prim].albedo.xyz;
+    if (h.back) { if (b == 0) { return false; } break; }
+    let albedo = look_at(h, 0.2).xyz;
     let survive = clamp(max(albedo.x, max(albedo.y, albedo.z)), 0.05, 0.95);
     if (b > 1) { if (rnd() > survive) { break; } f /= survive; }
     f *= albedo;
-    x += d * h.t + h.n * 1e-4;
+    x += d * h.t + h.flat_n * 1e-4;
     n = h.n;
     e += f * one_of(p, range, p.lamps.x, p.lamps.y, x, n, now);
     // What the sun lights directly here, `sunlit_patch` has counted one bounce earlier.
@@ -323,8 +452,26 @@ fn face_start(c: vec4u, face: u32) -> u32 {
   if (axis == 1u) { return 2u * nx + side * ny; }
   return 2u * (nx + ny) + side * nz;
 }
-fn stored(p: Picture, prim: Prim, local: vec3f, n: vec3f, moves: bool) -> vec3f {
-  if (moves || prim.pos.w != 0.0) {  // light at the arena's center, by direction
+fn stored_in_air(p: Picture, x: vec3f, n: vec3f) -> vec3f {
+  let last = vec3f(p.grid.xyz) - 1.0;
+  let g = clamp((x - p.grid_low.xyz) / p.grid_step.xyz, vec3f(0.0), last);
+  let i = min(vec3u(g), p.grid.xyz - 2u);
+  let t = g - vec3f(i);
+  let w = n * n;
+  let faces = select(vec3u(0u, 2u, 4u), vec3u(1u, 3u, 5u), n > vec3f(0.0));
+  var sum = vec4f(0.0);
+  for (var k = 0u; k < 8u; k++) {
+    let o = vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u);
+    let f = mix(1.0 - t, t, vec3f(o));
+    let c = i + o;
+    let at = p.grid.w + 6u * (c.x + p.grid.x * (c.y + p.grid.y * c.z));
+    sum += f.x * f.y * f.z * (w.x * cache[at + faces.x] + w.y * cache[at + faces.y] + w.z * cache[at + faces.z]);
+  }
+  return sum.xyz / max(sum.w, 1e-3);
+}
+fn stored(p: Picture, prim: Prim, local: vec3f, x: vec3f, n: vec3f, moves: bool) -> vec3f {
+  if (moves || prim.pos.w != 0.0) {
+    if (p.grid.x > 0u) { return stored_in_air(p, x, n); }  // light at the arena's center, by direction
     let s = p.scene.z;
     let w = n * n;
     return w.x * cache[s + select(0u, 1u, n.x > 0.0)].xyz
@@ -370,7 +517,18 @@ fn bake(@builtin(global_invocation_id) g: vec3u) {
   let rays = P.rays * select(1u, 4u, p.sky.w == 1.0);
   let side_rays = u32(sqrt(f32(rays)) + 0.5);
   var sum = vec4f(0.0);
-  if (t.prim == PROBE) {
+  if (t.prim == GRID) {
+    let c = vec3u(t.index % p.grid.x, (t.index / p.grid.x) % p.grid.y, t.index / (p.grid.x * p.grid.y));
+    let x = p.grid_low.xyz + vec3f(c) * p.grid_step.xyz;
+    slot = p.grid.w + 6u * t.index + t.face;
+    for (var r = 0u; r < rays; r++) {
+      rng = pcg(r + pcg(t.face));
+      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
+      var e: vec3f;
+      if (bounced(p, range, x, n, u, &e)) { sum += vec4f(e, 1.0); }
+    }
+    sum /= f32(rays);
+  } else if (t.prim == PROBE) {
     for (var r = 0u; r < rays; r++) {
       var e: vec3f;
       let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
@@ -441,10 +599,13 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
   if (h.prim < 0) { return outside(p, d); }
 
   let prim = prims[h.prim];
-  let x = o + d * h.t + h.n * 1e-4;
-  let alpha = prim.albedo.w * prim.albedo.w;
+  let x = o + d * h.t + h.flat_n * 1e-4;
+  // A pixel covers more of a surface that is far away or seen from the side.
+  let pixel = 2.0 * p.optics.x / f32(p.size.x) * p.lens.x * h.t;
+  let look = look_at(h, 0.7 * pixel / sqrt(max(dot(h.n, -d), 0.05)));
+  let alpha = look.w * look.w;
   let g = Gloss(-d, alpha);
-  var e = stored(p, prim, h.local, h.n, h.moves) * p.time.w;
+  var e = stored(p, prim, h.local, x, h.n, h.moves) * p.time.w;
   var gloss = vec3f(0.0);
   for (var i = p.lamps.y; i < p.lamps.w; i++) {
     let lit = lamp_light(p, range, lamps[i], x, h.n, m, g);
@@ -463,7 +624,7 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
     let ray = basis(rot(pose.rot, l.dir.xyz)) * vec3f(s * cos(a), s * sin(a), c);
     let spot = trace(range, p.time.x, from_lamp + ray * 1e-4, ray, FAR, m.time, false);
     if (spot.prim < 0) { continue; }
-    let y = from_lamp + ray * spot.t + spot.n * 1e-4;
+    let y = from_lamp + ray * spot.t + spot.flat_n * 1e-4;
     let v = y - x;
     let dist = length(v);
     let w = v / dist;
@@ -473,7 +634,7 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
     if (trace(range, p.time.x, x, w, dist - 1e-3, m.time, true).prim >= 0) { continue; }
     let lumens = l.flux.xyz * 2.0 * PI / (l.flux.w + 1.0);
     // Very close to the spot its own light dominates; the limit avoids specks there.
-    e += lumens * prims[spot.prim].albedo.xyz / PI * cx * cy / max(dist * dist, 0.01);
+    e += lumens * look_at(spot, 0.02).xyz / PI * cx * cy / max(dist * dist, 0.01);
   }
   var mirrored = 0.0;
   if (alpha > 0.0) {
@@ -498,15 +659,15 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
       if (next.prim < 0) {
         gloss += strength * outside(p, r);
       } else {
-        let y = x + r * next.t + next.n * 1e-4;
+        let y = x + r * next.t + next.flat_n * 1e-4;
         let np = prims[next.prim];
-        let ne = stored(p, np, next.local, next.n, next.moves) * p.time.w
+        let ne = stored(p, np, next.local, y, next.n, next.moves) * p.time.w
           + one_of(p, range, p.lamps.y, p.lamps.w, y, next.n, m);
-        gloss += strength * np.albedo.xyz / PI * ne;
+        gloss += strength * look_at(next, 0.05).xyz / PI * ne;
       }
     }
   }
-  return prim.albedo.xyz / PI * e * (1.0 - mirrored) + gloss;
+  return look.xyz / PI * e * (1.0 - mirrored) + gloss;
 }
 
 fn table4(t: array<vec4f, 4>, at: f32) -> f32 {

@@ -1,0 +1,248 @@
+//! Detailed objects: triangles with pictures on them, and convex pieces for collisions.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bevy::prelude::*;
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A square picture on a surface: sRGB with alpha, row by row from the top. Where alpha is below
+/// one half there is a hole.
+#[derive(Debug)]
+pub struct Texture {
+    pub(crate) id: u64,
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl Texture {
+    /// Pixels along a side.
+    pub const SIDE: u32 = 1024;
+
+    pub fn new(rgba: Vec<u8>) -> Result<Self, String> {
+        let wanted = (Self::SIDE * Self::SIDE * 4) as usize;
+        if rgba.len() != wanted {
+            return Err(format!(
+                "a texture has {0}×{0} RGBA pixels ({wanted} bytes), got {1} bytes",
+                Self::SIDE,
+                rgba.len()
+            ));
+        }
+        let id = next_id();
+        Ok(Self { id, rgba })
+    }
+}
+
+/// How a part of a mesh looks.
+#[derive(Clone, Debug)]
+pub struct Surface {
+    /// Multiplied with the texture.
+    pub color: Color,
+    pub texture: Option<Arc<Texture>>,
+    /// Like [`crate::catalog::MaterialSpec::roughness`].
+    pub roughness: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vertex {
+    pub position: Vec3,
+    pub normal: Vec3,
+    /// (0, 0) is the top left of the texture, which repeats.
+    pub uv: Vec2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Triangle {
+    pub vertices: [u32; 3],
+    /// Index into [`MeshAsset`]'s surfaces.
+    pub surface: u32,
+}
+
+/// The shape and looks of a real object. Make one and share it between all worlds.
+#[derive(Debug)]
+pub struct MeshAsset {
+    pub(crate) id: u64,
+    pub(crate) vertices: Vec<Vertex>,
+    /// In the order of the leaves of `nodes`.
+    pub(crate) triangles: Vec<Triangle>,
+    pub(crate) surfaces: Vec<Surface>,
+    pub(crate) hulls: Vec<Vec<Vec3>>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) low: Vec3,
+    pub(crate) high: Vec3,
+}
+
+/// Part of a bounding volume hierarchy, for finding the triangles that a ray may hit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Node {
+    pub low: Vec3,
+    pub high: Vec3,
+    /// First triangle of a leaf, otherwise the first of two children next to each other.
+    pub first: u32,
+    /// Triangles of a leaf, 0 for other nodes.
+    pub count: u32,
+}
+
+impl MeshAsset {
+    /// `hulls` are the corners of convex pieces that together make up the object: what things
+    /// collide with, and what distance sensors see.
+    pub fn new(
+        vertices: Vec<Vertex>,
+        mut triangles: Vec<Triangle>,
+        surfaces: Vec<Surface>,
+        hulls: Vec<Vec<Vec3>>,
+    ) -> Result<Self, String> {
+        if triangles.is_empty() || hulls.is_empty() {
+            return Err("a mesh needs triangles and at least one convex piece".into());
+        }
+        if hulls.iter().any(|h| h.len() < 4) {
+            return Err("a convex piece needs at least 4 corners".into());
+        }
+        let known = |t: &Triangle| {
+            t.vertices.iter().all(|&v| (v as usize) < vertices.len())
+                && (t.surface as usize) < surfaces.len()
+        };
+        if !triangles.iter().all(known) {
+            return Err("a triangle refers to a vertex or surface that doesn't exist".into());
+        }
+        let nodes = build_tree(&vertices, &mut triangles);
+        let (low, high) = (nodes[0].low, nodes[0].high);
+        Ok(Self {
+            id: next_id(),
+            vertices,
+            triangles,
+            surfaces,
+            hulls,
+            nodes,
+            low,
+            high,
+        })
+    }
+
+    /// Opposite corners of the box around it.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        (self.low, self.high)
+    }
+
+    /// Of the triangles; right for closed meshes only.
+    pub fn volume(&self) -> f32 {
+        let corner = |v: u32| self.vertices[v as usize].position;
+        let signed = |t: &Triangle| {
+            let [a, b, c] = t.vertices.map(corner);
+            a.dot(b.cross(c)) / 6.0
+        };
+        self.triangles.iter().map(signed).sum::<f32>().abs()
+    }
+
+    /// From the mesh's origin to its farthest corner.
+    pub(crate) fn reach(&self) -> f32 {
+        self.low.abs().max(self.high.abs()).length()
+    }
+}
+
+/// Deepest node that the shader's stack has room for.
+const MAX_DEPTH: u32 = 30;
+const LEAF: usize = 4;
+const BINS: usize = 12;
+
+#[derive(Clone, Copy)]
+struct Bounds(Vec3, Vec3);
+
+impl Bounds {
+    const EMPTY: Self = Self(Vec3::INFINITY, Vec3::NEG_INFINITY);
+
+    fn and(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
+    fn area(self) -> f32 {
+        let d = (self.1 - self.0).max(Vec3::ZERO);
+        d.x * d.y + d.y * d.z + d.z * d.x
+    }
+}
+
+fn build_tree(vertices: &[Vertex], triangles: &mut [Triangle]) -> Vec<Node> {
+    let bounds_of = |t: &Triangle| {
+        let [a, b, c] = t.vertices.map(|v| vertices[v as usize].position);
+        Bounds(a.min(b).min(c), a.max(b).max(c))
+    };
+    let center = |t: &Triangle| {
+        let Bounds(low, high) = bounds_of(t);
+        (low + high) / 2.0
+    };
+    let mut nodes = vec![Node {
+        low: Vec3::ZERO,
+        high: Vec3::ZERO,
+        first: 0,
+        count: 0,
+    }];
+    let mut todo = vec![(0usize, 0usize, triangles.len(), 0u32)];
+    while let Some((node, from, to, depth)) = todo.pop() {
+        let part = &mut triangles[from..to];
+        let bounds = part.iter().map(bounds_of).fold(Bounds::EMPTY, Bounds::and);
+        nodes[node] = Node {
+            low: bounds.0,
+            high: bounds.1,
+            first: from as u32,
+            count: part.len() as u32,
+        };
+        if part.len() <= LEAF || depth >= MAX_DEPTH {
+            continue;
+        }
+        let spread = part
+            .iter()
+            .map(center)
+            .fold(Bounds::EMPTY, |b, c| b.and(Bounds(c, c)));
+        // The split that a random ray is cheapest to follow through (surface area heuristic).
+        let mut best: Option<(f32, usize, usize)> = None;
+        let bin = |c: Vec3, axis: usize| {
+            let size = spread.1[axis] - spread.0[axis];
+            (((c[axis] - spread.0[axis]) / size * BINS as f32) as usize).min(BINS - 1)
+        };
+        for axis in 0..3 {
+            if spread.1[axis] - spread.0[axis] < 1e-7 {
+                continue;
+            }
+            let mut bins = [(Bounds::EMPTY, 0usize); BINS];
+            for t in part.iter() {
+                let b = &mut bins[bin(center(t), axis)];
+                *b = (b.0.and(bounds_of(t)), b.1 + 1);
+            }
+            let sum = |bins: &[(Bounds, usize)]| {
+                let all = bins
+                    .iter()
+                    .fold((Bounds::EMPTY, 0), |a, b| (a.0.and(b.0), a.1 + b.1));
+                if all.1 == 0 {
+                    0.0
+                } else {
+                    all.0.area() * all.1 as f32
+                }
+            };
+            for split in 1..BINS {
+                let cost = sum(&bins[..split]) + sum(&bins[split..]);
+                if best.is_none_or(|(least, ..)| cost < least) {
+                    best = Some((cost, axis, split));
+                }
+            }
+        }
+        let mut middle = part.len() / 2;
+        if let Some((_, axis, split)) = best {
+            part.sort_by_key(|t| bin(center(t), axis));
+            let at = part.partition_point(|t| bin(center(t), axis) < split);
+            if at > 0 && at < part.len() {
+                middle = at;
+            }
+        }
+        let first = nodes.len();
+        let empty = nodes[node];
+        nodes.extend([empty, empty]);
+        nodes[node].first = first as u32;
+        nodes[node].count = 0;
+        todo.push((first, from, from + middle, depth + 1));
+        todo.push((first + 1, from + middle, to, depth + 1));
+    }
+    nodes
+}
