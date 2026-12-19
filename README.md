@@ -64,7 +64,8 @@ What is simulated, in the Bevy frame:
 ### Arena (`arena`)
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
   optional `floor_material` / `obstacle_material`.
-- `ArenaLayout::generate(seed, &config)`: deterministic layout (`walls`, `obstacles` as `Block`s).
+- `ArenaLayout::generate(seed, &config) -> Result`: deterministic layout (`walls`, `obstacles` as
+  `Block`s), or an error if the obstacles don't fit. `ArenaPlugin` panics with it.
 - `ArenaConfig::with_materials(&catalog, floor_id, obstacle_id) -> Result`: materials by id.
 - `ArenaLayout::is_free(point, clearance)`: whether a spot (x, z) is clear of obstacles.
 - `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.

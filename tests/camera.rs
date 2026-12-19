@@ -14,7 +14,7 @@ fn lit_arena(world: &mut World, seed: u64) {
         lighting: Some(LightingConfig::default()),
         ..default()
     };
-    let layout = ArenaLayout::generate(seed, &config);
+    let layout = ArenaLayout::generate(seed, &config).unwrap();
     let lighting = Lighting::generate(seed, config.size, 5, config.lighting.as_ref().unwrap());
     layout.spawn_lit(&mut world.commands(), &config, Some(&lighting));
     let format = PictureFormat {

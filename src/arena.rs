@@ -85,7 +85,8 @@ pub struct ArenaLayout {
 pub struct Arena(pub ArenaLayout);
 
 impl ArenaLayout {
-    pub fn generate(seed: u64, config: &ArenaConfig) -> Self {
+    /// Fails if the obstacles don't fit between the walls and the clear circle around the spawn.
+    pub fn generate(seed: u64, config: &ArenaConfig) -> Result<Self, String> {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let half = config.size / 2.0;
         let (h, t) = (config.wall_height, config.wall_thickness);
@@ -119,7 +120,19 @@ impl ArenaLayout {
         let reach = half - t / 2.0 - config.obstacle_max_size * std::f32::consts::FRAC_1_SQRT_2;
         let size_range = config.obstacle_min_size..=config.obstacle_max_size;
         let mut obstacles = Vec::with_capacity(config.obstacle_count);
+        let mut tries = 0;
         while obstacles.len() < config.obstacle_count {
+            tries += 1;
+            if reach <= 0.0 || tries > 10_000 * config.obstacle_count {
+                return Err(format!(
+                    "obstacles of {} to {} m don't fit in an arena of {} m that is clear within {} m \
+                     of its center; use smaller obstacles, less clearance or a larger arena",
+                    config.obstacle_min_size,
+                    config.obstacle_max_size,
+                    config.size,
+                    config.spawn_clearance
+                ));
+            }
             let x = rng.random_range(-reach..=reach);
             let z = rng.random_range(-reach..=reach);
             let size = Vec3::new(
@@ -139,11 +152,11 @@ impl ArenaLayout {
             });
         }
 
-        Self {
+        Ok(Self {
             size: config.size,
             walls,
             obstacles,
-        }
+        })
     }
 
     /// Whether a circle of radius `clearance` around a point (x, z) touches no obstacle.
@@ -231,7 +244,8 @@ impl Plugin for ArenaPlugin {
         app.add_systems(
             Startup,
             move |mut commands: Commands, seed: Res<SimSeed>| {
-                let layout = ArenaLayout::generate(seed.0, &config);
+                let layout =
+                    ArenaLayout::generate(seed.0, &config).unwrap_or_else(|e| panic!("{e}"));
                 let lighting = config.lighting.as_ref().map(|lighting| {
                     Lighting::generate(seed.0, layout.size, layout.obstacles.len(), lighting)
                 });
@@ -245,6 +259,16 @@ impl Plugin for ArenaPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obstacles_that_cannot_fit_are_an_error() {
+        let config = ArenaConfig {
+            size: 4.0,
+            ..default()
+        };
+        let error = ArenaLayout::generate(0, &config).unwrap_err();
+        assert!(error.contains("don't fit"), "{error}");
+    }
 
     #[test]
     fn same_seed_same_layout() {
@@ -264,7 +288,7 @@ mod tests {
         let config = ArenaConfig::default();
         let inner = config.size / 2.0 - config.wall_thickness / 2.0;
         for seed in 0..50 {
-            let layout = ArenaLayout::generate(seed, &config);
+            let layout = ArenaLayout::generate(seed, &config).unwrap();
             assert_eq!(layout.obstacles.len(), config.obstacle_count);
             for block in &layout.obstacles {
                 let radius = block.size.xz().length() / 2.0;
