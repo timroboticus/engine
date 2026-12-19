@@ -147,6 +147,17 @@ impl Physics {
         own.map(|&(_, a, b)| (a, b))
     }
 
+    /// Things at rest sleep: MuJoCo skips them and their contacts until something wakes them.
+    fn forget_touches(&mut self) {
+        let Some(data) = &self.data else { return };
+        let asleep = |entity: Entity| {
+            let body = self.bodies.iter().find(|(e, _)| *e == entity);
+            body.is_some_and(|&(_, id)| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
+        };
+        self.touches.retain(|&(a, b)| asleep(a) || asleep(b));
+        self.inner_touches.retain(|&(tree, ..)| asleep(tree));
+    }
+
     fn record_touches(&mut self) {
         let Some(data) = &self.data else { return };
         for contact in data.contact() {
@@ -273,6 +284,13 @@ fn compile(world: &mut World) {
         opt.timestep = 1.0 / physics_hz;
         opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
         opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
+        // Robots never sleep, and alone they are a few percent faster without it.
+        if trees
+            .iter()
+            .any(|(e, _)| world.get::<Circuit>(*e).is_none())
+        {
+            opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
+        }
     }
     spec.compiler_mut().set_degree(false);
     let mut meshes = HashSet::new();
@@ -661,8 +679,7 @@ pub(crate) fn step(world: &mut World) {
     let ambient = *world.resource::<AmbientTemperature>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
         let physics = &mut *physics;
-        physics.touches.clear();
-        physics.inner_touches.clear();
+        physics.forget_touches();
         let Some(dt) = physics.data.as_ref().map(|d| d.model().ffi().opt.timestep) else {
             return;
         };

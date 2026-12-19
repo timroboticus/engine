@@ -76,7 +76,9 @@ fn texture_array(device: &wgpu::Device, layers: u32) -> wgpu::Texture {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
@@ -146,16 +148,16 @@ impl Assets {
             self.triangle_buffer = upload(device, &self.triangles);
             self.look_buffer = upload(device, &self.looks);
         }
-        let mut from = old;
         if self.textures.len() as u32 > self.array.depth_or_array_layers() {
             let limit = device.limits().max_texture_array_layers;
             let layers = (self.textures.len() as u32).next_power_of_two().min(limit);
-            self.array = texture_array(device, layers);
+            let array = texture_array(device, layers);
+            copy_layers(device, queue, &self.array, &array, old as u32);
+            self.array = array;
             self.view = view(&self.array);
-            from = 0;
         }
-        for (layer, texture) in self.textures.iter().enumerate().skip(from) {
-            for (level, (side, rgba)) in smaller_copies(&texture.rgba).into_iter().enumerate() {
+        for (layer, levels) in (old..).zip(all_smaller_copies(&self.textures[old..])) {
+            for (level, (side, rgba)) in levels.into_iter().enumerate() {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.array,
@@ -252,6 +254,52 @@ fn pack_normal(n: bevy::math::Vec3) -> u32 {
     }
     let pack = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
     pack(x) | pack(y) << 16
+}
+
+fn copy_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    from: &wgpu::Texture,
+    to: &wgpu::Texture,
+    layers: u32,
+) {
+    if layers == 0 {
+        return;
+    }
+    let mut encoder = device.create_command_encoder(&Default::default());
+    for mip_level in 0..from.mip_level_count() {
+        let whole = |texture| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        };
+        let side = Texture::SIDE >> mip_level;
+        let size = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layers,
+        };
+        encoder.copy_texture_to_texture(whole(from), whole(to), size);
+    }
+    queue.submit([encoder.finish()]);
+}
+
+/// [`smaller_copies`] of each texture. One takes about 20 ms, and a new room may bring dozens.
+fn all_smaller_copies(textures: &[Arc<Texture>]) -> Vec<Vec<(u32, Vec<u8>)>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut copies: Vec<_> = textures.iter().map(|_| Vec::new()).collect();
+    let share = textures.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (textures, copies) in textures.chunks(share).zip(copies.chunks_mut(share)) {
+            scope.spawn(move || {
+                for (texture, copy) in textures.iter().zip(copies) {
+                    *copy = smaller_copies(&texture.rgba);
+                }
+            });
+        }
+    });
+    copies
 }
 
 /// The texture and its halves, quarters, ... averaged as light, not as sRGB numbers.

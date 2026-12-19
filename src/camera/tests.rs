@@ -70,11 +70,7 @@ fn shot(
     settings: CameraSettings,
 ) -> Shot {
     let mut scene = Scene::new(fixed, &[], lamps, sky);
-    scene.bodies.push(Body {
-        prims: Vec::new(),
-        center: Vec3::ZERO,
-        radius: 0.0,
-    });
+    scene.bodies.push(Body { prims: Vec::new() });
     let spec = spec();
     Shot {
         robot: Entity::PLACEHOLDER,

@@ -136,11 +136,6 @@ impl MeshAsset {
         };
         self.triangles.iter().map(signed).sum::<f32>().abs()
     }
-
-    /// From the mesh's origin to its farthest corner.
-    pub(crate) fn reach(&self) -> f32 {
-        self.low.abs().max(self.high.abs()).length()
-    }
 }
 
 /// Deepest node that the shader's stack has room for.
@@ -148,14 +143,27 @@ const MAX_DEPTH: u32 = 30;
 const LEAF: usize = 4;
 const BINS: usize = 12;
 
-#[derive(Clone, Copy)]
-struct Bounds(Vec3, Vec3);
+/// Lowest and highest corner of a box.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds(pub Vec3, pub Vec3);
 
 impl Bounds {
-    const EMPTY: Self = Self(Vec3::INFINITY, Vec3::NEG_INFINITY);
+    pub const EMPTY: Self = Self(Vec3::INFINITY, Vec3::NEG_INFINITY);
 
-    fn and(self, other: Self) -> Self {
+    pub fn and(self, other: Self) -> Self {
         Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
+    pub fn padded(self, margin: f32) -> Self {
+        Self(self.0 - margin, self.1 + margin)
+    }
+
+    /// Around this box when it is turned and moved.
+    pub fn moved(self, rotation: Quat, translation: Vec3) -> Self {
+        let turn = Mat3::from_quat(rotation);
+        let center = turn * ((self.0 + self.1) / 2.0) + translation;
+        let half = turn.abs() * ((self.1 - self.0) / 2.0);
+        Self(center - half, center + half)
     }
 
     fn area(self) -> f32 {

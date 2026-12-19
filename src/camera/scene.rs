@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bevy::prelude::*;
 
 use crate::light::{Lamp, Sky};
+use crate::mesh::Bounds;
 use crate::scene::{BodyDef, GeomDef, Shape, Tiles};
 
 /// Poses per body and picture, evenly spaced from the first to the last moment of it.
@@ -43,40 +44,49 @@ impl Prim {
         }
     }
 
-    fn radius(&self) -> f32 {
-        match &self.shape {
-            Shape::Box(size) => size.length() / 2.0,
-            Shape::Sphere(r) => *r,
-            Shape::Mesh(mesh) => mesh.reach(),
-            Shape::Cylinder { radius, length } => radius.hypot(length / 2.0),
-        }
+    /// In the frame that `pose` is relative to.
+    pub fn bounds(&self) -> Bounds {
+        let around = |half: Vec3| Bounds(-half, half);
+        let own = match &self.shape {
+            Shape::Box(size) => around(*size / 2.0),
+            Shape::Sphere(r) => around(Vec3::splat(*r)),
+            Shape::Cylinder { radius, length } => around(Vec3::new(*radius, length / 2.0, *radius)),
+            Shape::Mesh(mesh) => Bounds(mesh.bounds().0, mesh.bounds().1),
+        };
+        own.moved(self.pose.rotation, self.pose.translation)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Body {
     pub prims: Vec<Prim>,
-    /// Bounding sphere in the body's frame.
-    pub center: Vec3,
-    pub radius: f32,
 }
 
 impl Body {
     fn new(def: &BodyDef) -> Self {
-        let prims: Vec<Prim> = def.geoms.iter().map(|g| Prim::new(g, g.pose)).collect();
-        let points = || prims.iter().map(|p| p.pose.translation);
-        let low = points().reduce(Vec3::min).unwrap_or_default();
-        let high = points().reduce(Vec3::max).unwrap_or_default();
-        let center = (low + high) / 2.0;
-        let radius = prims
-            .iter()
-            .map(|p| p.pose.translation.distance(center) + p.radius())
-            .fold(0.0, f32::max);
         Self {
-            prims,
-            center,
-            radius,
+            prims: def.geoms.iter().map(|g| Prim::new(g, g.pose)).collect(),
         }
+    }
+
+    /// Around everywhere that the body is while it moves from pose to pose.
+    pub fn bounds_during(&self, motion: &[Pose; KEYS]) -> Bounds {
+        if self.prims.is_empty() {
+            return Bounds(Vec3::ZERO, Vec3::ZERO);
+        }
+        let own = self.prims.iter().map(Prim::bounds);
+        let own = own.fold(Bounds::EMPTY, Bounds::and);
+        let at_keys = motion.iter().map(|pose| own.moved(pose.1, pose.0));
+        // Between two poses a turning corner follows an arc, which leaves the box around its ends
+        // by at most this.
+        let reach = own.0.abs().max(own.1.abs()).length();
+        let least = motion
+            .windows(2)
+            .map(|pair| pair[0].1.dot(pair[1].1).abs())
+            .fold(1.0, f32::min);
+        at_keys
+            .fold(Bounds::EMPTY, Bounds::and)
+            .padded(reach * (1.0 - least))
     }
 }
 

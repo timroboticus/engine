@@ -20,7 +20,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 ### Simulation (`sim`)
 - `SimPlugin { seed }`: MuJoCo physics (implicit-fast integrator, elliptic friction cones,
   gravity −9.81 Y) at `PHYSICS_HZ` (960 Hz), advanced 16 steps per fixed 60 Hz update
-  (`TIMESTEP_HZ`). Circuits run inside each physics step. Inserts `SimSeed` and `Physics`.
+  (`TIMESTEP_HZ`). Circuits run inside each physics step. Things at rest sleep until something touches
+  them, so a full room costs little; bodies with motors never do. Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
