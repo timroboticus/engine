@@ -95,6 +95,30 @@ fn box_falls_and_rests_on_floor() {
 }
 
 #[test]
+fn a_sleeping_box_wakes_when_something_hits_it() {
+    let mut app = headless_app(0);
+    app.add_plugins(ArenaPlugin::default());
+    let mut spawn = |name: &str, side: f32, kg: f32, at: Vec3| {
+        let mut body = BodyDef::new(name, JointDef::Free).at(Transform::from_translation(at));
+        let shape = Shape::Box(Vec3::splat(side));
+        body.geoms.push(GeomDef::new(name, shape, kg, concrete()));
+        app.world_mut().spawn(BodyTree(body)).id()
+    };
+    let resting = spawn("resting", 0.1, 0.2, Vec3::new(0.0, 0.05, 0.0));
+    spawn("falling", 0.1, 2.0, Vec3::new(0.06, 8.0, 0.0));
+    app.finish();
+    app.cleanup();
+    let mut poses = Vec::new();
+    for _ in 0..(2.0 * TIMESTEP_HZ) as usize {
+        app.update();
+        poses.push(*app.world().get::<Transform>(resting).unwrap());
+    }
+    // The other one lands after 1.27 s.
+    assert_eq!(poses[60], poses[70], "asleep, so without even a tremor");
+    assert!(poses[70].translation.distance(poses[119].translation) > 0.01);
+}
+
+#[test]
 fn every_update_is_one_step() {
     let mut app = headless_app(0);
     app.add_plugins(ArenaPlugin::default());
