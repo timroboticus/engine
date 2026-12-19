@@ -234,6 +234,12 @@ fn unpowered_and_unwired_parts_are_errors() {
 }
 
 #[test]
+fn an_input_only_pin_cannot_drive_a_motor_driver() {
+    let errors = errors(&assembly(&[("mcu.RX", "driver.AIN1")], &["mcu.D1"]));
+    assert!(errors.iter().any(|e| e.contains("input-only")), "{errors:?}");
+}
+
+#[test]
 fn i2c_address_conflict_is_an_error() {
     let mut a = assembly(&[("mcu.3V3", "tof2.VIN"), ("mcu.I2C", "tof2.I2C")], &[]);
     a.parts.push(PartInstance {

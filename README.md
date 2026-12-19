@@ -23,7 +23,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   (`TIMESTEP_HZ`). Circuits run inside each physics step. Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
-  trees' roots and static geoms, including the floor); set `physics_hz` before the first update to change the rate.
+  trees' roots and static geoms, including the floor); set `physics_hz` before the first
+  update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
 - `reseed(&mut World, seed)`: restarts the randomness, to run another episode in the same world. With
@@ -134,12 +135,14 @@ balance, colour, tone curve).
 - `Netlist::build(&assembly, &catalog) -> (Option<Netlist>, Report)`: validates like an engineer
   would. Errors (no netlist): unpowered parts, voltages out of range, 5 V signals into 3.3 V pins,
   output conflicts, I2C address clashes, devices not reachable from the microcontroller, driver
-  inputs not driven, PWM on non-PWM pins or too many PWM channels, motors without a driver,
+  inputs not driven or driven by an input-only pin, PWM on non-PWM pins or too many PWM channels, motors without a driver,
   cameras without a computer.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
 - `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,
-  `controller` (index of the microcontroller). `CircuitState` uses the same indices.
+  `controller` (index of the microcontroller), `driver_inputs` ((part, pin) of every input that has to
+  be driven → `InputSource::Controller(pin)` or `High` for one tied to a supply), `motor_channel`
+  (motor → (driver, index in its `channels`)). `CircuitState` uses the same indices.
 - `Report`/`Issue`/`IssueSeverity`; `Report` prints one line per issue.
 
 ### Circuit (`circuit`)

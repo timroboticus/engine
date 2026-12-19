@@ -108,6 +108,15 @@ fn every_update_is_one_step() {
 }
 
 #[test]
+#[should_panic(expected = "must be a multiple of 60")]
+fn odd_physics_rates_are_refused() {
+    let mut app = headless_app(0);
+    app.world_mut().resource_mut::<Physics>().physics_hz = 500.0;
+    app.add_plugins(ArenaPlugin::default());
+    app.update();
+}
+
+#[test]
 fn runs_are_deterministic() {
     let shape = cube(0.5);
     assert_eq!(drop_box(shape.clone(), 3), drop_box(shape, 3));

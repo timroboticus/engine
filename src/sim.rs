@@ -87,6 +87,7 @@ fn single_threaded(app: &mut App) {
 /// model before the next step (and again whenever trees or geoms are added).
 #[derive(Resource)]
 pub struct Physics {
+    /// Physics steps per second, a multiple of [`TIMESTEP_HZ`]. Set it before the first update.
     pub physics_hz: f64,
     model: Option<Arc<MjModel>>,
     data: Option<MjData<Arc<MjModel>>>,
@@ -227,6 +228,11 @@ fn compile(world: &mut World) {
         .collect();
 
     let physics_hz = world.resource::<Physics>().physics_hz;
+    let steps = physics_hz / TIMESTEP_HZ;
+    assert!(
+        steps >= 1.0 && (steps - steps.round()).abs() < 1e-6,
+        "Physics::physics_hz must be a multiple of {TIMESTEP_HZ}, such as 480 or 960, not {physics_hz}"
+    );
     let mut spec = MjSpec::new();
     {
         let opt = spec.option_mut();

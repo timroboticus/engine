@@ -423,6 +423,13 @@ impl Checker {
                 }
                 match reach(self, &id) {
                     Some(mcu_pin) => {
+                        if matches!(net.pin(&mcu_pin), Pin::Signal { dir: Dir::In, .. }) {
+                            report.error(format!(
+                                "{} is driven by {}, which is input-only; use an output pin",
+                                net.label(&id),
+                                net.label(&mcu_pin)
+                            ));
+                        }
                         if needs_pwm {
                             let capable =
                                 matches!(net.pin(&mcu_pin), Pin::Signal { pwm: true, .. });
