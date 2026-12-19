@@ -1,6 +1,7 @@
 //! Compares pictures with measurements and theory. Needs a GPU; a software one will do.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use super::control::{ZONES, settle};
 use super::scene::{Body, KEYS};
@@ -93,8 +94,16 @@ fn shot(
     }
 }
 
+/// One for all tests, which take turns: Mesa's software GPU crashes now and then when threads open
+/// and close several at once.
+fn renderer() -> MutexGuard<'static, Renderer> {
+    static SHARED: LazyLock<Mutex<Renderer>> =
+        LazyLock::new(|| Mutex::new(Renderer::new().unwrap()));
+    SHARED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn zones(shot: &Shot) -> Vec<Vec3> {
-    let photo = Renderer::new().unwrap().render(std::slice::from_ref(shot));
+    let photo = renderer().render(std::slice::from_ref(shot));
     photo.into_iter().next().unwrap().zones
 }
 
@@ -244,7 +253,7 @@ fn turning_slants_a_post() {
         let t = window_s * (k as f32 / (KEYS - 1) as f32 - 1.0);
         Pose(Vec3::ZERO, Quat::from_rotation_y(turn * t))
     });
-    let picture = &Renderer::new().unwrap().render(&[shot])[0].picture;
+    let picture = &renderer().render(&[shot])[0].picture;
     let post_at = |row: usize| {
         let row = &picture.rgb[row * 320 * 3..(row + 1) * 320 * 3];
         let light = |x: usize| row[3 * x + 1] as f32;
@@ -310,7 +319,7 @@ fn a_shot_gives_the_same_picture_in_any_batch() {
         shot
     };
     let (a, b) = (make(1000.0), make(50.0));
-    let mut renderer = Renderer::new().unwrap();
+    let mut renderer = renderer();
     let alone = renderer.render(std::slice::from_ref(&a));
     let batch = renderer.render(&[b, a.clone()]);
     let elsewhere = Renderer::new().unwrap().render(&[a]);
