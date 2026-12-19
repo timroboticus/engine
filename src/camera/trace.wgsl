@@ -24,6 +24,7 @@ struct Picture {
   grid_step: vec4f,
 }
 struct Body { prims: vec4u, sphere: vec4f, poses: array<vec4f, 16> }  // prims.z: it moves
+// half: of a mesh, the sphere around it, in its body.
 struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u, tiles: vec4u }
 struct Node { low: vec3f, first: u32, high: vec3f, count: u32 }
 // a.w, b.w: texture position of a. c.w: how much of the texture fits in a meter.
@@ -119,10 +120,11 @@ fn enters(low: vec3f, high: vec3f, o: vec3f, iv: vec3f, tmax: f32) -> f32 {
 fn texture_at(t: Triangle, uv: vec2f) -> vec2f {
   return (1.0 - uv.x - uv.y) * vec2f(t.a.w, t.b.w) + uv.x * t.uv.xy + uv.y * t.uv.zw;
 }
+// Not inside `hit_mesh`, which would clear it for every ray and mesh.
+var<private> stack: array<u32, 32>;
 fn hit_mesh(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
   let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
   if (enters(nodes[root].low, nodes[root].high, o, iv, (*h).t) > FAR) { return false; }
-  var stack: array<u32, 32>;
   var depth = 0u;
   var at = root;
   var found = false;
@@ -173,6 +175,13 @@ fn hit_mesh(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> 
   return found;
 }
 fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
+  if (p.pos.w == 3.0) {
+    let oc = o0 - p.half.xyz;
+    let b = dot(oc, d0);
+    let c = dot(oc, oc) - p.half.w * p.half.w;
+    let disc = b * b - c;
+    if (disc < 0.0 || (c > 0.0 && b > 0.0) || -b - sqrt(disc) > (*h).t) { return false; }
+  }
   let q = inv(p.rot);
   let o = rot(q, o0 - p.pos.xyz);
   let d = rot(q, d0);

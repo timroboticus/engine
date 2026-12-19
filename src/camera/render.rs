@@ -169,10 +169,15 @@ impl Renderer {
             })
             .await
             .map_err(|e| format!("can't open the GPU: {e}"))?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let source = wgpu::ShaderModuleDescriptor {
             label: Some("robot cameras"),
             source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
-        });
+        };
+        // SAFETY: every index comes from buffers that this module fills, and every loop ends.
+        // Checking them again for each ray takes a good part of the time.
+        let shader = unsafe {
+            device.create_shader_module_trusted(source, wgpu::ShaderRuntimeChecks::unchecked())
+        };
         let mut entries: Vec<_> = (0..12)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -533,19 +538,22 @@ fn texel_count(scene: &Scene) -> u32 {
 
 fn gpu_prim(prim: &Prim, assets: &Assets) -> GpuPrim {
     let mut cache = [0; 4];
+    let mut radius = 0.0;
     let (kind, half) = match &prim.shape {
         Shape::Box(size) => (0.0, size / 2.0),
         Shape::Cylinder { radius, length } => (1.0, Vec3::new(*radius, length / 2.0, 0.0)),
         Shape::Sphere(radius) => (2.0, Vec3::new(*radius, 0.0, 0.0)),
         Shape::Mesh(mesh) => {
             cache[0] = assets.root(mesh);
-            (3.0, Vec3::ZERO)
+            let (low, high) = mesh.bounds();
+            radius = low.distance(high) / 2.0 * 1.001;
+            (3.0, prim.pose.transform_point((low + high) / 2.0))
         }
     };
     GpuPrim {
         pos: v4(prim.pose.translation, kind),
         rot: prim.pose.rotation.into(),
-        half: v4(half, 0.0),
+        half: v4(half, radius),
         albedo: v4(
             prim.albedo,
             prim.roughness.map_or(0.0, |r| r.clamp(0.3, 1.0)),
