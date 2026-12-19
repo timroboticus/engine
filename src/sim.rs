@@ -243,7 +243,13 @@ fn compile(world: &mut World) {
         opt.timestep = 1.0 / physics_hz;
         opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
         opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
-        opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
+        // Robots never sleep, and alone they are a few percent faster without it.
+        if trees
+            .iter()
+            .any(|(e, _)| world.get::<Circuit>(*e).is_none())
+        {
+            opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
+        }
     }
     let mut meshes = HashSet::new();
     for (_, geom, _) in &statics {

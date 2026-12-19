@@ -56,6 +56,8 @@ struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
 @group(0) @binding(12) var textures: texture_2d_array<f32>;
 @group(0) @binding(13) var repeating: sampler;
 
+// Whether rays first look at the box around a thing. Good for pictures, but slows the bake down.
+override BOXES: bool = true;
 const PI = 3.14159265;
 const FAR = 1000.0;
 const KEYS = 8u;
@@ -255,7 +257,7 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
   let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
   for (var i = range.x; i < range.y; i++) {
     let moves = bodies[i].prims.z == 1u;
-    if (moves && enters(bodies[i].low.xyz, bodies[i].high.xyz, o, iv, h.t) > FAR) { continue; }
+    if (BOXES && moves && enters(bodies[i].low.xyz, bodies[i].high.xyz, o, iv, h.t) > FAR) { continue; }
     var oo = o;
     var dd = d;
     var q = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -266,7 +268,7 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
       dd = rot(inv(q), d);
     }
     for (var k = bodies[i].prims.x; k < bodies[i].prims.y; k++) {
-      if (!moves && enters(prims[k].low.xyz, prims[k].high.xyz, o, iv, h.t) > FAR) { continue; }
+      if (BOXES && !moves && enters(prims[k].low.xyz, prims[k].high.xyz, o, iv, h.t) > FAR) { continue; }
       if (hit_prim(k, oo, dd, &h, any)) {
         h.prim = i32(k);
         if (prims[k].pos.w != 3.0) {
@@ -402,45 +404,6 @@ fn sunlit_patch(p: Picture, range: vec2u, x: vec3f, n: vec3f) -> vec3f {
   return e;
 }
 
-// Light that arrives after bouncing, plus daylight. False when x lies inside something.
-// `first` picks the first direction.
-fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result: ptr<function, vec3f>) -> bool {
-  let now = Moment(0.0, 0.0, 1e6);  // so long that flicker averages out
-  var x = x0;
-  var n = n0;
-  var f = vec3f(1.0);
-  var e = vec3f(0.0);
-  // The sun is always the first lamp.
-  let sunny = p.sky.w == 1.0 && p.lamps.y < p.lamps.z && lamps[p.lamps.y].dir.w == 1.0;
-  if (sunny) { e += sunlit_patch(p, range, x, n); }
-  for (var w = p.lamps.x; w < p.lamps.y; w++) {
-    e += lamp_light(p, range, lamps[w], x, n, now, Gloss(vec3f(0.0), 0.0)).e;
-  }
-  for (var b = 0; b < 12; b++) {
-    var u = first;
-    if (b > 0) { u = vec2f(rnd(), rnd()); }
-    let d = cosine(n, u);
-    let h = trace(range, p.time.x, x, d, FAR, 0.0, false);
-    if (h.prim < 0) {
-      if (p.sky.w == 0.0) { e += f * PI * outside(p, d); }
-      break;
-    }
-    if (h.back) { if (b == 0) { return false; } break; }
-    let albedo = look_at(h, 0.2).xyz;
-    let survive = clamp(max(albedo.x, max(albedo.y, albedo.z)), 0.05, 0.95);
-    if (b > 1) { if (rnd() > survive) { break; } f /= survive; }
-    f *= albedo;
-    x += d * h.t + h.flat_n * 1e-4;
-    n = h.n;
-    e += f * one_of(p, range, p.lamps.x, p.lamps.y, x, n, now);
-    // What the sun lights directly here, `sunlit_patch` has counted one bounce earlier.
-    e += f * one_of(p, range, p.lamps.y + u32(sunny), p.lamps.z, x, n, now);
-    if (sunny) { e += f * sunlit_patch(p, range, x, n); }
-  }
-  *result = e;
-  return true;
-}
-
 // The stored light has a grid per box face. prims.cache: first texel, then cells along x, y, z.
 fn grid(c: vec4u, axis: u32) -> vec2u {
   return select(select(c.yz, c.yw, axis == 1u), c.zw, axis == 0u);
@@ -501,6 +464,9 @@ fn stored(p: Picture, prim: Prim, local: vec3f, x: vec3f, n: vec3f, moves: bool)
   return sum.xyz / max(sum.w, 1e-3);
 }
 
+// Light that arrives at a texel after bouncing, plus daylight: the mean over many paths. The texels of
+// a group run in step, so each starts its next path as soon as one ends instead of waiting for the
+// longest path of the group.
 @compute @workgroup_size(64)
 fn bake(@builtin(global_invocation_id) g: vec3u) {
   let id = g.x + g.y * 4194240u;
@@ -508,11 +474,26 @@ fn bake(@builtin(global_invocation_id) g: vec3u) {
   let t = texels[id];
   let p = jobs[t.picture].picture;
   let range = vec2u(p.scene.x, p.scene.x + 1u);
+  let now = Moment(0.0, 0.0, 1e6);  // so long that flicker averages out
+  // The sun is always the first lamp.
+  let sunny = p.sky.w == 1.0 && p.lamps.y < p.lamps.z && lamps[p.lamps.y].dir.w == 1.0;
   let side = select(-1.0, 1.0, (t.face & 1u) == 1u);
   let axis = t.face / 2u;
-  var n = vec3f(0.0);
-  n[axis] = side;
+  var normal = vec3f(0.0);
+  normal[axis] = side;
   var slot = p.scene.z + t.face;
+  var at = vec3f(0.0, 0.1, 0.0);
+  var cells = vec2u(0u);
+  if (t.prim == GRID) {
+    let c = vec3u(t.index % p.grid.x, (t.index / p.grid.x) % p.grid.y, t.index / (p.grid.x * p.grid.y));
+    at = p.grid_low.xyz + vec3f(c) * p.grid_step.xyz;
+    slot = p.grid.w + 6u * t.index + t.face;
+  } else if (t.prim != PROBE) {
+    let cache = prims[t.prim].cache;
+    cells = grid(cache, axis);
+    slot = p.scene.z + cache.x + face_start(cache, t.face) + t.index;
+    normal = rot(prims[t.prim].rot, normal);
+  }
   // Every texel uses the same random numbers, so that what is left of the noise varies smoothly
   // over a wall instead of speckling it.
   rng = pcg(t.face);
@@ -520,42 +501,75 @@ fn bake(@builtin(global_invocation_id) g: vec3u) {
   let rays = P.rays * select(1u, 4u, p.sky.w == 1.0);
   let side_rays = u32(sqrt(f32(rays)) + 0.5);
   var sum = vec4f(0.0);
-  if (t.prim == GRID) {
-    let c = vec3u(t.index % p.grid.x, (t.index / p.grid.x) % p.grid.y, t.index / (p.grid.x * p.grid.y));
-    let x = p.grid_low.xyz + vec3f(c) * p.grid_step.xyz;
-    slot = p.grid.w + 6u * t.index + t.face;
-    for (var r = 0u; r < rays; r++) {
-      rng = pcg(r + pcg(t.face));
-      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
-      var e: vec3f;
-      if (bounced(p, range, x, n, u, &e)) { sum += vec4f(e, 1.0); }
+  var ray = 0u;
+  var bounce = 0u;
+  var x: vec3f;
+  var n: vec3f;
+  var f: vec3f;
+  var e: vec3f;
+  var first: vec2f;  // picks the first direction
+  loop {
+    let starts = bounce == 0u;
+    if (starts) {
+      if (t.prim != PROBE) { rng = pcg(ray + pcg(t.face)); }
+      first = (vec2f(f32(ray % side_rays), f32(ray / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
+      if (t.prim == PROBE) { rng = pcg(ray + pcg(t.face)); }
+      x = at;
+      n = normal;
+      f = vec3f(1.0);
+      e = vec3f(0.0);
+      if (cells.x > 0u) {
+        let c = (vec2f(f32(t.index % cells.x), f32(t.index / cells.x)) + vec2f(rnd(), rnd())) / vec2f(cells) * 2.0 - 1.0;
+        var l = vec3f(c, side);
+        if (axis == 0u) { l = vec3f(side, c); } else if (axis == 1u) { l = vec3f(c.x, side, c.y); }
+        x = prims[t.prim].pos.xyz + rot(prims[t.prim].rot, l * prims[t.prim].half.xyz) + normal * 1e-3;
+      }
+    } else {
+      e += f * one_of(p, range, p.lamps.x, p.lamps.y, x, n, now);
+      // What the sun lights directly here, `sunlit_patch` has counted one bounce earlier.
+      e += f * one_of(p, range, p.lamps.y + u32(sunny), p.lamps.z, x, n, now);
     }
-    sum /= f32(rays);
-  } else if (t.prim == PROBE) {
-    for (var r = 0u; r < rays; r++) {
-      var e: vec3f;
-      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
-      rng = pcg(r + pcg(t.face));
-      if (bounced(p, range, vec3f(0.0, 0.1, 0.0), n, u, &e)) { sum += vec4f(e, 1.0); }
+    if (sunny) { e += f * sunlit_patch(p, range, x, n); }
+    if (starts) {
+      for (var w = p.lamps.x; w < p.lamps.y; w++) {
+        e += lamp_light(p, range, lamps[w], x, n, now, Gloss(vec3f(0.0), 0.0)).e;
+      }
     }
-    sum = vec4f(sum.xyz / max(sum.w, 1.0), 1.0);
-  } else {
-    let prim = prims[t.prim];
-    let m = grid(prim.cache, axis);
-    slot = p.scene.z + prim.cache.x + face_start(prim.cache, t.face) + t.index;
-    let normal = rot(prim.rot, n);
-    for (var r = 0u; r < rays; r++) {
-      rng = pcg(r + pcg(t.face));
-      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
-      let c = (vec2f(f32(t.index % m.x), f32(t.index / m.x)) + vec2f(rnd(), rnd())) / vec2f(m) * 2.0 - 1.0;
-      var l = vec3f(c, side);
-      if (axis == 0u) { l = vec3f(side, c); } else if (axis == 1u) { l = vec3f(c.x, side, c.y); }
-      let x = prim.pos.xyz + rot(prim.rot, l * prim.half.xyz) + normal * 1e-3;
-      var e: vec3f;
-      if (bounced(p, range, x, normal, u, &e)) { sum += vec4f(e, 1.0); }
+    var ends = bounce == 12u;
+    var buried = false;
+    if (!ends) {
+      var u = first;
+      if (!starts) { u = vec2f(rnd(), rnd()); }
+      let d = cosine(n, u);
+      let h = trace(range, p.time.x, x, d, FAR, 0.0, false);
+      if (h.prim < 0) {
+        if (p.sky.w == 0.0) { e += f * PI * outside(p, d); }
+        ends = true;
+      } else if (h.back) {
+        buried = starts;
+        ends = true;
+      } else {
+        let albedo = look_at(h, 0.2).xyz;
+        let survive = clamp(max(albedo.x, max(albedo.y, albedo.z)), 0.05, 0.95);
+        if (bounce > 1u) {
+          ends = rnd() > survive;
+          f /= survive;
+        }
+        f *= albedo;
+        x += d * h.t + h.flat_n * 1e-4;
+        n = h.n;
+        bounce++;
+      }
     }
-    sum /= f32(rays);
+    if (ends) {
+      if (!buried) { sum += vec4f(e, 1.0); }
+      bounce = 0u;
+      ray++;
+      if (ray == rays) { break; }
+    }
   }
+  // w: the part that isn't inside of something.
+  if (t.prim == PROBE) { sum = vec4f(sum.xyz / max(sum.w, 1.0), 1.0); } else { sum /= f32(rays); }
   cache[slot] = sum;
 }
 

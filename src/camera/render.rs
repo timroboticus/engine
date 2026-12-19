@@ -227,21 +227,24 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let pipeline = |entry: &str| {
+        let pipeline = |entry: &str, constants: &[(&str, f64)]| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants,
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
         Ok(Self {
-            bake: pipeline("bake"),
-            render: pipeline("render"),
-            zones: pipeline("zones"),
-            develop: pipeline("develop"),
+            bake: pipeline("bake", &[("BOXES", 0.0)]),
+            render: pipeline("render", &[]),
+            zones: pipeline("zones", &[]),
+            develop: pipeline("develop", &[]),
             assets: Assets::new(&device),
             cache: storage(&device, 16, wgpu::BufferUsages::empty()),
             slot_size: 0,
