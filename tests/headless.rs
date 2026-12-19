@@ -167,6 +167,35 @@ fn a_limb_falls_to_its_limit_and_reports_its_joint() {
 }
 
 #[test]
+fn dry_friction_holds_a_load() {
+    let mut app = headless_app(0);
+    let mut base = BodyDef::new("base", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
+    let mut joint = JointDef::hinge(Vec3::X);
+    if let JointDef::Hinge { frictionloss, .. } = &mut joint {
+        // Twice the torque of 0.1 kg on an arm of 0.1 m.
+        *frictionloss = 2.0 * 0.1 * 9.81 * 0.1;
+    }
+    let mut arm = BodyDef::new("arm", joint);
+    let load = GeomDef::new("load", Shape::Sphere(0.01), 0.1, concrete());
+    arm.geoms.push(load.at(Transform::from_xyz(0.0, 0.0, -0.1)));
+    base.children.push(arm);
+    let robot = app.world_mut().spawn(BodyTree(base)).id();
+    for _ in 0..600 {
+        app.update();
+    }
+    let (angle, _) = app
+        .world()
+        .resource::<Physics>()
+        .hinge(robot, "arm")
+        .unwrap();
+    assert!(
+        angle.to_degrees().abs() < 0.05,
+        "crept by {} degrees",
+        angle.to_degrees()
+    );
+}
+
+#[test]
 fn runs_are_deterministic() {
     let shape = cube(0.5);
     assert_eq!(drop_box(shape.clone(), 3), drop_box(shape, 3));

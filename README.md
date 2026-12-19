@@ -39,7 +39,8 @@ What is simulated, in the Bevy frame:
 - `BodyDef { name, pose, joint, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
   (for a root: its world pose at spawn). `find(name)`, `total_mass()`.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
-  frictionloss, limits_rad }` (`JointDef::hinge(axis)` turns freely), `Ball { damping }`. Contacts between a body and its parent are ignored.
+  frictionloss, limits_rad }` (`JointDef::hinge(axis)` turns freely; loads below
+  `frictionloss` are held), `Ball { damping }`. Contacts between a body and its parent are ignored.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's

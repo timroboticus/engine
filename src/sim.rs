@@ -514,7 +514,11 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
                 .with_axis(vec_to_mj(*axis))
                 .with_armature((armature + extra_armature) as f64)
                 .with_damping([*damping as f64, 0.0, 0.0])
-                .with_frictionloss((frictionloss + extra_friction) as f64);
+                .with_frictionloss((frictionloss + extra_friction) as f64)
+                // MuJoCo's dry friction is a soft constraint that creeps under load. As stiff as it
+                // gets, it creeps about 9000 times slower than with the defaults.
+                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
             if let Some((low, high)) = *limits_rad {
                 joint
                     .with_limited(MjtLimited::mjLIMITED_TRUE)
