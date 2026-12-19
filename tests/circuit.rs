@@ -169,6 +169,7 @@ fn assembly(extra_wires: &[(&str, &str)], skip: &[&str]) -> Assembly {
             .filter(|(a, b)| !skip.contains(a) && !skip.contains(b))
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect(),
+        max_duty: None,
     }
 }
 
@@ -236,7 +237,19 @@ fn unpowered_and_unwired_parts_are_errors() {
 #[test]
 fn an_input_only_pin_cannot_drive_a_motor_driver() {
     let errors = errors(&assembly(&[("mcu.RX", "driver.AIN1")], &["mcu.D1"]));
-    assert!(errors.iter().any(|e| e.contains("input-only")), "{errors:?}");
+    assert!(
+        errors.iter().any(|e| e.contains("input-only")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_motor_on_a_signal_pin_needs_a_driver() {
+    let errors = errors(&assembly(&[("mcu.D1", "motor.M")], &["driver.AOUT"]));
+    assert!(
+        errors.iter().any(|e| e.contains("needs a motor driver")),
+        "{errors:?}"
+    );
 }
 
 #[test]

@@ -133,7 +133,8 @@ balance, colour, tone curve).
 - Parts without electrical pins (casters) may omit `pins`.
 
 ### Wiring (`assembly`)
-- `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")] }`.
+- `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty }`. The optional `max_duty`
+  says that the firmware never gives motors more PWM than this, for the warning about their voltage.
 - `Netlist::build(&assembly, &catalog) -> (Option<Netlist>, Report)`: validates like an engineer
   would. Errors (no netlist): unpowered parts, voltages out of range, 5 V signals into 3.3 V pins,
   output conflicts, I2C address clashes, devices not reachable from the microcontroller, driver

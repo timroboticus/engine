@@ -82,7 +82,7 @@ fn a_camera_needs_a_computer() {
             name: "eye".into(),
             part: "camera".into(),
         }],
-        wires: Vec::new(),
+        ..Default::default()
     };
     let (netlist, report) = Netlist::build(&assembly, &catalog);
     assert!(netlist.is_none());

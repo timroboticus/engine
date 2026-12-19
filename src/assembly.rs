@@ -12,6 +12,9 @@ use crate::catalog::{Dir, Level, Model, PartCatalog, PartSpec, Pin, PowerSource,
 pub struct Assembly {
     pub parts: Vec<PartInstance>,
     pub wires: Vec<(String, String)>,
+    /// Highest PWM duty that the firmware gives motors, if it has a limit. Only used for warnings.
+    #[serde(default)]
+    pub max_duty: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -152,7 +155,8 @@ impl Netlist {
         if report.has_errors() {
             return (None, report);
         }
-        checker.finish(&mut net, &mut report);
+        let max_duty = assembly.max_duty.unwrap_or(1.0);
+        checker.finish(&mut net, max_duty, &mut report);
         if report.has_errors() {
             (None, report)
         } else {
@@ -312,17 +316,25 @@ impl Checker {
             }
             (Pin::Motor, Pin::Motor) => self.motor_links.push((a, b)),
             (Pin::Camera, Pin::Camera) => self.camera_links.push((a, b)),
-            _ => report.error(format!(
-                "can't wire {} ({}) to {} ({})",
-                net.label(&a),
-                kind(&pa),
-                net.label(&b),
-                kind(&pb)
-            )),
+            _ => {
+                let hint = match (&pa, &pb) {
+                    (Pin::Motor, _) | (_, Pin::Motor) => {
+                        "; a motor needs a motor driver between it and the microcontroller"
+                    }
+                    _ => "",
+                };
+                report.error(format!(
+                    "can't wire {} ({}) to {} ({}){hint}",
+                    net.label(&a),
+                    kind(&pa),
+                    net.label(&b),
+                    kind(&pb)
+                ));
+            }
         }
     }
 
-    fn finish(&mut self, net: &mut Netlist, report: &mut Report) {
+    fn finish(&mut self, net: &mut Netlist, max_duty: f32, report: &mut Report) {
         check_power(net, report);
         check_current(net, report);
 
@@ -463,7 +475,7 @@ impl Checker {
             ));
         }
 
-        check_motors(net, &self.motor_links, report);
+        check_motors(net, &self.motor_links, max_duty, report);
         check_cameras(net, &self.camera_links, report);
     }
 }
@@ -759,7 +771,7 @@ fn check_cameras(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Repor
     }
 }
 
-fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
+fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], max_duty: f32, report: &mut Report) {
     for (a, b) in links {
         let (driver_pin, motor_pin) = match (&net.parts[a.0].1.model, &net.parts[b.0].1.model) {
             (Model::MotorDriver { .. }, Model::DcMotor { .. }) => (a, b),
@@ -812,7 +824,7 @@ fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report
             &net.parts[motor_pin.0].1.model,
         ) {
             let motor = net.name(motor_pin.0).to_string();
-            if supply_hi > rated_v * 1.05 {
+            if supply_hi * max_duty > rated_v * 1.05 {
                 report.warn(format!(
                     "{motor} is rated {rated_v:.1} V but its driver supplies up to {supply_hi:.1} V; keep PWM below {:.0}%",
                     100.0 * rated_v / supply_hi
