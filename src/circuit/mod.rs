@@ -50,7 +50,8 @@ pub struct MotorState {
 pub struct CircuitState {
     pub time_s: f32,
     pub powered: Vec<bool>,
-    pub battery_soc: BTreeMap<usize, f32>,
+    /// `f64`, since one step uses less charge than an `f32` can tell apart.
+    pub battery_soc: BTreeMap<usize, f64>,
     pub battery_voltage_v: BTreeMap<usize, f32>,
     pub battery_current_a: BTreeMap<usize, f32>,
     pub ranges_m: BTreeMap<usize, Option<f32>>,
@@ -322,7 +323,9 @@ impl Circuit {
 
     pub fn set_battery_soc(&mut self, part: &str, soc: f32) {
         if let Some((i, _)) = self.netlist.part(part) {
-            self.state.battery_soc.insert(i, soc.clamp(0.0, 1.0));
+            self.state
+                .battery_soc
+                .insert(i, f64::from(soc.clamp(0.0, 1.0)));
         }
     }
 

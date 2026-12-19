@@ -588,7 +588,7 @@ impl Batch {
         let sky_light = blackbody_rgb(sky.sky_temperature_k) * sky.sky_lux / PI;
         let ground = 0.2 / PI * (sky_light * PI + sun * sky.sun_direction.y.max(0.0));
         let mut lamps = [self.lamps.len() as u32; 4];
-        if sky.sky_lux > 0.0 {
+        if sky.sky_lux > 0.0 || sky.sun_lux > 0.0 {
             self.lamps.extend(sky.windows.iter().map(|w| GpuLamp {
                 pos: v4(w.center, 0.0),
                 dir: v4(w.half_width.cross(w.half_height).normalize_or_zero(), 2.0),

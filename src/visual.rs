@@ -50,6 +50,7 @@ pub struct ViewerPlugin;
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClearColor(Color::srgb(0.55, 0.7, 0.85)))
+            .insert_resource(WhitePoint(5500.0))
             .add_systems(Startup, setup_scene)
             .add_systems(
                 Update,
@@ -128,16 +129,20 @@ fn lit() -> RenderLayers {
 #[derive(Component)]
 struct Sun;
 
-fn rgb(kelvin: f32) -> Color {
-    let c = blackbody_rgb(kelvin);
+/// Colour temperature that the viewer shows as white, as eyes do after a while.
+#[derive(Resource)]
+struct WhitePoint(f32);
+
+fn rgb(kelvin: f32, white: f32) -> Color {
+    let c = blackbody_rgb(kelvin) / blackbody_rgb(white);
     let c = c / c.max_element();
     Color::linear_rgb(c.x, c.y, c.z)
 }
 
 /// Bevy's spot lights take the lumens of a lamp that shines equally in all directions.
-fn spot_light(lamp: &Lamp) -> SpotLight {
+fn spot_light(lamp: &Lamp, white: f32) -> SpotLight {
     SpotLight {
-        color: rgb(lamp.color_temperature_k),
+        color: rgb(lamp.color_temperature_k, white),
         intensity: lamp.peak_intensity_cd() * 4.0 * PI,
         range: 30.0,
         radius: lamp.radius_m,
@@ -155,19 +160,30 @@ fn light_up(
     mut commands: Commands,
     sky: Res<Sky>,
     lighting: Option<Res<Lighting>>,
-    lamps: Query<(Entity, &Lamp), Added<Lamp>>,
+    lamps: Query<(Entity, Ref<Lamp>)>,
+    mut white: ResMut<WhitePoint>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
     camera: Query<Entity, With<ViewerCamera>>,
 ) {
-    for (entity, lamp) in &lamps {
-        commands.entity(entity).insert((spot_light(lamp), lit()));
+    let new = || lamps.iter().filter(|(_, lamp)| lamp.is_added());
+    if sky.sun_lux > 0.0 {
+        white.0 = sky.sun_temperature_k;
+    } else if new().next().is_some() {
+        let sum: f32 = lamps.iter().map(|(_, l)| l.color_temperature_k).sum();
+        white.0 = sum / lamps.iter().len() as f32;
+    }
+    let white = white.0;
+    for (entity, lamp) in new() {
+        commands
+            .entity(entity)
+            .insert((spot_light(&lamp, white), lit()));
     }
     if !sky.is_changed() && !lighting.as_ref().is_some_and(|l| l.is_changed()) {
         return;
     }
     for (mut light, mut pose) in &mut sun {
         light.illuminance = sky.sun_lux;
-        light.color = rgb(sky.sun_temperature_k);
+        light.color = rgb(sky.sun_temperature_k, white);
         *pose = Transform::default().looking_to(-sky.sun_direction, Vec3::Y);
     }
     let lux = lighting.as_ref().map_or(
@@ -201,6 +217,7 @@ fn aim_headlights(
     circuits: Query<(Entity, &Circuit)>,
     poses: Query<&Transform, Without<Headlight>>,
     trees: Query<&crate::scene::TreeBodies>,
+    white: Res<WhitePoint>,
     mut lights: Query<(Entity, &Headlight, &mut SpotLight, &mut Transform)>,
 ) {
     for (robot, circuit) in &circuits {
@@ -219,7 +236,12 @@ fn aim_headlights(
                 light.intensity = lamp.peak_intensity_cd() * 4.0 * PI;
                 *at = pose;
             } else {
-                commands.spawn((Headlight { robot, index }, spot_light(&lamp), lit(), pose));
+                commands.spawn((
+                    Headlight { robot, index },
+                    spot_light(&lamp, white.0),
+                    lit(),
+                    pose,
+                ));
             }
         }
     }

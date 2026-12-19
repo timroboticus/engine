@@ -260,7 +260,7 @@ impl PowerNet {
             else {
                 continue;
             };
-            let soc = state.battery_soc.get(&part).copied().unwrap_or(0.0);
+            let soc = state.battery_soc.get(&part).copied().unwrap_or(0.0) as f32;
             let cell_ocv = interpolate(cell_ocv_curve, soc);
             let current = state.battery_current_a.get(&part).copied().unwrap_or(0.0);
             let resistance = cell_internal_resistance_ohm * *series as f32 / *parallel as f32;
@@ -294,7 +294,7 @@ impl PowerNet {
             state.battery_current_a.insert(part, current);
             let capacity_as = cell_capacity_ah * *parallel as f32 * 3600.0;
             if let Some(soc) = state.battery_soc.get_mut(&part) {
-                *soc = (*soc - current * dt / capacity_as).max(0.0);
+                *soc = (*soc - f64::from(current * dt / capacity_as)).max(0.0);
             }
         }
     }

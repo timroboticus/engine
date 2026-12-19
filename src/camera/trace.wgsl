@@ -245,6 +245,31 @@ fn one_of(p: Picture, range: vec2u, lo: u32, hi: u32, x: vec3f, n: vec3f, m: Mom
   return f32(hi - lo) * lamp_light(p, range, lamps[i], x, n, m, Gloss(vec3f(0.0), 0.0)).e;
 }
 
+// Sunlight that came in through a window and bounced off the first thing it hit: rarely found by
+// rays from x, since the sunlit patch is small, but far brighter than the rest of the room.
+fn sunlit_patch(p: Picture, range: vec2u, x: vec3f, n: vec3f) -> vec3f {
+  var e = vec3f(0.0);
+  let sun = lamps[p.lamps.y];
+  for (var w = p.lamps.x; w < p.lamps.y; w++) {
+    let l = lamps[w];
+    let at = l.pos.xyz + l.right.xyz * (2.0 * rnd() - 1.0) + l.up.xyz * (2.0 * rnd() - 1.0);
+    if (trace(range, p.time.x, at, -sun.dir.xyz, FAR, 0.0, true).prim >= 0) { continue; }
+    let h = trace(range, p.time.x, at, sun.dir.xyz, FAR, 0.0, false);
+    if (h.prim < 0) { continue; }
+    let y = at + sun.dir.xyz * h.t + h.n * 1e-4;
+    let v = y - x;
+    let dist = length(v);
+    let d = v / dist;
+    let cx = dot(n, d);
+    let cy = -dot(h.n, d);
+    if (cx <= 0.0 || cy <= 0.0) { continue; }
+    if (trace(range, p.time.x, x, d, dist - 1e-3, 0.0, true).prim >= 0) { continue; }
+    let lumens = sun.flux.xyz * 4.0 * length(cross(l.right.xyz, l.up.xyz)) * abs(dot(l.dir.xyz, sun.dir.xyz));
+    e += lumens * prims[h.prim].albedo.xyz / PI * cx * cy / max(dist * dist, 0.04);
+  }
+  return e;
+}
+
 // Light that arrives after bouncing, plus daylight. False when x lies inside something.
 // `first` picks the first direction.
 fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result: ptr<function, vec3f>) -> bool {
@@ -253,6 +278,9 @@ fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result:
   var n = n0;
   var f = vec3f(1.0);
   var e = vec3f(0.0);
+  // The sun is always the first lamp.
+  let sunny = p.sky.w == 1.0 && p.lamps.y < p.lamps.z && lamps[p.lamps.y].dir.w == 1.0;
+  if (sunny) { e += sunlit_patch(p, range, x, n); }
   for (var w = p.lamps.x; w < p.lamps.y; w++) {
     e += lamp_light(p, range, lamps[w], x, n, now, Gloss(vec3f(0.0), 0.0)).e;
   }
@@ -272,7 +300,10 @@ fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result:
     f *= albedo;
     x += d * h.t + h.n * 1e-4;
     n = h.n;
-    e += f * one_of(p, range, p.lamps.x, p.lamps.z, x, n, now);
+    e += f * one_of(p, range, p.lamps.x, p.lamps.y, x, n, now);
+    // What the sun lights directly here, `sunlit_patch` has counted one bounce earlier.
+    e += f * one_of(p, range, p.lamps.y + u32(sunny), p.lamps.z, x, n, now);
+    if (sunny) { e += f * sunlit_patch(p, range, x, n); }
   }
   *result = e;
   return true;
@@ -380,7 +411,7 @@ fn pixel(group: vec3u, local: vec3u) -> Pixel {
 fn pixel_index(i: u32, x: u32, y: u32) -> u32 { return (i * pictures[0].size.y + y) * pictures[0].size.x + x; }
 fn zone_index(i: u32, z: u32) -> u32 { return P.pictures * pictures[0].size.x * pictures[0].size.y + i * ZX * ZY + z; }
 
-fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment) -> vec3f {
+fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) -> vec3f {
   var h = trace(range, p.time.x, o, d, FAR, m.time, false);
   // Lamps seen directly.
   var glow = vec3f(-1.0);
@@ -446,22 +477,32 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment) -> vec3f {
   }
   var mirrored = 0.0;
   if (alpha > 0.0) {
-    let u = rnd();
-    let c = sqrt((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u));
-    let s = sqrt(max(1.0 - c * c, 0.0));
-    let a = 2.0 * PI * rnd();
-    let r = reflect(d, basis(h.n) * vec3f(s * cos(a), s * sin(a), c));
-    mirrored = fresnel(max(dot(h.n, -d), 0.0)) * (1.0 - 0.5 * alpha);
-    if (dot(r, h.n) > 0.0) {
+    // Samples only the microfacets that are visible from here (Dupuy and Benyoub 2023). Others
+    // would mostly reflect into the surface at shallow angles, which shows as black specks.
+    let frame = basis(h.n);
+    let view = -d * frame;
+    let cap = normalize(vec3f(alpha * view.xy, view.z));
+    let z = (1.0 - u.x) * (1.0 + cap.z) - cap.z;
+    let s = sqrt(max(1.0 - z * z, 0.0));
+    let half = cap + vec3f(s * cos(2.0 * PI * u.y), s * sin(2.0 * PI * u.y), z);
+    let facet = frame * normalize(vec3f(alpha * half.xy, max(half.z, 1e-6)));
+    let r = reflect(d, facet);
+    mirrored = fresnel(max(dot(facet, -d), 0.0));
+    let nl = dot(r, h.n);
+    if (nl > 0.0) {
+      let nv = max(view.z, 1e-3);
+      let sv = sqrt(nv * nv * (1.0 - alpha * alpha) + alpha * alpha);
+      let sl = sqrt(nl * nl * (1.0 - alpha * alpha) + alpha * alpha);
+      let strength = mirrored * nl * (nv + sv) / (nl * sv + nv * sl);
       let next = trace(range, p.time.x, x, r, FAR, m.time, false);
       if (next.prim < 0) {
-        gloss += mirrored * outside(p, r);
+        gloss += strength * outside(p, r);
       } else {
         let y = x + r * next.t + next.n * 1e-4;
         let np = prims[next.prim];
         let ne = stored(p, np, next.local, next.n, next.moves) * p.time.w
           + one_of(p, range, p.lamps.y, p.lamps.w, y, next.n, m);
-        gloss += mirrored * np.albedo.xyz / PI * ne;
+        gloss += strength * np.albedo.xyz / PI * ne;
       }
     }
   }
@@ -488,6 +529,7 @@ fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) loc
   rng = pcg(px.x + pcg(px.y + pcg(p.size.w)));
   let side = u32(sqrt(f32(p.size.z)) + 0.5);
   let spin = rnd();
+  let turn = vec2f(rnd(), rnd());
   var seen = vec3f(0.0);
   var scattered = 0.0;
   // No pixel reads more than full, so a sample needs no more either: it keeps edges of lamps clean.
@@ -509,7 +551,8 @@ fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) loc
     let aperture = p.optics.z * sqrt(rnd()) * vec3f(cos(a), sin(a), 0.0);
     let d = normalize(toward * p.optics.w / cos(angle) - aperture);
     let o = pose.pos + rot(pose.rot, p.mount_pos.xyz + rot(q, aperture));
-    let l = luminance(p, range, o, rot(pose.rot, rot(q, d)), m);
+    let l = luminance(p, range, o, rot(pose.rot, rot(q, d)), m,
+      fract(turn + f32(s) * vec2f(0.7548777, 0.5698403)));
     seen += min(l, vec3f(full));
     scattered += dot(l, LUMINANCE);
   }

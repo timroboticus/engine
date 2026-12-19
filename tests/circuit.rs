@@ -256,7 +256,7 @@ impl Controller for Forward {
 
 /// A wheel on an axle welded to the world, driven by the motor; returns (wheel speed, battery
 /// soc).
-fn spin(soc: f32) -> (f32, f32) {
+fn spin(soc: f32) -> (f32, f64) {
     let mut app = headless_app(0);
     let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
     let net = net.unwrap_or_else(|| panic!("{report}"));
