@@ -102,7 +102,7 @@ balance, colour, tone curve).
   once: `take_shots(&mut World) -> Vec<Shot>`, one `Renderer::new()?` with
   `render(&[Shot]) -> Vec<Photo>`, and `deliver(&mut World, photos)`. Do it at least once per picture
   interval; a picture nobody computed is dropped. `Shot::resized` gives the same moment in another
-  size.
+  size. All renderers of a program share one GPU context, from any thread; the last one dropped closes it.
 - `CameraSpec`: what a part needs, from its datasheet and calibration (libcamera's tuning files).
 - The same seed gives the same pictures on the same GPU and driver, in any batch. Other GPUs may
   round differently.

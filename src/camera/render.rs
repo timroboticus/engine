@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
-use std::sync::{Arc, Weak};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use bevy::math::{Mat3, Quat, Vec3};
 use bytemuck::{Pod, Zeroable};
@@ -125,9 +126,23 @@ struct Slot {
     start: u32,
 }
 
-/// Takes the pictures of any number of worlds at once on the GPU. Make one and keep it: it
-/// remembers the light in every arena that still exists.
+/// Takes the pictures of any number of worlds at once on the GPU. All renderers of a program share the
+/// GPU with its meshes, textures and the light in every arena that still exists, until the last one is
+/// dropped.
 pub struct Renderer {
+    /// `None` only while it is dropped.
+    gpu: Option<Arc<Gpu>>,
+}
+
+/// Locked while the GPU is opened or closed, which must not happen at the same time: some drivers
+/// crash.
+static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
@@ -135,13 +150,18 @@ pub struct Renderer {
     render: wgpu::ComputePipeline,
     zones: wgpu::ComputePipeline,
     develop: wgpu::ComputePipeline,
+    name: String,
+    stored: Mutex<Stored>,
+}
+
+/// What stays on the GPU between pictures.
+struct Stored {
     assets: Assets,
     cache: wgpu::Buffer,
     /// Texels of every slot in `cache`, and the number of slots.
     slot_size: u32,
     slot_count: u32,
     slots: HashMap<u64, Slot>,
-    name: String,
 }
 
 /// Geoms, lamps and pictures of a batch, as the shader reads them.
@@ -156,9 +176,48 @@ struct Batch {
 
 impl Renderer {
     pub fn new() -> Result<Self, String> {
-        pollster::block_on(Self::open())
+        let mut shared = lock(&SHARED);
+        let gpu = match shared.upgrade() {
+            Some(gpu) => gpu,
+            None => Arc::new(pollster::block_on(Gpu::open())?),
+        };
+        *shared = Arc::downgrade(&gpu);
+        Ok(Self { gpu: Some(gpu) })
     }
 
+    /// Shares nothing.
+    #[cfg(test)]
+    pub(super) fn alone() -> Self {
+        let gpu = pollster::block_on(Gpu::open()).unwrap();
+        Self {
+            gpu: Some(Arc::new(gpu)),
+        }
+    }
+
+    fn gpu(&self) -> &Gpu {
+        self.gpu.as_ref().expect("only empty while dropped")
+    }
+
+    /// Name of the GPU.
+    pub fn name(&self) -> &str {
+        &self.gpu().name
+    }
+
+    /// Pictures in the order of `shots`. The same shot gives the same picture in any batch, whatever
+    /// other renderers do.
+    pub fn render(&self, shots: &[Shot]) -> Vec<Photo> {
+        self.gpu().render(shots)
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let _closing = lock(&SHARED);
+        self.gpu = None;
+    }
+}
+
+impl Gpu {
     async fn open() -> Result<Self, String> {
         let instance = wgpu::Instance::default();
         let adapter = instance
@@ -245,11 +304,13 @@ impl Renderer {
             render: pipeline("render", &[]),
             zones: pipeline("zones", &[]),
             develop: pipeline("develop", &[]),
-            assets: Assets::new(&device),
-            cache: storage(&device, 16, wgpu::BufferUsages::empty()),
-            slot_size: 0,
-            slot_count: 0,
-            slots: HashMap::new(),
+            stored: Mutex::new(Stored {
+                assets: Assets::new(&device),
+                cache: storage(&device, 16, CACHE_USES),
+                slot_size: 0,
+                slot_count: 0,
+                slots: HashMap::new(),
+            }),
             name: adapter.get_info().name,
             layout,
             device,
@@ -257,13 +318,7 @@ impl Renderer {
         })
     }
 
-    /// Name of the GPU.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Pictures in the order of `shots`. The same shot gives the same picture in any batch.
-    pub fn render(&mut self, shots: &[Shot]) -> Vec<Photo> {
+    fn render(&self, shots: &[Shot]) -> Vec<Photo> {
         let mut settings: Vec<Option<CameraSettings>> = shots.iter().map(|s| s.settings).collect();
         let unmetered: Vec<usize> = (0..shots.len())
             .filter(|&i| settings[i].is_none())
@@ -311,7 +366,7 @@ impl Renderer {
     /// Pictures of one size. Those without settings only measure: their zones are sensor levels
     /// per second of exposure, without noise or clipping.
     fn run(
-        &mut self,
+        &self,
         shots: &[(&Shot, Option<CameraSettings>)],
         (width, height): (u32, u32),
     ) -> Vec<(Vec<u8>, Vec<Vec3>)> {
@@ -321,17 +376,20 @@ impl Renderer {
             ZONES.0,
             ZONES.1
         );
-        self.assets.add(
+        // Others may submit their pictures while this one is waited for.
+        let mut stored = lock(&self.stored);
+        stored.assets.add(
             &self.device,
             &self.queue,
             shots.iter().map(|(s, _)| &s.scene),
         );
-        let fresh = self.make_room(shots.iter().map(|(s, _)| &s.scene));
+        let scenes = shots.iter().map(|(s, _)| &s.scene);
+        let fresh = stored.make_room(&self.device, &self.queue, scenes);
         let pixels = (width * height) as usize;
         let words = pixels + 3 * ZONE_COUNT;
         let mut batch = Batch::default();
         for (i, (shot, settings)) in shots.iter().enumerate() {
-            let slot = self.slots[&shot.scene.id].start;
+            let slot = stored.slots[&shot.scene.id].start;
             let bake = fresh.contains(&shot.scene.id)
                 && !shots[..i].iter().any(|(s, _)| s.scene.id == shot.scene.id);
             batch.add(
@@ -341,7 +399,7 @@ impl Renderer {
                 slot,
                 i * words,
                 bake,
-                &self.assets,
+                &stored.assets,
             );
         }
 
@@ -392,13 +450,13 @@ impl Renderer {
             &bodies,
             &prims,
             &lamps,
-            &self.cache,
+            &stored.cache,
             &light,
             &output,
             &texels,
-            &self.assets.node_buffer,
-            &self.assets.triangle_buffer,
-            &self.assets.look_buffer,
+            &stored.assets.node_buffer,
+            &stored.assets.triangle_buffer,
+            &stored.assets.look_buffer,
         ];
         let mut entries: Vec<_> = buffers
             .iter()
@@ -410,11 +468,11 @@ impl Renderer {
             .collect();
         entries.push(wgpu::BindGroupEntry {
             binding: 12,
-            resource: wgpu::BindingResource::TextureView(&self.assets.view),
+            resource: wgpu::BindingResource::TextureView(&stored.assets.view),
         });
         entries.push(wgpu::BindGroupEntry {
             binding: 13,
-            resource: wgpu::BindingResource::Sampler(&self.assets.sampler),
+            resource: wgpu::BindingResource::Sampler(&stored.assets.sampler),
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -444,12 +502,21 @@ impl Renderer {
             pass.dispatch_workgroups(zone_groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
+        drop(stored);
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |result| result.expect("GPU read-back"));
+        let (done, mapped) = channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = done.send(result);
+        });
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .expect("the GPU stopped responding");
+        // Another thread that waits for the GPU may be the one that reports this.
+        mapped.recv().expect("reported").expect("GPU read-back");
         let mapped = slice.get_mapped_range().expect("mapped above");
         mapped
             .chunks_exact(words * 4)
@@ -469,10 +536,17 @@ impl Renderer {
             })
             .collect()
     }
+}
 
+impl Stored {
     /// Gives every scene a place for its stored light. Returns the ones that still need it
     /// computed.
-    fn make_room<'a>(&mut self, scenes: impl Iterator<Item = &'a Arc<Scene>>) -> Vec<u64> {
+    fn make_room<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scenes: impl Iterator<Item = &'a Arc<Scene>>,
+    ) -> Vec<u64> {
         let mut wanted: Vec<&Arc<Scene>> = Vec::new();
         for scene in scenes {
             if !wanted.iter().any(|s| s.id == scene.id) {
@@ -487,11 +561,20 @@ impl Renderer {
             .count();
         if size > self.slot_size || self.slots.len() + new > self.slot_count as usize {
             let slots = (self.slots.len() + new).next_power_of_two() as u32;
+            let old_size = self.slot_size;
             self.slot_count = slots.max(self.slot_count);
             self.slot_size = size.max(self.slot_size).next_multiple_of(1024);
-            self.slots.clear();
-            let bytes = self.slot_count as u64 * self.slot_size as u64 * 16;
-            self.cache = storage(&self.device, bytes, wgpu::BufferUsages::empty());
+            let bytes = |texels: u32| texels as u64 * 16;
+            let cache = storage(device, bytes(self.slot_count * self.slot_size), CACHE_USES);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for slot in self.slots.values_mut() {
+                let start = slot.start / old_size * self.slot_size;
+                let (from, to) = (bytes(slot.start), bytes(start));
+                encoder.copy_buffer_to_buffer(&self.cache, from, &cache, to, bytes(old_size));
+                slot.start = start;
+            }
+            queue.submit([encoder.finish()]);
+            self.cache = cache;
         }
         let used: Vec<u32> = self.slots.values().map(|s| s.start).collect();
         let mut free = (0..self.slot_count)
@@ -512,6 +595,9 @@ impl Renderer {
         fresh
     }
 }
+
+const CACHE_USES: wgpu::BufferUsages =
+    wgpu::BufferUsages::COPY_SRC.union(wgpu::BufferUsages::COPY_DST);
 
 fn storage(device: &wgpu::Device, size: u64, extra: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {

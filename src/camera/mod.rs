@@ -329,7 +329,7 @@ struct Running {
 
 impl Worker {
     fn start() -> Result<Self, String> {
-        let mut renderer = Renderer::new()?;
+        let renderer = Renderer::new()?;
         let (shots, to_do) = channel::<Vec<Shot>>();
         let (done, photos) = channel();
         let thread = std::thread::spawn(move || {
