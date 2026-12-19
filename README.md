@@ -144,7 +144,9 @@ balance, colour, tone curve).
 
 ### Circuit (`circuit`)
 - `Circuit::new(netlist, controller)`: put it on the root entity of the robot's `BodyTree`. Mount
-  the physical parts by body name: `mount_range_sensor(name, body, local)` (looks along local
+  the physical parts by body name: `mount(name, body, center)` does the right thing for every kind of
+  sensor, camera and lamp, given where the part's center is. Or place exactly what looks or measures:
+  `mount_range_sensor(name, body, local)` (looks along local
   −Z; ignores the robot's own bodies), `mount_imu(name, body, local)` (MuJoCo accelerometer and
   gyro at that point), `mount_motor(name, body)` (drives that body's hinge; the rotor inertia ×
   gear ratio² and the motor's friction torque are added to the joint as armature and

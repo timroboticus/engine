@@ -163,6 +163,25 @@ impl Circuit {
         }
     }
 
+    /// Connects a part whose center is at `center` on `body` to the simulation, whatever kind it is.
+    /// What looks or shines does so out of the middle of the part's front (−Z). Does nothing for
+    /// parts that don't sense their surroundings or shine; motors and encoders have mounts of
+    /// their own.
+    pub fn mount(&mut self, name: &str, body: &str, center: Transform) -> Result<(), String> {
+        let (_, spec) = self
+            .netlist
+            .part(name)
+            .ok_or_else(|| format!("no part named `{name}`"))?;
+        let front = center * Transform::from_xyz(0.0, 0.0, -spec.size_m.2 / 2.0);
+        match spec.model {
+            Model::RangeSensor { .. } => self.mount_range_sensor(name, body, front),
+            Model::Imu { .. } => self.mount_imu(name, body, center),
+            Model::Camera(_) => self.mount_camera(name, body, front),
+            Model::Lamp { .. } => self.mount_lamp(name, body, front),
+            _ => Ok(()),
+        }
+    }
+
     /// Places a range sensor on `body` at `local`; it looks along its local −Z.
     pub fn mount_range_sensor(
         &mut self,

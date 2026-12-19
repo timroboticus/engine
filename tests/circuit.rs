@@ -318,7 +318,7 @@ fn range_sensor_sees_a_wall() {
     ));
     let mut circuit = Circuit::new(net, Forward);
     circuit
-        .mount_range_sensor("tof", "mount", Transform::from_xyz(0.0, 0.0, -0.01))
+        .mount("tof", "mount", Transform::from_xyz(0.0, 0.0, -0.005))
         .unwrap();
     let robot = app.world_mut().spawn((BodyTree(mount), circuit)).id();
     // Its face 0.6 m ahead of the sensor.
