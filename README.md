@@ -76,6 +76,9 @@ What is simulated, in the Bevy frame:
 - `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.
 - `ArenaLayout::spawn(&mut Commands, &config)`: spawns a layout yourself, for example to replace
   an arena (despawn the old `StaticGeom`s first).
+- `Stairs { at, yaw, rise_m, tread_m, steps, width_m, landing_m, down_again }`: a straight flight up to a
+  landing, and down again behind it. `blocks()`, `height_at(point)`, and `spawn(&mut Commands, &material,
+  color)`, whose steps count as `Floor`.
 - `ArenaConfig::lighting`, `ArenaLayout::spawn_lit(&mut Commands, &config, Option<&Lighting>)`: light,
   a room and varied colours, see Light.
 - `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
@@ -138,7 +141,7 @@ balance, colour, tone curve).
   `I2c{address, level}`, `Can`, `Usb`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `Computer`,
+  `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution, roughness }`. `roughness` makes a surface
@@ -166,6 +169,8 @@ the value itself or `None`.
 | `BrushlessMotor` | three phases, without gears: `torque_constant_nm_per_a` (amplitude of the phase current), `kv_rpm_per_v`, `phase_resistance_ohm`, `no_load`: `(volts, amperes)` of the supply when it spins freely, `rotor_inertia_kg_m2` |
 | `JointDrive` | `motor_supply`, `motor`, `bus` and `encoder` (pins), `peak_current_a` (amplitude of the phase current) |
 | `CanAdapter` | `usb`, `can` (pins) |
+| `Servo` | motor, gears, encoder and drive in one, on a `ServoBus`: `supply` and `bus` (pins), `rated_v`, and at that voltage `free_speed_rpm`, `stall_torque_nm`, `stall_current_a`, `free_current_a`; `counts_per_rev`, `inertia_kg_m2` (of the rotor, felt at the shaft) |
+| `ServoAdapter` | `usb`, `bus` (pins) |
 | `UsbHub` | `upstream`: the pin of its plug; its other `Usb` pins are ports |
 | `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
 | `BallCaster` | `ball_diameter_m`, `height_m` (mounting surface to ground), `ball_material` |
@@ -177,7 +182,7 @@ the value itself or `None`.
 ### Wiring (`assembly`)
 - `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty, can_ids }`. The optional `max_duty`
   says that the firmware never gives motors more PWM than this, for the warning about their voltage.
-  `can_ids` numbers the joint drives on their bus, by part name.
+  `can_ids` numbers the joint drives and servos on their bus, by part name.
 - `Netlist::build(&assembly, &catalog) -> (Option<Netlist>, Report)`: validates like an engineer
   would. Errors (no netlist): unpowered parts, voltages out of range, 5 V signals into 3.3 V pins,
   output conflicts, I2C address clashes, devices not reachable from the microcontroller, driver
@@ -217,7 +222,8 @@ the value itself or `None`.
   limits how finely it sees the angle. While `peak_channel` of the command is above 0, the limit is
   `peak_torque_nm`, for short efforts. `CircuitState.joints[drive]: JointReading { angle_rad,
   velocity_rad_s }`. Not modelled: backlash, time on the bus, heat of the motor, and power fed back into
-  the battery.
+  the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
+  of 1: its figures are for its shaft.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.

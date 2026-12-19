@@ -62,6 +62,8 @@ pub enum Pin {
     },
     /// A CAN bus connection (CAN-H + CAN-L as one pin).
     Can,
+    /// The data line of a chain of servos.
+    ServoBus,
     /// A USB port, on a computer, or the plug of a device.
     Usb,
     /// Motor terminals (on a motor) or a motor output channel (on a driver).
@@ -205,6 +207,26 @@ pub enum Model {
     CanAdapter {
         usb: String,
         can: String,
+    },
+    /// Motor, gears, encoder and drive in one case, which keeps its shaft at an angle, as told over
+    /// its bus. Everything is at its shaft.
+    Servo {
+        supply: String,
+        bus: String,
+        rated_v: f32,
+        /// These three at `rated_v`.
+        free_speed_rpm: f32,
+        stall_torque_nm: f32,
+        stall_current_a: f32,
+        free_current_a: f32,
+        counts_per_rev: f32,
+        /// Of the rotor, as felt through the gears.
+        inertia_kg_m2: f32,
+    },
+    /// Puts a computer on a servo bus.
+    ServoAdapter {
+        usb: String,
+        bus: String,
     },
     /// Gives a computer more USB ports.
     UsbHub {

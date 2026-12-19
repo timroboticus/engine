@@ -213,7 +213,8 @@ impl Circuit {
                             pose.rotation * ray / stretch,
                             depth.max_range_m * stretch,
                             body,
-                            &self.links.own_bodies,
+                            // It also sees the robot itself, all but what it is mounted on.
+                            &HashSet::new(),
                         );
                         let noise: f32 = rng.sample(StandardNormal);
                         hit.map(|along| along / stretch)

@@ -15,7 +15,7 @@ pub struct Assembly {
     /// Highest PWM duty that the firmware gives motors, if it has a limit. Only used for warnings.
     #[serde(default)]
     pub max_duty: Option<f32>,
-    /// Number of each joint drive on its CAN bus, by part name.
+    /// Number of each joint drive or servo on its bus, by part name.
     #[serde(default)]
     pub can_ids: BTreeMap<String, u8>,
 }
@@ -251,6 +251,7 @@ impl Netlist {
             Pin::Signal { .. }
             | Pin::I2c { .. }
             | Pin::Can
+            | Pin::ServoBus
             | Pin::Usb
             | Pin::Motor
             | Pin::Camera => None,
@@ -334,7 +335,8 @@ impl Checker {
             (Pin::PowerOut(_), Pin::Signal { dir: Dir::In, .. }) => self.ties.push((a, b)),
             (Pin::Signal { .. }, Pin::Signal { .. })
             | (Pin::I2c { .. }, Pin::I2c { .. })
-            | (Pin::Can, Pin::Can) => {
+            | (Pin::Can, Pin::Can)
+            | (Pin::ServoBus, Pin::ServoBus) => {
                 self.parent.entry(a.clone()).or_insert(a.clone());
                 self.parent.entry(b.clone()).or_insert(b.clone());
                 self.union(&a, &b);
@@ -551,6 +553,7 @@ fn kind(pin: &Pin) -> &'static str {
         Pin::Signal { .. } => "signal",
         Pin::I2c { .. } => "I2C",
         Pin::Can => "CAN",
+        Pin::ServoBus => "servo bus",
         Pin::Usb => "USB",
         Pin::Motor => "motor",
         Pin::Camera => "camera",
@@ -673,6 +676,15 @@ fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
         && supply == &input.1
     {
         total += full_current_a;
+    }
+    if let Model::Servo {
+        supply,
+        stall_current_a,
+        ..
+    } = &spec.model
+        && supply == &input.1
+    {
+        total += stall_current_a;
     }
     if let Model::MotorDriver {
         motor_supply,
@@ -822,7 +834,8 @@ fn check_usb(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
     }
 }
 
-/// Every joint drive needs a motor, an encoder, and a number of its own on a bus with a computer.
+/// Every joint drive needs a motor, an encoder, and a number of its own on a bus with a computer. A
+/// servo has its own motor and encoder.
 fn check_drives<'a>(
     net: &mut Netlist,
     nets: impl Iterator<Item = &'a Vec<PinId>> + Clone,
@@ -832,8 +845,10 @@ fn check_drives<'a>(
     let mut used: BTreeMap<(PinId, u8), usize> = BTreeMap::new();
     for i in 0..net.parts.len() {
         let name = net.name(i).to_string();
-        let Model::JointDrive { bus, encoder, .. } = &net.parts[i].1.model else {
-            continue;
+        let (bus, port) = match &net.parts[i].1.model {
+            Model::JointDrive { bus, encoder, .. } => (bus, Some(encoder)),
+            Model::Servo { bus, .. } => (bus, None),
+            _ => continue,
         };
         let on_same = |pin: &String| {
             let id = (i, pin.clone());
@@ -842,14 +857,22 @@ fn check_drives<'a>(
                 .map_or(&[][..], Vec::as_slice)
         };
         let bus_members = on_same(bus);
-        let motor = net.motor_channel.iter().find(|(_, c)| c.0 == i);
-        let encoder = on_same(encoder).iter().find(|(part, pin)| {
-            let model = &net.parts[*part].1.model;
-            matches!(model, Model::Encoder { interface, .. } if interface.contains(pin))
-        });
+        let (motor, encoder) = match port {
+            None => (Some(i), Some(i)),
+            Some(port) => {
+                let turned = net.motor_channel.iter().find(|(_, c)| c.0 == i);
+                let encoder = on_same(port).iter().find(|(part, pin)| {
+                    let model = &net.parts[*part].1.model;
+                    matches!(model, Model::Encoder { interface, .. } if interface.contains(pin))
+                });
+                (turned.map(|(&m, _)| m), encoder.map(|e| e.0))
+            }
+        };
         let computer = bus_members.iter().find_map(|(part, pin)| {
             let model = &net.parts[*part].1.model;
-            let adapter = matches!(model, Model::CanAdapter { can, .. } if can == pin);
+            let adapter = matches!(model,
+                Model::CanAdapter { can: own, .. } | Model::ServoAdapter { bus: own, .. }
+                    if own == pin);
             net.usb_host.get(part).filter(|_| adapter)
         });
         match can_ids.get(&name) {
@@ -866,7 +889,7 @@ fn check_drives<'a>(
             }
         }
         match (motor, encoder, computer) {
-            (Some((&motor, _)), Some(&(encoder, _)), Some(&computer)) => {
+            (Some(motor), Some(encoder), Some(&computer)) => {
                 let link = DriveLink {
                     motor,
                     encoder,
@@ -881,7 +904,7 @@ fn check_drives<'a>(
                 missing.extend(
                     computer
                         .is_none()
-                        .then_some("a computer, through a USB-CAN adapter on its bus"),
+                        .then_some("a computer, through a USB adapter on its bus"),
                 );
                 report.error(format!(
                     "{name} isn't connected to {}",

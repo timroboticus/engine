@@ -246,3 +246,83 @@ fn wrong_bus_wiring_is_reported() {
         "{report}"
     );
 }
+
+#[test]
+fn a_servo_holds_a_load_until_it_is_too_heavy() {
+    let servo = r#"(id: "servo", name: "servo", manufacturer: "test", datasheet: "-", mass_kg: 0.02,
+        size_m: (0.02, 0.03, 0.02), material: "abs", pins: { "VIN": PowerIn, "BUS": ServoBus },
+        power: [(pin: "VIN", min_v: 10.0, max_v: 30.0, current_a: 0.02)],
+        model: Servo(supply: "VIN", bus: "BUS", rated_v: 22.2, free_speed_rpm: 80.0,
+            stall_torque_nm: 1.5, stall_current_a: 2.0, free_current_a: 0.1, counts_per_rev: 4096.0,
+            inertia_kg_m2: 0.001))"#;
+    let adapter = r#"(id: "bus", name: "adapter", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+        size_m: (0.05, 0.02, 0.02), material: "abs", pins: { "USB": Usb, "BUS": ServoBus },
+        model: ServoAdapter(usb: "USB", bus: "BUS"))"#;
+    let mut catalog = PartCatalog::default();
+    for text in PARTS.iter().chain(&[servo, adapter]) {
+        catalog.add_part_ron("part", text).unwrap();
+    }
+    let part = |name: &str| PartInstance {
+        name: name.into(),
+        part: name.into(),
+    };
+    let wires = [
+        ("pack.+", "pc.IN"),
+        ("pack.+", "servo.VIN"),
+        ("pc.USB1", "bus.USB"),
+        ("bus.BUS", "servo.BUS"),
+    ];
+    let assembly = Assembly {
+        parts: ["pack", "pc", "bus", "servo"].map(part).into(),
+        wires: wires.map(|w| (w.0.into(), w.1.into())).into(),
+        can_ids: [("servo".into(), 1)].into(),
+        ..Default::default()
+    };
+    let (net, report) = Netlist::build(&assembly, &catalog);
+    let net = net.unwrap_or_else(|| panic!("{report}"));
+    let servo = net.part("servo").unwrap().0;
+
+    let hold = |mass_kg: f32| {
+        let up = Transform::from_xyz(0.0, 1.0, 0.0);
+        let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
+        let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
+        arm.inertial = Some(Inertial {
+            mass_kg,
+            center: Vec3::new(0.0, 0.0, -0.1),
+            inertia_kg_m2: Mat3::from_diagonal(Vec3::splat(1e-3)),
+        });
+        base.children.push(arm);
+        let mut circuit = Circuit::new(net.clone(), ());
+        let control = JointControl {
+            gear_ratio: 1.0,
+            gear_efficiency: 1.0,
+            stiffness_nm_per_rad: 10.0,
+            damping_nm_s_per_rad: 0.2,
+            torque_limit_nm: 10.0,
+            peak_torque_nm: 10.0,
+            peak_channel: None,
+            channel: 3,
+        };
+        circuit.mount_joint("servo", "arm", control).unwrap();
+        let program = Hold {
+            target: 0.0,
+            peak: false,
+            seen: Seen::default(),
+        };
+        circuit.set_program("pc", program).unwrap();
+        let mut app = headless_app(0);
+        let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
+        app.finish();
+        app.cleanup();
+        for _ in 0..180 {
+            app.update();
+        }
+        let state = &app.world().get::<Circuit>(robot).unwrap().state;
+        (state.joints[&servo].angle_rad, state.motors[&servo])
+    };
+    let (sag, motor) = hold(0.5);
+    assert!((-0.07..-0.02).contains(&sag), "{sag} rad");
+    assert!(motor.supply_current_a > 0.05, "holding costs current");
+    let (sag, _) = hold(3.0);
+    assert!(sag < -0.5, "2.9 N·m are too much: {sag} rad");
+}

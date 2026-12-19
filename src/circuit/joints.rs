@@ -1,4 +1,4 @@
-//! Brushless motors on joint drives: each drive keeps its joint at the angle it was last told.
+//! Brushless motors on joint drives, and servos: each drive keeps its joint at the angle it was last told.
 
 use std::f32::consts::TAU;
 
@@ -40,30 +40,66 @@ pub struct JointReading {
 struct Motor {
     torque_constant: f32,
     resistance_ohm: f32,
+    /// Volts across one winding per rad/s.
+    induced: f32,
     /// Torque at the rotor per rad/s that iron losses and air cost.
     drag: f32,
+    /// Torque at the rotor that it takes to turn at all.
+    friction: f32,
     rotor_inertia: f32,
+    /// Power in volts times amperes: amplitudes of three phases give 3/2 of their product.
+    phases: f32,
+    /// Share of the supply that reaches a winding: 1/√3 with space vector modulation.
+    reach: f32,
 }
 
 impl Motor {
     fn from_model(model: &Model) -> Option<Self> {
-        let Model::BrushlessMotor {
-            kv_rpm_per_v,
-            torque_constant_nm_per_a,
-            phase_resistance_ohm,
-            no_load: (volts, amps),
-            rotor_inertia_kg_m2,
-        } = *model
-        else {
-            return None;
-        };
-        let no_load_speed = kv_rpm_per_v * volts * TAU / 60.0;
-        Some(Self {
-            torque_constant: torque_constant_nm_per_a,
-            resistance_ohm: phase_resistance_ohm,
-            drag: volts * amps / (no_load_speed * no_load_speed),
-            rotor_inertia: rotor_inertia_kg_m2,
-        })
+        match *model {
+            Model::BrushlessMotor {
+                kv_rpm_per_v,
+                torque_constant_nm_per_a,
+                phase_resistance_ohm,
+                no_load: (volts, amps),
+                rotor_inertia_kg_m2,
+            } => {
+                let no_load_speed = kv_rpm_per_v * volts * TAU / 60.0;
+                Some(Self {
+                    torque_constant: torque_constant_nm_per_a,
+                    resistance_ohm: phase_resistance_ohm,
+                    induced: torque_constant_nm_per_a / 1.5,
+                    drag: volts * amps / (no_load_speed * no_load_speed),
+                    friction: 0.0,
+                    rotor_inertia: rotor_inertia_kg_m2,
+                    phases: 1.5,
+                    reach: 1.0 / 3f32.sqrt(),
+                })
+            }
+            Model::Servo {
+                rated_v,
+                free_speed_rpm,
+                stall_torque_nm,
+                stall_current_a,
+                free_current_a,
+                inertia_kg_m2,
+                ..
+            } => {
+                let resistance = rated_v / stall_current_a;
+                let free_speed = free_speed_rpm * TAU / 60.0;
+                let torque_constant = stall_torque_nm / (stall_current_a - free_current_a);
+                Some(Self {
+                    torque_constant,
+                    resistance_ohm: resistance,
+                    induced: (rated_v - free_current_a * resistance) / free_speed,
+                    drag: 0.0,
+                    friction: free_current_a * torque_constant,
+                    rotor_inertia: inertia_kg_m2,
+                    phases: 1.0,
+                    reach: 1.0,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -91,20 +127,26 @@ impl JointMount {
     ) -> Option<Self> {
         let link = netlist.drives.get(&drive)?;
         let model = |part: usize| &netlist.parts[part].1.model;
-        let Model::JointDrive {
-            motor_supply,
-            peak_current_a,
-            ..
-        } = model(drive)
-        else {
-            return None;
+        let (supply, peak_current_a) = match model(drive) {
+            Model::JointDrive {
+                motor_supply,
+                peak_current_a,
+                ..
+            } => (motor_supply, *peak_current_a),
+            Model::Servo {
+                supply,
+                stall_current_a,
+                ..
+            } => (supply, *stall_current_a),
+            _ => return None,
         };
-        let Model::Encoder {
-            counts_per_motor_rev,
-            ..
-        } = model(link.encoder)
-        else {
-            return None;
+        let counts_per_motor_rev = match *model(link.encoder) {
+            Model::Encoder {
+                counts_per_motor_rev,
+                ..
+            } => counts_per_motor_rev,
+            Model::Servo { counts_per_rev, .. } => counts_per_rev,
+            _ => return None,
         };
         Some(Self {
             drive,
@@ -114,8 +156,8 @@ impl JointMount {
             encoder: link.encoder,
             computer: link.computer,
             params: Motor::from_model(model(link.motor))?,
-            supply: power.id(&(drive, motor_supply.clone())),
-            peak_current_a: *peak_current_a,
+            supply: power.id(&(drive, supply.clone())),
+            peak_current_a,
             resolution_rad: TAU / (counts_per_motor_rev * control.gear_ratio),
         })
     }
@@ -126,9 +168,11 @@ impl JointMount {
         let Motor {
             rotor_inertia,
             drag,
+            friction,
             ..
         } = self.params;
-        (rotor_inertia * squared, 0.0, drag * squared)
+        let friction = friction * self.control.gear_ratio;
+        (rotor_inertia * squared, friction, drag * squared)
     }
 }
 
@@ -184,10 +228,8 @@ impl Circuit {
                 let wanted = (control.stiffness_nm_per_rad * (target - angle)
                     - control.damping_nm_s_per_rad * speed)
                     .clamp(-limit, limit);
-                // Amplitudes per phase: 3/2 of their product is power, and space vector
-                // modulation reaches 1/√3 of the supply.
-                let induced = params.torque_constant / 1.5 * speed * control.gear_ratio;
-                let reach = volts / 3f32.sqrt();
+                let induced = params.induced * speed * control.gear_ratio;
+                let reach = volts * params.reach;
                 let current = (wanted / (control.gear_ratio * params.torque_constant))
                     .clamp(-mount.peak_current_a, mount.peak_current_a)
                     .clamp(
@@ -198,7 +240,8 @@ impl Circuit {
                 motor.current_a = current;
                 motor.torque_nm =
                     current * params.torque_constant * control.gear_ratio * control.gear_efficiency;
-                motor.supply_current_a = (1.5 * motor.voltage_v * current / volts).max(0.0);
+                motor.supply_current_a =
+                    (params.phases * motor.voltage_v * current / volts).max(0.0);
             }
             data.ctrl_mut()[actuator] = f64::from(motor.torque_nm);
             self.state.motors.insert(mount.motor, motor);

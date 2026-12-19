@@ -253,7 +253,7 @@ impl Circuit {
         Ok(())
     }
 
-    /// Couples the motor of a joint drive to the hinge joint of `body`, through gears. The rotor's
+    /// Couples the motor of a joint drive, or a servo, to the hinge joint of `body`, through gears. The rotor's
     /// inertia and drag are added to the joint.
     pub fn mount_joint(
         &mut self,
@@ -261,7 +261,9 @@ impl Circuit {
         body: &str,
         control: JointControl,
     ) -> Result<(), String> {
-        let part = self.part_with(drive, |m| matches!(m, Model::JointDrive { .. }))?;
+        let part = self.part_with(drive, |m| {
+            matches!(m, Model::JointDrive { .. } | Model::Servo { .. })
+        })?;
         let mount = JointMount::new(&self.netlist, &self.power, part, body, control)
             .ok_or_else(|| format!("`{drive}` needs a brushless motor and an encoder"))?;
         self.joints.push(mount);

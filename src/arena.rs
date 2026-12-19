@@ -73,6 +73,99 @@ pub struct Block {
     pub yaw: f32,
 }
 
+impl Block {
+    pub fn pose(&self) -> Transform {
+        Transform::from_translation(self.center).with_rotation(Quat::from_rotation_y(self.yaw))
+    }
+}
+
+/// A straight flight of steps up to a landing, and perhaps down again on the other side. Forward
+/// is the way up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stairs {
+    /// Middle of the front edge of the lowest step (x, z).
+    pub at: Vec2,
+    /// About +Y, where 0 climbs towards −Z.
+    pub yaw: f32,
+    pub rise_m: f32,
+    /// Depth of a step.
+    pub tread_m: f32,
+    /// Including the landing.
+    pub steps: usize,
+    pub width_m: f32,
+    pub landing_m: f32,
+    pub down_again: bool,
+}
+
+impl Stairs {
+    /// Height of the landing.
+    pub fn height_m(&self) -> f32 {
+        self.rise_m * self.steps as f32
+    }
+
+    pub fn length_m(&self) -> f32 {
+        let flight = self.tread_m * (self.steps - 1) as f32;
+        self.landing_m + flight * if self.down_again { 2.0 } else { 1.0 }
+    }
+
+    /// Start, end and height of every level along the way.
+    fn levels(&self) -> Vec<(f32, f32, f32)> {
+        let flight = self.tread_m * (self.steps - 1) as f32;
+        let step = |i: usize| {
+            let start = self.tread_m * i as f32;
+            (start, start + self.tread_m, self.rise_m * (i + 1) as f32)
+        };
+        let mut levels: Vec<_> = (0..self.steps - 1).map(step).collect();
+        levels.push((flight, flight + self.landing_m, self.height_m()));
+        if self.down_again {
+            let end = self.length_m();
+            levels.extend((0..self.steps - 1).rev().map(|i| {
+                let (from, to, height) = step(i);
+                (end - to, end - from, height)
+            }));
+        }
+        levels
+    }
+
+    /// One solid block per level.
+    pub fn blocks(&self) -> Vec<Block> {
+        let turn = Quat::from_rotation_y(self.yaw);
+        let block = |(from, to, height): (f32, f32, f32)| Block {
+            center: Vec3::new(self.at.x, height / 2.0, self.at.y)
+                + turn * Vec3::new(0.0, 0.0, -(from + to) / 2.0),
+            size: Vec3::new(self.width_m, height, to - from),
+            yaw: self.yaw,
+        };
+        self.levels().into_iter().map(block).collect()
+    }
+
+    /// How high one stands at a point (x, z): 0 beside the stairs.
+    pub fn height_at(&self, point: Vec2) -> f32 {
+        let off = point - self.at;
+        let own = Quat::from_rotation_y(-self.yaw) * Vec3::new(off.x, 0.0, off.y);
+        if own.x.abs() > self.width_m / 2.0 {
+            return 0.0;
+        }
+        let levels = self.levels().into_iter();
+        levels
+            .filter(|(from, to, _)| (*from..=*to).contains(&-own.z))
+            .fold(0.0, |high, (.., height)| high.max(height))
+    }
+
+    /// Static geoms that count as [`Floor`].
+    pub fn spawn(&self, commands: &mut Commands, material: &MaterialSpec, color: Color) {
+        for block in self.blocks() {
+            let shape = Shape::Box(block.size);
+            commands.spawn((
+                Floor,
+                Name::new("step"),
+                StaticGeom(GeomDef::new("step", shape, 0.0, material.clone()).colored(color)),
+                block.pose(),
+            ));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArenaLayout {
     pub size: f32,
@@ -225,8 +318,7 @@ impl ArenaLayout {
                     GeomDef::new(name, Shape::Box(block.size), 0.0, obstacle_material.clone())
                         .colored(color),
                 ),
-                Transform::from_translation(block.center)
-                    .with_rotation(Quat::from_rotation_y(block.yaw)),
+                block.pose(),
             ));
         }
     }
@@ -268,6 +360,28 @@ mod tests {
         };
         let error = ArenaLayout::generate(0, &config).unwrap_err();
         assert!(error.contains("don't fit"), "{error}");
+    }
+
+    #[test]
+    fn stairs_go_up_and_down_again() {
+        let stairs = Stairs {
+            at: Vec2::new(1.0, 2.0),
+            yaw: std::f32::consts::FRAC_PI_2,
+            rise_m: 0.1,
+            tread_m: 0.3,
+            steps: 3,
+            width_m: 1.0,
+            landing_m: 0.8,
+            down_again: true,
+        };
+        // Turned left, the way up is towards -X.
+        let height = |along: f32| stairs.height_at(Vec2::new(1.0 - along, 2.0));
+        let heights = [-0.1, 0.1, 0.4, 1.0, 1.5, 1.9, 2.1].map(height);
+        for (found, wanted) in heights.into_iter().zip([0.0, 0.1, 0.2, 0.3, 0.2, 0.1, 0.0]) {
+            assert!((found - wanted).abs() < 1e-5, "{heights:?}");
+        }
+        assert_eq!(stairs.blocks().len(), 5);
+        assert_eq!(stairs.height_at(Vec2::new(0.6, 2.6)), 0.0);
     }
 
     #[test]

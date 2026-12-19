@@ -319,6 +319,9 @@ fn regulators_from<'a>(spec: &'a PartSpec, pin: &'a str) -> impl Iterator<Item =
 }
 
 fn motors_on(netlist: &Netlist, driver: usize, pin: &str) -> Vec<usize> {
+    if matches!(&netlist.parts[driver].1.model, Model::Servo { supply, .. } if supply == pin) {
+        return vec![driver];
+    }
     let (Model::MotorDriver { motor_supply, .. } | Model::JointDrive { motor_supply, .. }) =
         &netlist.parts[driver].1.model
     else {
