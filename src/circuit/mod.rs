@@ -32,7 +32,8 @@ use motors::Drive;
 use optics::LampMount;
 use power::PowerNet;
 use program::Running;
-use sensors::{EncoderMount, SampleClock, cone};
+pub(crate) use sensors::SampleClock;
+use sensors::{EncoderMount, cone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuReading {
@@ -102,6 +103,7 @@ struct Links {
     motors: Vec<Option<(usize, usize, usize)>>,
     joints: Vec<Option<(usize, usize, usize)>>,
     range_bodies: Vec<Option<usize>>,
+    camera_bodies: Vec<Option<usize>>,
     /// Per IMU: accelerometer and gyro sensor addresses, and its body.
     imus: Vec<Option<(usize, usize, usize)>>,
     own_bodies: HashSet<usize>,
@@ -125,6 +127,7 @@ pub struct Circuit {
     operator: PolicyCommand,
     encoders: Vec<EncoderMount>,
     pub(crate) cameras: Vec<CameraMount>,
+    films: bool,
     lamps: Vec<LampMount>,
     power: PowerNet,
     next_tick_s: f32,
@@ -165,6 +168,7 @@ impl Circuit {
             operator: PolicyCommand::default(),
             encoders: Vec::new(),
             cameras: Vec::new(),
+            films: true,
             lamps: Vec::new(),
             next_tick_s: 0.0,
             last_tick_s: 0.0,
@@ -383,6 +387,7 @@ impl Circuit {
             motors,
             joints,
             range_bodies,
+            camera_bodies: self.cameras.iter().map(|c| ids.body(&c.body)).collect(),
             imus,
             own_bodies,
         };

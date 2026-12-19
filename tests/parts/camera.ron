@@ -31,5 +31,7 @@
             (1.00000, 1.00000),
         ],
         glare: 0.01, delay_s: 0.033,
+        depth: Some((fov_deg: (87.0, 58.0), min_range_m: 0.3, max_range_m: 3.0, max_rate_hz: 30.0,
+            noise_fraction_at_1_m: 0.0, delay_s: 0.03)),
     )),
 )

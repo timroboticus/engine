@@ -916,11 +916,18 @@ fn check_cameras(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Repor
         }
         net.camera_host.insert(camera.0, port.0);
     }
+    for (i, (_, spec)) in net.parts.iter().enumerate() {
+        if matches!(spec.model, Model::Camera(_))
+            && let Some(&computer) = net.usb_host.get(&i)
+        {
+            net.camera_host.insert(i, computer);
+        }
+    }
     for (i, (name, spec)) in net.parts.iter().enumerate() {
         if let Model::Camera(camera) = &spec.model {
             if !net.camera_host.contains_key(&i) {
                 report.error(format!(
-                    "{name}.{} is not connected to a computer's camera port",
+                    "{name}.{} is not connected to a computer",
                     camera.interface
                 ));
             }

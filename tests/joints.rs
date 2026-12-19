@@ -84,6 +84,7 @@ type Seen = Arc<Mutex<Vec<(f32, Option<Vec3>)>>>;
 /// Tells the joint to go to `target` and remembers what it saw.
 struct Hold {
     target: f32,
+    peak: bool,
     seen: Seen,
 }
 
@@ -97,12 +98,18 @@ impl Program for Hold {
         self.seen.lock().unwrap().push((io.time_s, up));
         let mut command = PolicyCommand::default();
         command[3] = self.target;
+        command[4] = f32::from(self.peak);
         command
     }
 }
 
 /// An arm of 1 kg at 0.1 m, level at 0 and starting at 0.2 rad, for `seconds`.
-fn run(target: f32, torque_limit_nm: f32, seconds: usize) -> (CircuitState, Netlist, Seen) {
+fn run(
+    target: f32,
+    torque_limit_nm: f32,
+    peak: bool,
+    seconds: usize,
+) -> (CircuitState, Netlist, Seen) {
     let (net, report) = build(&WIRES, &NAMES);
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let up = Transform::from_xyz(0.0, 1.0, 0.0);
@@ -138,6 +145,8 @@ fn run(target: f32, torque_limit_nm: f32, seconds: usize) -> (CircuitState, Netl
         stiffness_nm_per_rad: 20.0,
         damping_nm_s_per_rad: if target > 100.0 { 0.0 } else { 2.0 },
         torque_limit_nm,
+        peak_torque_nm: 8.0,
+        peak_channel: Some(4),
         channel: 3,
     };
     circuit.mount_joint("drive", "arm", control).unwrap();
@@ -145,6 +154,7 @@ fn run(target: f32, torque_limit_nm: f32, seconds: usize) -> (CircuitState, Netl
     circuit.mount("imu", "base", on_its_side).unwrap();
     let program = Hold {
         target,
+        peak,
         seen: seen.clone(),
     };
     circuit.set_program("pc", program).unwrap();
@@ -162,7 +172,7 @@ fn run(target: f32, torque_limit_nm: f32, seconds: usize) -> (CircuitState, Netl
 
 #[test]
 fn a_drive_holds_a_load_as_stiffly_as_set() {
-    let (state, net, seen) = run(0.0, 6.0, 3);
+    let (state, net, seen) = run(0.0, 6.0, false, 3);
     let drive = net.part("drive").unwrap().0;
     let sag = -state.joints[&drive].angle_rad;
     let expected = 1.0 * 9.81 * 0.1 / (20.0 * 0.9);
@@ -181,8 +191,20 @@ fn a_drive_holds_a_load_as_stiffly_as_set() {
 }
 
 #[test]
+fn a_program_can_ask_for_the_peak_torque() {
+    // Holding the arm level takes 0.98 N·m.
+    let angle = |peak| {
+        let (state, net, _) = run(0.0, 0.5, peak, 2);
+        state.joints[&net.part("drive").unwrap().0].angle_rad
+    };
+    // It swings about the angle at which 0.5 N·m would do.
+    assert!(angle(false) < -0.5, "too weak: {}", angle(false));
+    assert!(angle(true).abs() < 0.1, "strong enough");
+}
+
+#[test]
 fn a_motor_runs_out_of_voltage_at_its_top_speed() {
-    let (state, net, _) = run(1e6, 100.0, 4);
+    let (state, net, _) = run(1e6, 100.0, false, 4);
     let speed = state.motors[&net.part("motor").unwrap().0].speed_rad_s;
     let volts = state.battery_voltage_v[&0];
     let expected = volts / 3f32.sqrt() / (0.09 / 1.5) / 15.0;

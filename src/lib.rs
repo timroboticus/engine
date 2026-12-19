@@ -22,7 +22,10 @@ pub use mujoco_rs;
 pub mod prelude {
     pub use crate::arena::{Arena, ArenaConfig, ArenaLayout, ArenaPlugin, Block, Floor};
     pub use crate::assembly::{Assembly, Issue, IssueSeverity, Netlist, PartInstance, Report};
-    pub use crate::camera::{CameraPlugin, CameraSpec, CameraState, Picture, PictureFormat};
+    pub use crate::camera::{
+        CameraPlugin, CameraSpec, CameraState, DepthFormat, DepthPicture, DepthSpec, Picture,
+        PictureFormat,
+    };
     pub use crate::catalog::{Level, MaterialSpec, Model, PartCatalog, PartSpec, Pin};
     pub use crate::circuit::{
         AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading,
@@ -38,7 +41,7 @@ pub mod prelude {
         ball_caster,
     };
     pub use crate::sim::{
-        PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, headless_app, reseed,
+        PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,
     };
     pub use crate::visual::{CameraTarget, ChaseCamera, ShapeVisual, ViewerPlugin};
 }

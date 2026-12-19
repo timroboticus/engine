@@ -35,6 +35,9 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   the old trees and static geoms despawned, it matches a fresh app to the last bit.
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
+- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely.
+- `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
+  simulators. Names start with the entity's number and `/`.
 
 ### Scene (`scene`)
 What is simulated, in the Bevy frame:
@@ -110,6 +113,12 @@ balance, colour, tone curve).
   `render(&[Shot]) -> Vec<Photo>`, and `deliver(&mut World, photos)`. Do it at least once per picture
   interval; a picture nobody computed is dropped. `Shot::resized` gives the same moment in another
   size. All renderers of a program share one GPU context, from any thread; the last one dropped closes it.
+- Depth cameras: with `CameraSpec.depth` (`DepthSpec`: angles of view, range, noise, delay) a part also
+  measures distances, by casting rays against what the physics collides with, so without the GPU.
+  `Circuit::set_depth_format(DepthFormat { width, height, rate_hz })`; `CircuitState.cameras[part].depth` is the
+  newest `DepthPicture { width, height, distances_m, taken_s }`, along the camera's axis, NaN where nothing is in
+  range. Not modelled: blind spots beside near things, and surfaces that are hard to see.
+- `Circuit::set_filming(false)`: no colour pictures, for when only depth is needed.
 - `CameraSpec`: what a part needs, from its datasheet and calibration (libcamera's tuning files).
 - The same seed gives the same pictures on the same GPU and driver, in any batch. Other GPUs may
   round differently.
@@ -202,16 +211,17 @@ the value itself or `None`.
 - `Controller` trait: `tick(&mut self, io: &mut McuIo)`, optional `reset()` on power-up. `()` is one that
   does nothing, for robots without a microcontroller.
 - `mount_joint(drive, body, JointControl { gear_ratio, gear_efficiency, stiffness_nm_per_rad,
-  damping_nm_s_per_rad, torque_limit_nm, channel })`: a brushless motor with gears on that body's hinge.
+  damping_nm_s_per_rad, torque_limit_nm, channel, peak_torque_nm, peak_channel })`: a brushless motor with gears on that body's hinge.
   While powered, its drive pulls the joint to the angle in `channel` of the computer's command like a
   spring with a damper, within the torque limit, the drive's current and the battery's voltage. The encoder
-  limits how finely it sees the angle. `CircuitState.joints[drive]: JointReading { angle_rad,
+  limits how finely it sees the angle. While `peak_channel` of the command is above 0, the limit is
+  `peak_torque_nm`, for short efforts. `CircuitState.joints[drive]: JointReading { angle_rad,
   velocity_rad_s }`. Not modelled: backlash, time on the bus, heat of the motor, and power fed back into
   the battery.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.
-  `ProgramIo`: `imu(device)`, `joint(drive)` (only what is powered and reaches that computer), `time_s` and
+  `ProgramIo`: `imu(device)`, `joint(drive)`, `depth(camera)` (only what is powered and reaches that computer), `time_s` and
   `operator`, the newest `send_command`.
 - `ImuReading { accel_mps2, gyro_rad_s, up }`: `up` points away from the ground, from sensors with a
   `tilt_error_deg`, which is drawn once per robot.

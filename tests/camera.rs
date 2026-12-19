@@ -72,6 +72,49 @@ fn pictures_repeat_in_fresh_and_reused_worlds() {
 }
 
 #[test]
+fn a_depth_camera_measures_along_its_axis() {
+    let mut app = headless_app(0);
+    let world = app.world_mut();
+    let abs = parts::abs();
+    let wall = GeomDef::new("wall", Shape::Box(Vec3::new(9.0, 9.0, 0.2)), 0.0, abs);
+    world.spawn((StaticGeom(wall), Transform::from_xyz(0.0, 0.0, -2.1)));
+    let mut circuit = parts::circuit(PictureFormat::default(), true);
+    circuit.set_filming(false);
+    circuit.set_depth_format(DepthFormat {
+        width: 5,
+        height: 3,
+        rate_hz: 10.0,
+    });
+    // Turned so far to the right that its right half sees the wall beyond its range.
+    let pose = Transform::from_rotation(Quat::from_rotation_y(-0.6));
+    world.spawn((parts::rig(pose, JointDef::Fixed), circuit));
+    app.finish();
+    app.cleanup();
+    for _ in 0..20 {
+        app.update();
+    }
+    let world = app.world_mut();
+    let circuit = world.query::<&Circuit>().single(world).unwrap();
+    let depth = circuit.state.cameras[&parts::CAMERA_PART]
+        .depth
+        .clone()
+        .unwrap();
+    let lens = pose * Transform::from_xyz(0.0, 0.0, -0.051);
+    let wide = (87f32.to_radians() / 2.0).tan();
+    for (column, measured) in depth.distances_m[5..10].iter().enumerate() {
+        let ray = Vec3::new((column as f32 - 2.0) * 0.4 * wide, 0.0, -1.0);
+        let along = (lens.translation.z + 2.0) / -(lens.rotation * ray).z;
+        if along < 3.0 {
+            assert!((measured - along).abs() < 1e-3, "{measured} m, not {along}");
+        } else {
+            assert!(measured.is_nan(), "{measured} m is beyond its range");
+        }
+    }
+    let seen = depth.distances_m.iter().filter(|d| d.is_finite()).count();
+    assert!((3..15).contains(&seen), "{seen}");
+}
+
+#[test]
 fn a_camera_needs_a_computer() {
     let mut catalog = PartCatalog::default();
     catalog
@@ -87,6 +130,6 @@ fn a_camera_needs_a_computer() {
     let (netlist, report) = Netlist::build(&assembly, &catalog);
     assert!(netlist.is_none());
     let text = report.to_string();
-    assert!(text.contains("eye.CSI is not connected to a computer's camera port"));
+    assert!(text.contains("eye.CSI is not connected to a computer"));
     assert!(text.contains("eye.3V3 is not powered"));
 }

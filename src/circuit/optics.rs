@@ -7,7 +7,7 @@ use rand_chacha::ChaCha8Rng;
 
 use super::Circuit;
 use crate::assembly::InputSource;
-use crate::camera::{CameraMount, Film, PictureFormat};
+use crate::camera::{CameraMount, DepthFormat, Film, PictureFormat};
 use crate::catalog::Model;
 use crate::light::Lamp;
 
@@ -87,8 +87,21 @@ impl Circuit {
         }
     }
 
+    /// The distances that every depth camera of this robot delivers from now on.
+    pub fn set_depth_format(&mut self, format: DepthFormat) {
+        for camera in &mut self.cameras {
+            camera.depth_format = format;
+        }
+    }
+
+    /// Whether its cameras take pictures, which they do by default. Without them a world is faster;
+    /// depth cameras still measure. Call it before the robot's first update.
+    pub fn set_filming(&mut self, on: bool) {
+        self.films = on;
+    }
+
     pub(crate) fn has_cameras(&self) -> bool {
-        !self.cameras.is_empty()
+        self.films && !self.cameras.is_empty()
     }
 
     /// `index` gives the place of a body of this robot in the scene that cameras see.
@@ -150,7 +163,7 @@ impl Circuit {
         rng: &mut ChaCha8Rng,
     ) {
         for (i, camera) in self.cameras.iter_mut().enumerate() {
-            if self.state.powered[camera.part] && self.state.powered[camera.host] {
+            if self.films && self.state.powered[camera.part] && self.state.powered[camera.host] {
                 camera.film(now, film, robot, i, lamps, rng);
             } else {
                 camera.stop();

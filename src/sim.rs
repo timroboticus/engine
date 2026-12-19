@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
+use mujoco_rs::error::MjEditError;
 use mujoco_rs::prelude::*;
 use mujoco_rs::wrappers::mj_editing::{MjsBody, MjtLimited};
 use rand::SeedableRng;
@@ -208,6 +209,26 @@ impl Physics {
             vec_from_mj(&[res[0], res[1], res[2]]),
         ))
     }
+
+    /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely and isn't asleep, with
+    /// everything attached to it.
+    pub fn shove(&mut self, body: Entity, by_mps: Vec3) {
+        let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+            return;
+        };
+        let (Some(model), Some(data)) = (self.model.as_deref(), self.data.as_mut()) else {
+            return;
+        };
+        let joint = model.body_jntadr()[id];
+        if joint < 0 || model.jnt_type()[joint as usize] != MjtJoint::mjJNT_FREE {
+            return;
+        }
+        let at = model.jnt_dofadr()[joint as usize] as usize;
+        let speed = &mut data.qvel_mut()[at..at + 3];
+        for (speed, by) in speed.iter_mut().zip(vec_to_mj(by_mps)) {
+            *speed += by;
+        }
+    }
 }
 
 pub(crate) type Data = MjData<Arc<MjModel>>;
@@ -256,22 +277,21 @@ fn in_spawn_order<T: Component>(world: &mut World) -> Vec<Entity> {
     entities.into_iter().map(|(_, entity)| entity).collect()
 }
 
-fn compile(world: &mut World) {
-    let tree_entities = in_spawn_order::<BodyTree>(world);
-    let static_entities = in_spawn_order::<StaticGeom>(world);
-    let lamp_entities = in_spawn_order::<Lamp>(world);
-    let current = [tree_entities.as_slice(), &static_entities, &lamp_entities].concat();
-    if current == world.resource::<Physics>().compiled {
-        refresh_sky(world);
-        return;
-    }
+type Placed<T> = Vec<(Entity, T, Transform)>;
+
+/// What MuJoCo compiles.
+fn describe(
+    world: &World,
+    tree_entities: &[Entity],
+    static_entities: &[Entity],
+) -> (MjSpec, Vec<(Entity, BodyDef)>, Placed<GeomDef>) {
     let trees: Vec<(Entity, BodyDef)> = tree_entities
-        .into_iter()
-        .filter_map(|e| Some((e, world.get::<BodyTree>(e)?.0.clone())))
+        .iter()
+        .filter_map(|&e| Some((e, world.get::<BodyTree>(e)?.0.clone())))
         .collect();
-    let statics: Vec<(Entity, GeomDef, Transform)> = static_entities
-        .into_iter()
-        .filter_map(|e| {
+    let statics: Placed<GeomDef> = static_entities
+        .iter()
+        .filter_map(|&e| {
             let geom = world.get::<StaticGeom>(e)?.0.clone();
             let pose = world.get::<Transform>(e).copied().unwrap_or_default();
             Some((e, geom, pose))
@@ -327,6 +347,35 @@ fn compile(world: &mut World) {
             keep_awake(&mut spec, def, &prefix(*entity));
         }
     }
+    (spec, trees, statics)
+}
+
+/// The scene as it was spawned, in MuJoCo's XML format, for other programs. Names of a robot's
+/// parts start with the bits of its entity and a slash.
+pub fn export_mjcf(world: &mut World) -> Result<String, String> {
+    let trees = in_spawn_order::<BodyTree>(world);
+    let statics = in_spawn_order::<StaticGeom>(world);
+    let (mut spec, ..) = describe(world, &trees, &statics);
+    spec.compile().map_err(|e| e.to_string())?;
+    let mut size = 1 << 20;
+    loop {
+        match spec.save_xml_string(size) {
+            Err(MjEditError::XmlBufferTooSmall { required_size }) => size = required_size + 1,
+            other => return other.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn compile(world: &mut World) {
+    let tree_entities = in_spawn_order::<BodyTree>(world);
+    let static_entities = in_spawn_order::<StaticGeom>(world);
+    let lamp_entities = in_spawn_order::<Lamp>(world);
+    let current = [tree_entities.as_slice(), &static_entities, &lamp_entities].concat();
+    if current == world.resource::<Physics>().compiled {
+        refresh_sky(world);
+        return;
+    }
+    let (mut spec, trees, statics) = describe(world, &tree_entities, &static_entities);
     let model = Arc::new(
         spec.compile()
             .unwrap_or_else(|e| panic!("the scene does not compile in MuJoCo: {e}")),

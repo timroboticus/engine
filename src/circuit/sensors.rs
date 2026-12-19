@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use rand::Rng;
@@ -9,13 +10,14 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 
 use super::{Circuit, ImuReading};
+use crate::camera::DepthPicture;
 use crate::catalog::Model;
 use crate::mj::{quat_from_mj, vec_from_mj, vec_to_mj};
 use crate::sim::Data;
 
 /// When a sensor measures next.
 #[derive(Default)]
-pub(super) struct SampleClock(f32);
+pub(crate) struct SampleClock(f32);
 
 impl SampleClock {
     fn due(&mut self, now: f32, rate_hz: f32) -> bool {
@@ -112,6 +114,7 @@ impl Circuit {
             self.state.ranges_m.insert(part, reading);
         }
 
+        self.measure_depth(data, rng);
         for k in 0..self.imu_mounts.len() {
             let part = self.imu_mounts[k].part;
             let Model::Imu {
@@ -173,6 +176,64 @@ impl Circuit {
                     up,
                 },
             );
+        }
+    }
+
+    fn measure_depth(&mut self, data: &mut Data, rng: &mut ChaCha8Rng) {
+        let now = self.state.time_s;
+        for (camera, body) in self.cameras.iter_mut().zip(&self.links.camera_bodies) {
+            let (Some(depth), Some(body)) = (camera.spec.depth, *body) else {
+                continue;
+            };
+            let state = self.state.cameras.entry(camera.part).or_default();
+            if !self.state.powered[camera.part] || !self.state.powered[camera.host] {
+                camera.depth_on_the_way.clear();
+                state.depth = None;
+                continue;
+            }
+            let format = camera.depth_format;
+            if camera
+                .depth_clock
+                .due(now, format.rate_hz.min(depth.max_rate_hz))
+            {
+                let pose = Self::body_pose(data, body) * camera.local;
+                let half = |fov: f32| (fov.to_radians() / 2.0).tan();
+                let (wide, high) = (half(depth.fov_deg.0), half(depth.fov_deg.1));
+                let across = |i: u32, n: u32| (2 * i + 1) as f32 / n as f32 - 1.0;
+                let pixels = (0..format.height)
+                    .flat_map(|row| (0..format.width).map(move |column| (column, row)));
+                let distances_m = pixels
+                    .map(|(column, row)| {
+                        let (x, y) = (across(column, format.width), across(row, format.height));
+                        let ray = Vec3::new(x * wide, -y * high, -1.0);
+                        let stretch = ray.length();
+                        let hit = cast(
+                            data,
+                            pose.translation,
+                            pose.rotation * ray / stretch,
+                            depth.max_range_m * stretch,
+                            body,
+                            &self.links.own_bodies,
+                        );
+                        let noise: f32 = rng.sample(StandardNormal);
+                        hit.map(|along| along / stretch)
+                            .filter(|d| *d >= depth.min_range_m)
+                            .map_or(f32::NAN, |d| {
+                                d * (1.0 + depth.noise_fraction_at_1_m * d * noise)
+                            })
+                    })
+                    .collect();
+                camera.depth_on_the_way.push_back(DepthPicture {
+                    width: format.width,
+                    height: format.height,
+                    distances_m,
+                    taken_s: now,
+                });
+            }
+            let there = |p: &DepthPicture| p.taken_s + depth.delay_s <= now;
+            while camera.depth_on_the_way.front().is_some_and(there) {
+                state.depth = camera.depth_on_the_way.pop_front().map(Arc::new);
+            }
         }
     }
 

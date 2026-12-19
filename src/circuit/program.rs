@@ -2,6 +2,7 @@
 
 use super::{Circuit, CircuitState, ImuReading, JointReading};
 use crate::assembly::Netlist;
+use crate::camera::DepthPicture;
 use crate::computer::PolicyCommand;
 
 /// Runs on an onboard computer beside the simulation's steps, like
@@ -33,6 +34,14 @@ impl ProgramIo<'_> {
             .get(&i)
             .copied()
             .filter(|_| here && self.state.powered[i])
+    }
+
+    /// The newest distances that a depth camera has delivered.
+    pub fn depth(&self, device: &str) -> Option<&DepthPicture> {
+        let (i, _) = self.netlist.part(device)?;
+        let here = self.netlist.camera_host.get(&i) == Some(&self.computer);
+        let depth = self.state.cameras.get(&i)?.depth.as_deref();
+        depth.filter(|_| here && self.state.powered[i])
     }
 
     /// What the named drive measures of its joint.

@@ -23,9 +23,9 @@ use rand_chacha::ChaCha8Rng;
 
 pub use control::CameraSettings;
 pub use render::Renderer;
-pub use spec::{Calibration, CameraSpec};
+pub use spec::{Calibration, CameraSpec, DepthSpec};
 
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, SampleClock};
 use crate::light::Lamp;
 use crate::sim::{Physics, TIMESTEP_HZ};
 use control::AutoControl;
@@ -122,11 +122,41 @@ pub struct Photo {
     zones: Vec<Vec3>,
 }
 
+/// The distances that a program asks of its depth cameras: single pixels, spread evenly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthFormat {
+    pub width: u32,
+    pub height: u32,
+    /// At most the camera's own.
+    pub rate_hz: f32,
+}
+
+impl Default for DepthFormat {
+    fn default() -> Self {
+        Self {
+            width: 16,
+            height: 9,
+            rate_hz: 10.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepthPicture {
+    pub width: u32,
+    pub height: u32,
+    /// Distance along the camera's axis, row by row from the top left. `NaN` where it sees nothing
+    /// within its range.
+    pub distances_m: Vec<f32>,
+    pub taken_s: f32,
+}
+
 /// Everything observable about a running camera.
 #[derive(Clone, Debug, Default)]
 pub struct CameraState {
     /// The newest one that the computer has received.
     pub picture: Option<Arc<Picture>>,
+    pub depth: Option<Arc<DepthPicture>>,
 }
 
 /// A camera on a robot.
@@ -145,6 +175,9 @@ pub(crate) struct CameraMount {
     taken: u64,
     shot: Option<Shot>,
     on_the_way: VecDeque<(f64, Arc<Picture>)>,
+    pub depth_format: DepthFormat,
+    pub depth_clock: SampleClock,
+    pub depth_on_the_way: VecDeque<DepthPicture>,
 }
 
 impl CameraMount {
@@ -162,6 +195,9 @@ impl CameraMount {
             taken: 0,
             shot: None,
             on_the_way: VecDeque::new(),
+            depth_format: DepthFormat::default(),
+            depth_clock: SampleClock::default(),
+            depth_on_the_way: VecDeque::new(),
         }
     }
 

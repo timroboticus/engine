@@ -78,18 +78,21 @@ pub fn circuit(format: PictureFormat, headlight: bool) -> Circuit {
     circuit
 }
 
-/// The box it sits on. `joint` decides whether it can move.
-pub fn rig(pose: Transform, joint: JointDef) -> BodyTree {
-    let abs = MaterialSpec {
+pub fn abs() -> MaterialSpec {
+    MaterialSpec {
         id: "abs".into(),
         density_kg_m3: 1000.0,
         friction: 0.5,
         restitution: 0.0,
         roughness: None,
         source: String::new(),
-    };
+    }
+}
+
+/// The box it sits on. `joint` decides whether it can move.
+pub fn rig(pose: Transform, joint: JointDef) -> BodyTree {
     let mut body = BodyDef::new("rig", joint).at(pose);
     body.geoms
-        .push(GeomDef::solid("box", Shape::Box(Vec3::splat(0.1)), abs));
+        .push(GeomDef::solid("box", Shape::Box(Vec3::splat(0.1)), abs()));
     BodyTree(body)
 }

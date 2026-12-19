@@ -20,6 +20,11 @@ pub struct JointControl {
     pub stiffness_nm_per_rad: f32,
     pub damping_nm_s_per_rad: f32,
     pub torque_limit_nm: f32,
+    /// The limit instead while the computer asks for it.
+    pub peak_torque_nm: f32,
+    /// Which number of the computer's command asks for the peak, by being above 0. Joints may
+    /// share it.
+    pub peak_channel: Option<usize>,
     /// Which number of the computer's command is this joint's angle.
     pub channel: usize,
 }
@@ -155,9 +160,18 @@ impl Circuit {
                 self.state.joints.remove(&mount.drive);
             }
             let command = self.state.computers.get(&mount.computer);
-            let target = command
-                .and_then(|c| c.command)
-                .and_then(|(command, _)| command.get(control.channel).copied());
+            let command = command.and_then(|c| c.command).map(|(command, _)| command);
+            let asked = |channel: usize| command.and_then(|c| c.get(channel).copied());
+            let target = asked(control.channel);
+            let peak = control
+                .peak_channel
+                .and_then(asked)
+                .is_some_and(|p| p > 0.0);
+            let limit = if peak {
+                control.peak_torque_nm
+            } else {
+                control.torque_limit_nm
+            };
 
             let volts = mount
                 .supply
@@ -169,7 +183,7 @@ impl Circuit {
             if let Some(target) = target.filter(|_| on && volts > 0.0) {
                 let wanted = (control.stiffness_nm_per_rad * (target - angle)
                     - control.damping_nm_s_per_rad * speed)
-                    .clamp(-control.torque_limit_nm, control.torque_limit_nm);
+                    .clamp(-limit, limit);
                 // Amplitudes per phase: 3/2 of their product is power, and space vector
                 // modulation reaches 1/√3 of the supply.
                 let induced = params.torque_constant / 1.5 * speed * control.gear_ratio;

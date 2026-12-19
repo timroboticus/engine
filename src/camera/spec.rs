@@ -8,7 +8,7 @@ use crate::catalog::interpolate;
 /// Signal levels are fractions of the sensor's full digital range, above black.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct CameraSpec {
-    /// Pin of the ribbon cable, which must reach a computer.
+    /// Pin of its ribbon or USB cable, which must reach a computer.
     pub interface: String,
     pub focal_length_mm: f32,
     pub f_number: f32,
@@ -48,6 +48,23 @@ pub struct CameraSpec {
     /// Part of all light entering the lens that scatters over the picture.
     pub glare: f32,
     /// From the end of the exposure until a program has the picture.
+    pub delay_s: f32,
+    /// For cameras that also measure distances.
+    #[serde(default)]
+    pub depth: Option<DepthSpec>,
+}
+
+/// Depth from two imagers, which sees as far as light lets them find the same spot twice.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct DepthSpec {
+    /// Horizontal and vertical angle of view.
+    pub fov_deg: (f32, f32),
+    pub min_range_m: f32,
+    pub max_range_m: f32,
+    pub max_rate_hz: f32,
+    /// Standard deviation at 1 m, as a fraction of the distance. It grows with the distance.
+    pub noise_fraction_at_1_m: f32,
+    /// From measuring until a program has the picture.
     pub delay_s: f32,
 }
 
