@@ -135,6 +135,30 @@ balance, colour, tone curve).
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
 - Parts without electrical pins (casters) may omit `pins`.
 
+Fields of a part file. Units are in the names; `interface` lists the pins that must reach the
+microcontroller, `supply` the power pin that the rest is drawn from. Write a value that may be absent as
+the value itself or `None`.
+
+| Where | Fields |
+| --- | --- |
+| `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Motor`; `Camera` |
+| `level` | `Fixed(high_v, max_in_v, min_high_v)`: what it drives, tolerates, and reads as high; `Rail("PIN")` |
+| `power` | a list of `(pin, min_v, max_v, current_a)`: allowed supply, and what it typically draws |
+| `Passive` | none: regulators, or parts that are only a mass |
+| `Battery` | `series`, `parallel`, `cell_capacity_ah`, `cell_internal_resistance_ohm`, `cell_cutoff_v`, `max_discharge_a`, `cell_ocv_curve`: resting voltage of one cell against charge, as `[(0.0, 3.0), ..., (1.0, 4.2)]` from empty to full |
+| `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
+| `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m` |
+| `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz` |
+| `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox) |
+| `DcMotor` | `rated_v`, and at that voltage, at the output shaft: `free_speed_rpm`, `free_current_a`, `stall_torque_nm`, `stall_current_a`; `gear_ratio`, `rotor_inertia_kg_m2` (before the gearbox) |
+| `MotorDriver` | `motor_supply` (pin), `channels`: a list of `(in1, in2, pwm, out)` pins, `standby` (pin that enables it, or `None`), `continuous_current_a`, `peak_current_a` |
+| `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
+| `BallCaster` | `ball_diameter_m`, `height_m` (mounting surface to ground), `ball_material` |
+| `Computer` | `interface`, `supply`, `full_load_extra_a` (on top of its `power` entry), `gflops`, `inference_efficiency` (the part of it that a neural network reaches), `overhead_s` (per inference), `thermal` |
+| `thermal` | `resistance_k_per_w` (fan off), `heat_capacity_j_per_k`, `fan`: `(on_c, off_c, resistance_k_per_w)` or omitted, `throttle_start_c`, `throttle_full_c`, `throttled_speed` (0..1), `shutdown_c` |
+| `Lamp` | `supply`, `control` (pin, or `None` for always on), `active_low`, `lumens`, `color_temperature_k`, `beam_deg`, `radius_m`, `full_current_a` |
+| `Camera` | see `CameraSpec` and [a real one](https://github.com/timroboticus/parts/blob/main/catalog/parts/camera-module-3-wide.ron) |
+
 ### Wiring (`assembly`)
 - `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty }`. The optional `max_duty`
   says that the firmware never gives motors more PWM than this, for the warning about their voltage.
