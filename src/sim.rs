@@ -136,14 +136,18 @@ impl Physics {
         })
     }
 
-    /// Things at rest sleep: MuJoCo skips them and their contacts until something wakes them.
+    /// Whether a body is at rest and skipped until something wakes it.
+    pub fn asleep(&self, body: Entity) -> bool {
+        let Some(data) = &self.data else { return false };
+        let body = self.bodies.iter().find(|(e, _)| *e == body);
+        body.is_some_and(|&(_, id)| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
+    }
+
+    /// Contacts of sleeping things are not in MuJoCo's list, but haven't changed.
     fn forget_touches(&mut self) {
-        let Some(data) = &self.data else { return };
-        let asleep = |entity: Entity| {
-            let body = self.bodies.iter().find(|(e, _)| *e == entity);
-            body.is_some_and(|&(_, id)| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
-        };
-        self.touches.retain(|&(a, b)| asleep(a) || asleep(b));
+        let mut touches = std::mem::take(&mut self.touches);
+        touches.retain(|&(a, b)| self.asleep(a) || self.asleep(b));
+        self.touches = touches;
     }
 
     fn record_touches(&mut self) {
@@ -243,7 +247,7 @@ fn compile(world: &mut World) {
         opt.timestep = 1.0 / physics_hz;
         opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
         opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
-        // Robots never sleep, and alone they are a few percent faster without it.
+        // Robots never sleep (see `keep_awake`), and alone they are a few percent faster without it.
         if trees
             .iter()
             .any(|(e, _)| world.get::<Circuit>(*e).is_none())
@@ -276,6 +280,7 @@ fn compile(world: &mut World) {
         add_body(spec.world_body_mut(), def, &prefix(*entity), &extras);
         if let Some(circuit) = world.get::<Circuit>(*entity) {
             circuit.add_to_spec(&mut spec, &prefix(*entity));
+            keep_awake(&mut spec, def, &prefix(*entity));
         }
     }
     let model = Arc::new(
@@ -502,6 +507,18 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
     }
     for child in &def.children {
         add_body(body, child, prefix, extras);
+    }
+}
+
+/// MuJoCo only does this by itself for trees with motors. Its trees start at the first body that
+/// moves.
+fn keep_awake(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
+    if def.joint == JointDef::Fixed {
+        for child in &def.children {
+            keep_awake(spec, child, prefix);
+        }
+    } else if let Some(body) = spec.body_mut(&format!("{prefix}{}", def.name)) {
+        body.set_sleep(MjtSleepPolicy::mjSLEEP_NEVER);
     }
 }
 

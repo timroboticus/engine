@@ -297,6 +297,80 @@ fn motor_spins_and_drains_battery() {
     assert!(soc < 1.0, "battery should drain");
 }
 
+/// Brakes, and drives off after two seconds.
+struct Wait;
+
+impl Controller for Wait {
+    fn tick(&mut self, io: &mut McuIo) {
+        let go = io.time_s > 2.0;
+        io.digital_write("D1", true);
+        io.digital_write("D2", !go);
+        io.pwm_write("D3", 0.8);
+    }
+}
+
+#[test]
+fn robots_stay_awake_and_wake_what_they_drive_into() {
+    let mut app = headless_app(0);
+    app.add_plugins(ArenaPlugin::default());
+    let (net, _) = Netlist::build(&assembly(&[], &[]), &catalog());
+    let mut circuit = Circuit::new(net.unwrap(), Wait);
+    circuit.mount_motor("motor", "wheels").unwrap();
+
+    let ball = |x: f32, y: f32, z: f32, friction: f32| {
+        GeomDef::new(
+            format!("ball {x}"),
+            Shape::Sphere(0.03),
+            0.05,
+            material("ball", 1100.0, friction),
+        )
+        .at(Transform::from_xyz(x, y, z))
+    };
+    let solid = |name: &str, size: Vec3, kg: f32| {
+        GeomDef::new(name, Shape::Box(size), kg, material("pine", 500.0, 0.2))
+    };
+    let hinge = JointDef::Hinge {
+        axis: Vec3::X,
+        armature: 0.0,
+        damping: 0.0,
+        frictionloss: 0.0,
+    };
+    let mut wheels = BodyDef::new("wheels", hinge).at(Transform::from_xyz(0.0, -0.02, -0.03));
+    wheels.geoms = vec![ball(-0.06, 0.0, 0.0, 0.9), ball(0.06, 0.0, 0.0, 0.9)];
+    let mut chassis =
+        BodyDef::new("chassis", JointDef::Free).at(Transform::from_xyz(0.0, 0.05, 0.0));
+    chassis.geoms = vec![
+        solid("deck", Vec3::new(0.08, 0.02, 0.2), 0.3),
+        ball(0.0, -0.02, 0.08, 0.0),
+    ];
+    chassis.children.push(wheels);
+    let mut thing = BodyDef::new("thing", JointDef::Free).at(Transform::from_xyz(0.0, 0.05, 0.3));
+    thing.geoms = vec![solid("thing", Vec3::splat(0.1), 0.1)];
+
+    let robot = app.world_mut().spawn((BodyTree(chassis), circuit)).id();
+    let thing = app.world_mut().spawn(BodyTree(thing)).id();
+    let mut still = BodyDef::new("still", JointDef::Free).at(Transform::from_xyz(0.5, 0.05, 0.0));
+    still.geoms = vec![solid("still", Vec3::splat(0.1), 0.1)];
+    let (net, _) = Netlist::build(&assembly(&[], &[]), &catalog());
+    let circuit = Circuit::new(net.unwrap(), Wait);
+    let without_motors = app.world_mut().spawn((BodyTree(still), circuit)).id();
+    app.finish();
+    app.cleanup();
+    let mut slept = false;
+    let mut woke = false;
+    for update in 0..240 {
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        for robot in [robot, without_motors] {
+            assert!(!physics.asleep(robot), "after {update} updates");
+        }
+        slept |= physics.asleep(thing);
+        woke |= slept && !physics.asleep(thing);
+    }
+    let at = app.world().get::<Transform>(thing).unwrap().translation;
+    assert!(slept && woke && at.z > 0.32, "{slept} {woke} {at}");
+}
+
 #[test]
 fn empty_battery_runs_nothing() {
     let (speed, _) = spin(0.0);
