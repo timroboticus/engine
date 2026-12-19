@@ -268,15 +268,7 @@ fn spin(soc: f32) -> (f32, f64) {
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let rubber = material("rubber", 1100.0, 0.9);
     let mut axle = BodyDef::new("axle", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
-    let mut wheel = BodyDef::new(
-        "wheel",
-        JointDef::Hinge {
-            axis: Vec3::X,
-            armature: 0.0,
-            damping: 0.0,
-            frictionloss: 0.0,
-        },
-    );
+    let mut wheel = BodyDef::new("wheel", JointDef::hinge(Vec3::X));
     wheel
         .geoms
         .push(GeomDef::new("tire", Shape::Sphere(0.03), 0.05, rubber));

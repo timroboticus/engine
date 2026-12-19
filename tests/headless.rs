@@ -117,6 +117,56 @@ fn odd_physics_rates_are_refused() {
 }
 
 #[test]
+fn a_limb_falls_to_its_limit_and_reports_its_joint() {
+    let mut app = headless_app(0);
+    let post = GeomDef::new(
+        "post",
+        Shape::Box(Vec3::new(0.1, 0.9, 0.1)),
+        1.0,
+        concrete(),
+    );
+    let mut base = BodyDef::new("base", JointDef::Fixed).at(Transform::from_xyz(0.0, 2.0, 0.0));
+    base.geoms
+        .push(post.at(Transform::from_xyz(0.0, -0.5, 0.0)));
+    let rod = |length: f32| {
+        let shape = Shape::Box(Vec3::new(0.02, 0.02, length));
+        GeomDef::new("rod", shape, 0.1, concrete()).at(Transform::from_xyz(
+            0.0,
+            0.0,
+            -0.1 - length / 2.0,
+        ))
+    };
+    // Both stick out along −Z, so falling turns them to negative angles about X.
+    let mut upper = JointDef::hinge(Vec3::X);
+    if let JointDef::Hinge { limits_rad, .. } = &mut upper {
+        *limits_rad = Some((-0.5, 1.0));
+    }
+    let mut upper = BodyDef::new("upper", upper);
+    upper.geoms.push(rod(0.2));
+    let mut lower = BodyDef::new("lower", JointDef::hinge(Vec3::X));
+    lower.pose = Transform::from_xyz(0.0, 0.0, -0.35);
+    lower.geoms.push(rod(0.5));
+    upper.children.push(lower);
+    base.children.push(upper);
+    let robot = app.world_mut().spawn(BodyTree(base)).id();
+
+    let (mut fastest, mut hit_itself) = (0.0_f32, false);
+    for _ in 0..600 {
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        fastest = fastest.min(physics.hinge(robot, "upper").unwrap().1);
+        hit_itself |= physics.touching_itself(robot).next().is_some();
+        assert_eq!(physics.touching(robot).count(), 0);
+    }
+    let physics = app.world().resource::<Physics>();
+    let (angle, _) = physics.hinge(robot, "upper").unwrap();
+    assert!((angle + 0.5).abs() < 0.03, "rests at {angle} rad");
+    assert!(fastest < -1.0, "fell at {fastest} rad/s");
+    assert!(hit_itself, "the lower rod swings into the post");
+    assert!(physics.hinge(robot, "base").is_none());
+}
+
+#[test]
 fn runs_are_deterministic() {
     let shape = cube(0.5);
     assert_eq!(drop_box(shape.clone(), 3), drop_box(shape, 3));

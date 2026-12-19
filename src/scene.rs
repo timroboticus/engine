@@ -135,9 +135,24 @@ pub enum JointDef {
         damping: f32,
         /// Dry friction torque.
         frictionloss: f32,
+        /// Lowest and highest angle, where 0 is the pose at spawn. Turns freely if `None`.
+        limits_rad: Option<(f32, f32)>,
     },
     /// Free rotation about the body origin.
     Ball { damping: f32 },
+}
+
+impl JointDef {
+    /// A hinge that turns freely and without friction.
+    pub fn hinge(axis: Vec3) -> Self {
+        Self::Hinge {
+            axis,
+            armature: 0.0,
+            damping: 0.0,
+            frictionloss: 0.0,
+            limits_rad: None,
+        }
+    }
 }
 
 /// Scenes compile in this order. Entity ids won't do: they are recycled, so a reused world would

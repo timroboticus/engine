@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
 use mujoco_rs::prelude::*;
-use mujoco_rs::wrappers::mj_editing::MjsBody;
+use mujoco_rs::wrappers::mj_editing::{MjsBody, MjtLimited};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -97,6 +97,8 @@ pub struct Physics {
     /// Per geom: the [`BodyTree`] or [`StaticGeom`] entity it belongs to.
     geom_owner: Vec<Entity>,
     touches: BTreeSet<(Entity, Entity)>,
+    /// Bodies of the same tree that touched: (tree, body, body).
+    inner_touches: BTreeSet<(Entity, Entity, Entity)>,
     film: Film,
 }
 
@@ -110,6 +112,7 @@ impl Default for Physics {
             bodies: Vec::new(),
             geom_owner: Vec::new(),
             touches: BTreeSet::new(),
+            inner_touches: BTreeSet::new(),
             film: Film::default(),
         }
     }
@@ -137,14 +140,45 @@ impl Physics {
         })
     }
 
+    /// Pairs of a tree's own bodies that touched each other at any moment of the last update. Bodies
+    /// next to each other in the tree never do.
+    pub fn touching_itself(&self, tree: Entity) -> impl Iterator<Item = (Entity, Entity)> + '_ {
+        let own = self.inner_touches.iter().filter(move |t| t.0 == tree);
+        own.map(|&(_, a, b)| (a, b))
+    }
+
     fn record_touches(&mut self) {
         let Some(data) = &self.data else { return };
         for contact in data.contact() {
             let [a, b] = contact.geom.map(|g| self.geom_owner[g as usize]);
             if a != b {
                 self.touches.insert((a.min(b), a.max(b)));
+            } else {
+                let body = |geom: i32| {
+                    let id = data.model().geom_bodyid()[geom as usize] as usize;
+                    self.bodies.iter().find(|b| b.1 == id).map(|b| b.0)
+                };
+                let [first, second] = contact.geom.map(body);
+                if let (Some(first), Some(second)) = (first, second) {
+                    let pair = (a, first.min(second), first.max(second));
+                    self.inner_touches.insert(pair);
+                }
             }
         }
+    }
+
+    /// Angle (rad, 0 in the pose at spawn) and velocity (rad/s) of the hinge that the body named
+    /// `body` of a tree turns on. `None` before the first update, and for bodies without a hinge.
+    pub fn hinge(&self, tree: Entity, body: &str) -> Option<(f32, f32)> {
+        let (model, data) = (self.model.as_deref()?, self.data.as_ref()?);
+        let prefix = prefix(tree);
+        let joint = ModelIds { model, prefix }.joint_of(body)?;
+        if model.jnt_type()[joint] != MjtJoint::mjJNT_HINGE {
+            return None;
+        }
+        let angle = data.qpos()[model.jnt_qposadr()[joint] as usize];
+        let velocity = data.qvel()[model.jnt_dofadr()[joint] as usize];
+        Some((angle as f32, velocity as f32))
     }
 
     /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
@@ -240,6 +274,7 @@ fn compile(world: &mut World) {
         opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
         opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
     }
+    spec.compiler_mut().set_degree(false);
     let mut meshes = HashSet::new();
     for (_, geom, _) in &statics {
         add_mesh(&mut spec, &mut meshes, geom);
@@ -468,16 +503,23 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
             armature,
             damping,
             frictionloss,
+            limits_rad,
         } => {
             let (extra_armature, extra_friction) =
                 extras.get(&def.name).copied().unwrap_or_default();
-            body.add_joint()
+            let joint = body
+                .add_joint()
                 .with_name(&name)
                 .with_type(MjtJoint::mjJNT_HINGE)
                 .with_axis(vec_to_mj(*axis))
                 .with_armature((armature + extra_armature) as f64)
                 .with_damping([*damping as f64, 0.0, 0.0])
                 .with_frictionloss((frictionloss + extra_friction) as f64);
+            if let Some((low, high)) = *limits_rad {
+                joint
+                    .with_limited(MjtLimited::mjLIMITED_TRUE)
+                    .with_range([low as f64, high as f64]);
+            }
         }
         JointDef::Ball { damping } => {
             body.add_joint()
@@ -616,6 +658,7 @@ pub(crate) fn step(world: &mut World) {
     world.resource_scope(|world, mut physics: Mut<Physics>| {
         let physics = &mut *physics;
         physics.touches.clear();
+        physics.inner_touches.clear();
         let Some(dt) = physics.data.as_ref().map(|d| d.model().ffi().opt.timestep) else {
             return;
         };

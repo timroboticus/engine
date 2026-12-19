@@ -23,7 +23,9 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   (`TIMESTEP_HZ`). Circuits run inside each physics step. Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
-  trees' roots and static geoms, including the floor); set `physics_hz` before the first
+  trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
+  of one tree's own bodies that touched, `hinge(root, body_name) -> (angle, velocity)` in rad and
+  rad/s, 0 in the pose at spawn; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
@@ -37,7 +39,7 @@ What is simulated, in the Bevy frame:
 - `BodyDef { name, pose, joint, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
   (for a root: its world pose at spawn). `find(name)`, `total_mass()`.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
-  frictionloss }`, `Ball { damping }`. Contacts between a body and its parent are ignored.
+  frictionloss, limits_rad }` (`JointDef::hinge(axis)` turns freely), `Ball { damping }`. Contacts between a body and its parent are ignored.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's
