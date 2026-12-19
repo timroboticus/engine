@@ -12,7 +12,7 @@ use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
-use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
+use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
 };
@@ -184,7 +184,7 @@ impl Physics {
         }
     }
 
-    /// Angle (rad, 0 in the pose at spawn) and velocity (rad/s) of the hinge that the body named
+    /// Angle (rad, 0 in the pose in which the body is defined) and velocity (rad/s) of the hinge that the body named
     /// `body` of a tree turns on. `None` before the first update, and for bodies without a hinge.
     pub fn hinge(&self, tree: Entity, body: &str) -> Option<(f32, f32)> {
         let (model, data) = (self.model.as_deref()?, self.data.as_ref()?);
@@ -332,6 +332,13 @@ fn compile(world: &mut World) {
             .unwrap_or_else(|e| panic!("the scene does not compile in MuJoCo: {e}")),
     );
     let mut data = MjData::new(model.clone());
+    for (entity, def) in &trees {
+        let ids = ModelIds {
+            model: &model,
+            prefix: prefix(*entity),
+        };
+        bend_joints(&ids, def, &mut data);
+    }
 
     // Keep the motion of everything that was already simulated.
     let mut physics = world.resource_mut::<Physics>();
@@ -506,8 +513,8 @@ fn register_bodies(
     }
 }
 
-/// Extra armature and dry friction per hinge body name, from motors coupled to it.
-pub(crate) type JointExtras = BTreeMap<String, (f32, f32)>;
+/// Extra armature, dry friction and damping per hinge body name, from motors coupled to it.
+pub(crate) type JointExtras = BTreeMap<String, (f32, f32, f32)>;
 
 fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExtras) {
     let name = format!("{prefix}{}", def.name);
@@ -516,6 +523,12 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
         .with_name(&name)
         .with_pos(vec_to_mj(def.pose.translation))
         .with_quat(quat_to_mj(def.pose.rotation));
+    if let Some(inertial) = &def.inertial {
+        body.with_mass(f64::from(inertial.mass_kg))
+            .with_ipos(vec_to_mj(inertial.center))
+            .with_fullinertia(inertia_to_mj(inertial.inertia_kg_m2))
+            .with_explicitinertial(true);
+    }
     match &def.joint {
         JointDef::Fixed => {}
         JointDef::Free => {
@@ -529,8 +542,9 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
             damping,
             frictionloss,
             limits_rad,
+            start_rad: _,
         } => {
-            let (extra_armature, extra_friction) =
+            let (extra_armature, extra_friction, extra_damping) =
                 extras.get(&def.name).copied().unwrap_or_default();
             let joint = body
                 .add_joint()
@@ -538,7 +552,7 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
                 .with_type(MjtJoint::mjJNT_HINGE)
                 .with_axis(vec_to_mj(*axis))
                 .with_armature((armature + extra_armature) as f64)
-                .with_damping([*damping as f64, 0.0, 0.0])
+                .with_damping([(damping + extra_damping) as f64, 0.0, 0.0])
                 .with_frictionloss((frictionloss + extra_friction) as f64)
                 // MuJoCo's dry friction is a soft constraint that creeps under load. As stiff as it
                 // gets, it creeps about 9000 times slower than with the defaults.
@@ -663,6 +677,18 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
         .with_rgba([c.red, c.green, c.blue, 1.0]);
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
+    }
+}
+
+/// Puts hinges at the angle they start with.
+fn bend_joints(ids: &ModelIds, def: &BodyDef, data: &mut Data) {
+    if let JointDef::Hinge { start_rad, .. } = def.joint
+        && let Some(joint) = ids.joint_of(&def.name)
+    {
+        data.qpos_mut()[ids.model.jnt_qposadr()[joint] as usize] = f64::from(start_rad);
+    }
+    for child in &def.children {
+        bend_joints(ids, child, data);
     }
 }
 

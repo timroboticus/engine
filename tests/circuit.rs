@@ -170,6 +170,7 @@ fn assembly(extra_wires: &[(&str, &str)], skip: &[&str]) -> Assembly {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect(),
         max_duty: None,
+        can_ids: Default::default(),
     }
 }
 

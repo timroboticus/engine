@@ -15,6 +15,9 @@ pub struct Assembly {
     /// Highest PWM duty that the firmware gives motors, if it has a limit. Only used for warnings.
     #[serde(default)]
     pub max_duty: Option<f32>,
+    /// Number of each joint drive on its CAN bus, by part name.
+    #[serde(default)]
+    pub can_ids: BTreeMap<String, u8>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -87,6 +90,14 @@ pub enum InputSource {
     High,
 }
 
+/// What a joint drive is connected to, by part index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriveLink {
+    pub motor: usize,
+    pub encoder: usize,
+    pub computer: usize,
+}
+
 /// A validated assembly, resolved for simulation.
 #[derive(Clone, Debug)]
 pub struct Netlist {
@@ -103,6 +114,9 @@ pub struct Netlist {
     pub motor_channel: BTreeMap<usize, (usize, usize)>,
     /// Camera part -> computer part.
     pub camera_host: BTreeMap<usize, usize>,
+    /// USB device -> computer part, also through hubs.
+    pub usb_host: BTreeMap<usize, usize>,
+    pub drives: BTreeMap<usize, DriveLink>,
 }
 
 impl Netlist {
@@ -142,6 +156,8 @@ impl Netlist {
             driver_inputs: BTreeMap::new(),
             motor_channel: BTreeMap::new(),
             camera_host: BTreeMap::new(),
+            usb_host: BTreeMap::new(),
+            drives: BTreeMap::new(),
         };
         let mut checker = Checker::new();
         for (a, b) in &assembly.wires {
@@ -156,7 +172,7 @@ impl Netlist {
             return (None, report);
         }
         let max_duty = assembly.max_duty.unwrap_or(1.0);
-        checker.finish(&mut net, max_duty, &mut report);
+        checker.finish(&mut net, max_duty, &assembly.can_ids, &mut report);
         if report.has_errors() {
             (None, report)
         } else {
@@ -232,7 +248,12 @@ impl Netlist {
                     (hi - dropout_v).min(*output_v),
                 ))
             }
-            Pin::Signal { .. } | Pin::I2c { .. } | Pin::Motor | Pin::Camera => None,
+            Pin::Signal { .. }
+            | Pin::I2c { .. }
+            | Pin::Can
+            | Pin::Usb
+            | Pin::Motor
+            | Pin::Camera => None,
         }
     }
 
@@ -259,6 +280,7 @@ struct Checker {
     ties: Vec<(PinId, PinId)>,
     motor_links: Vec<(PinId, PinId)>,
     camera_links: Vec<(PinId, PinId)>,
+    usb_links: Vec<(PinId, PinId)>,
 }
 
 impl Checker {
@@ -269,6 +291,7 @@ impl Checker {
             ties: Vec::new(),
             motor_links: Vec::new(),
             camera_links: Vec::new(),
+            usb_links: Vec::new(),
         }
     }
 
@@ -309,12 +332,15 @@ impl Checker {
                 }
             }
             (Pin::PowerOut(_), Pin::Signal { dir: Dir::In, .. }) => self.ties.push((a, b)),
-            (Pin::Signal { .. }, Pin::Signal { .. }) | (Pin::I2c { .. }, Pin::I2c { .. }) => {
+            (Pin::Signal { .. }, Pin::Signal { .. })
+            | (Pin::I2c { .. }, Pin::I2c { .. })
+            | (Pin::Can, Pin::Can) => {
                 self.parent.entry(a.clone()).or_insert(a.clone());
                 self.parent.entry(b.clone()).or_insert(b.clone());
                 self.union(&a, &b);
             }
             (Pin::Motor, Pin::Motor) => self.motor_links.push((a, b)),
+            (Pin::Usb, Pin::Usb) => self.usb_links.push((a, b)),
             (Pin::Camera, Pin::Camera) => self.camera_links.push((a, b)),
             _ => {
                 let hint = match (&pa, &pb) {
@@ -334,7 +360,13 @@ impl Checker {
         }
     }
 
-    fn finish(&mut self, net: &mut Netlist, max_duty: f32, report: &mut Report) {
+    fn finish(
+        &mut self,
+        net: &mut Netlist,
+        max_duty: f32,
+        can_ids: &BTreeMap<String, u8>,
+        report: &mut Report,
+    ) {
         check_power(net, report);
         check_current(net, report);
 
@@ -373,6 +405,10 @@ impl Checker {
                 }
             }
         }
+        check_usb(net, &self.usb_links, report);
+        check_motors(net, &self.motor_links, max_duty, report);
+        check_drives(net, nets.values(), can_ids, report);
+
         let reach = |checker: &mut Checker, from: &PinId| -> Option<PinId> {
             let controller = net.controller?;
             let mut seen = BTreeSet::new();
@@ -405,6 +441,9 @@ impl Checker {
         let mut pwm_pins = BTreeSet::new();
         for i in 0..net.parts.len() {
             let spec = net.parts[i].1.clone();
+            if net.drives.values().any(|d| d.encoder == i) {
+                continue;
+            }
             match &spec.model {
                 Model::RangeSensor { interface, .. }
                 | Model::Computer { interface, .. }
@@ -412,6 +451,14 @@ impl Checker {
                 | Model::Encoder { interface, .. } => {
                     let mut ok = true;
                     for pin in interface {
+                        if spec.pins.get(pin) == Some(&Pin::Usb) {
+                            if !net.usb_host.contains_key(&i) {
+                                ok = false;
+                                let plug = net.label(&(i, pin.clone()));
+                                report.error(format!("{plug} is not connected to a computer"));
+                            }
+                            continue;
+                        }
                         if reach(self, &(i, pin.clone())).is_none() {
                             ok = false;
                             report.error(format!(
@@ -475,7 +522,6 @@ impl Checker {
             ));
         }
 
-        check_motors(net, &self.motor_links, max_duty, report);
         check_cameras(net, &self.camera_links, report);
     }
 }
@@ -504,6 +550,8 @@ fn kind(pin: &Pin) -> &'static str {
         Pin::PowerOut(_) => "power output",
         Pin::Signal { .. } => "signal",
         Pin::I2c { .. } => "I2C",
+        Pin::Can => "CAN",
+        Pin::Usb => "USB",
         Pin::Motor => "motor",
         Pin::Camera => "camera",
     }
@@ -732,6 +780,118 @@ fn check_tie(net: &Netlist, src: &PinId, dst: &PinId, report: &mut Report) {
     }
 }
 
+/// Finds the computer behind every USB plug.
+fn check_usb(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
+    let is_port = |id: &PinId| match &net.parts[id.0].1.model {
+        Model::Computer { .. } => true,
+        Model::UsbHub { upstream } => *upstream != id.1,
+        _ => false,
+    };
+    // Plugged-in part -> the part with the port.
+    let mut plugs: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut ports = BTreeSet::new();
+    for (a, b) in links {
+        let (plug, port) = match (is_port(a), is_port(b)) {
+            (false, true) => (a, b),
+            (true, false) => (b, a),
+            _ => {
+                let (a, b) = (net.label(a), net.label(b));
+                report.error(format!("{a} and {b} must be a USB device and a port"));
+                continue;
+            }
+        };
+        if !ports.insert(port) {
+            report.error(format!("{} takes one USB device", net.label(port)));
+        }
+        if plugs.insert(plug.0, port.0).is_some() {
+            report.error(format!("{} is plugged in twice", net.label(plug)));
+        }
+    }
+    for &device in plugs.keys() {
+        let mut at = device;
+        // No further than there are parts: hubs may be wired in a circle.
+        for _ in 0..net.parts.len() {
+            match plugs.get(&at) {
+                Some(&next) => at = next,
+                None => break,
+            }
+        }
+        if matches!(net.parts[at].1.model, Model::Computer { .. }) {
+            net.usb_host.insert(device, at);
+        }
+    }
+}
+
+/// Every joint drive needs a motor, an encoder, and a number of its own on a bus with a computer.
+fn check_drives<'a>(
+    net: &mut Netlist,
+    nets: impl Iterator<Item = &'a Vec<PinId>> + Clone,
+    can_ids: &BTreeMap<String, u8>,
+    report: &mut Report,
+) {
+    let mut used: BTreeMap<(PinId, u8), usize> = BTreeMap::new();
+    for i in 0..net.parts.len() {
+        let name = net.name(i).to_string();
+        let Model::JointDrive { bus, encoder, .. } = &net.parts[i].1.model else {
+            continue;
+        };
+        let on_same = |pin: &String| {
+            let id = (i, pin.clone());
+            nets.clone()
+                .find(|members| members.contains(&id))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let bus_members = on_same(bus);
+        let motor = net.motor_channel.iter().find(|(_, c)| c.0 == i);
+        let encoder = on_same(encoder).iter().find(|(part, pin)| {
+            let model = &net.parts[*part].1.model;
+            matches!(model, Model::Encoder { interface, .. } if interface.contains(pin))
+        });
+        let computer = bus_members.iter().find_map(|(part, pin)| {
+            let model = &net.parts[*part].1.model;
+            let adapter = matches!(model, Model::CanAdapter { can, .. } if can == pin);
+            net.usb_host.get(part).filter(|_| adapter)
+        });
+        match can_ids.get(&name) {
+            None => report.error(format!("can_ids has no number for {name}")),
+            Some(&id) => {
+                if let Some(first) = bus_members.first()
+                    && let Some(other) = used.insert((first.clone(), id), i)
+                {
+                    let other = net.name(other);
+                    report.error(format!(
+                        "{other} and {name} are both number {id} on one bus"
+                    ));
+                }
+            }
+        }
+        match (motor, encoder, computer) {
+            (Some((&motor, _)), Some(&(encoder, _)), Some(&computer)) => {
+                let link = DriveLink {
+                    motor,
+                    encoder,
+                    computer,
+                };
+                net.drives.insert(i, link);
+            }
+            _ => {
+                let mut missing = Vec::new();
+                missing.extend(motor.is_none().then_some("a brushless motor"));
+                missing.extend(encoder.is_none().then_some("an encoder"));
+                missing.extend(
+                    computer
+                        .is_none()
+                        .then_some("a computer, through a USB-CAN adapter on its bus"),
+                );
+                report.error(format!(
+                    "{name} isn't connected to {}",
+                    missing.join(" or ")
+                ));
+            }
+        }
+    }
+}
+
 fn check_cameras(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
     let mut used = BTreeSet::new();
     for (a, b) in links {
@@ -776,15 +936,28 @@ fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], max_duty: f32, repo
         let (driver_pin, motor_pin) = match (&net.parts[a.0].1.model, &net.parts[b.0].1.model) {
             (Model::MotorDriver { .. }, Model::DcMotor { .. }) => (a, b),
             (Model::DcMotor { .. }, Model::MotorDriver { .. }) => (b, a),
+            (Model::JointDrive { .. }, Model::BrushlessMotor { .. }) => (a, b),
+            (Model::BrushlessMotor { .. }, Model::JointDrive { .. }) => (b, a),
             _ => {
                 report.error(format!(
-                    "{} and {} must be a driver output and a motor",
+                    "{} and {} must be a driver output and a motor of the kind that it drives",
                     net.label(a),
                     net.label(b)
                 ));
                 continue;
             }
         };
+        if matches!(net.parts[driver_pin.0].1.model, Model::JointDrive { .. }) {
+            let taken = net.motor_channel.values().any(|c| c.0 == driver_pin.0);
+            let again = net.motor_channel.insert(motor_pin.0, (driver_pin.0, 0));
+            if taken || again.is_some() {
+                let (drive, motor) = (net.label(driver_pin), net.name(motor_pin.0));
+                report.error(format!(
+                    "{drive} and {motor}: a joint drive turns one motor"
+                ));
+            }
+            continue;
+        }
         let Model::MotorDriver {
             channels,
             motor_supply,
@@ -843,7 +1016,11 @@ fn check_motors(net: &mut Netlist, links: &[(PinId, PinId)], max_duty: f32, repo
         }
     }
     for (i, (name, spec)) in net.parts.iter().enumerate() {
-        if matches!(spec.model, Model::DcMotor { .. }) && !net.motor_channel.contains_key(&i) {
+        let motor = matches!(
+            spec.model,
+            Model::DcMotor { .. } | Model::BrushlessMotor { .. }
+        );
+        if motor && !net.motor_channel.contains_key(&i) {
             report.error(format!("motor {name} is not connected to a motor driver"));
         }
     }

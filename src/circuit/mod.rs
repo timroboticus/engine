@@ -1,10 +1,12 @@
 //! Runs a validated [`Netlist`] on a physical body: power flow, sensors, motors and the
 //! controller program on the microcontroller.
 
+mod joints;
 mod mcu;
 mod motors;
 mod optics;
 mod power;
+mod program;
 mod sensors;
 
 use std::collections::{BTreeMap, HashSet};
@@ -13,8 +15,10 @@ use bevy::prelude::*;
 use mujoco_rs::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
+pub use joints::{JointControl, JointReading};
 pub use mcu::{Controller, McuIo, Radio};
 pub use motors::DcMotorParams;
+pub use program::{Program, ProgramIo};
 pub use sensors::encoder_counts_per_rad;
 
 use crate::assembly::Netlist;
@@ -23,9 +27,11 @@ use crate::catalog::Model;
 use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::sim::{Data, JointExtras, ModelIds};
+use joints::JointMount;
 use motors::Drive;
 use optics::LampMount;
 use power::PowerNet;
+use program::Running;
 use sensors::{EncoderMount, SampleClock, cone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -33,6 +39,8 @@ pub struct ImuReading {
     /// Specific force in the sensor frame (reads +9.81 on Y when level and still).
     pub accel_mps2: Vec3,
     pub gyro_rad_s: Vec3,
+    /// Direction away from the ground in the sensor frame, from sensors that work it out.
+    pub up: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,6 +68,8 @@ pub struct CircuitState {
     pub imus: BTreeMap<usize, ImuReading>,
     pub encoder_counts: BTreeMap<usize, i64>,
     pub motors: BTreeMap<usize, MotorState>,
+    /// What each joint drive measures, while it is on.
+    pub joints: BTreeMap<usize, JointReading>,
     pub computers: BTreeMap<usize, ComputerState>,
     pub cameras: BTreeMap<usize, CameraState>,
     /// Brightness of the robot's lamps, 0..1.
@@ -81,6 +91,8 @@ struct SensorMount {
     clock: SampleClock,
     /// Rays of a range sensor.
     cone: Vec<Quat>,
+    /// Error of an IMU's idea of up, once drawn.
+    tilt: Option<Quat>,
 }
 
 /// Model ids of the mounts, resolved when the scene compiles.
@@ -88,9 +100,10 @@ struct SensorMount {
 struct Links {
     /// Per motor: actuator, qpos address, dof address.
     motors: Vec<Option<(usize, usize, usize)>>,
+    joints: Vec<Option<(usize, usize, usize)>>,
     range_bodies: Vec<Option<usize>>,
-    /// Per IMU: accelerometer and gyro sensor addresses.
-    imus: Vec<Option<(usize, usize)>>,
+    /// Per IMU: accelerometer and gyro sensor addresses, and its body.
+    imus: Vec<Option<(usize, usize, usize)>>,
     own_bodies: HashSet<usize>,
 }
 
@@ -106,6 +119,10 @@ pub struct Circuit {
     range_mounts: Vec<SensorMount>,
     imu_mounts: Vec<SensorMount>,
     motors: Vec<MotorMount>,
+    joints: Vec<JointMount>,
+    program: Option<Running>,
+    /// What [`Circuit::send_command`] told the program.
+    operator: PolicyCommand,
     encoders: Vec<EncoderMount>,
     pub(crate) cameras: Vec<CameraMount>,
     lamps: Vec<LampMount>,
@@ -143,6 +160,9 @@ impl Circuit {
             range_mounts: Vec::new(),
             imu_mounts: Vec::new(),
             motors: Vec::new(),
+            joints: Vec::new(),
+            program: None,
+            operator: PolicyCommand::default(),
             encoders: Vec::new(),
             cameras: Vec::new(),
             lamps: Vec::new(),
@@ -199,6 +219,7 @@ impl Circuit {
             local,
             clock: SampleClock::default(),
             cone: cone(fov_deg),
+            tilt: None,
         });
         Ok(())
     }
@@ -211,6 +232,7 @@ impl Circuit {
             local,
             clock: SampleClock::default(),
             cone: Vec::new(),
+            tilt: None,
         });
         Ok(())
     }
@@ -224,6 +246,21 @@ impl Circuit {
             body: body.into(),
             drive: Drive::new(&self.netlist, &self.power, part),
         });
+        Ok(())
+    }
+
+    /// Couples the motor of a joint drive to the hinge joint of `body`, through gears. The rotor's
+    /// inertia and drag are added to the joint.
+    pub fn mount_joint(
+        &mut self,
+        drive: &str,
+        body: &str,
+        control: JointControl,
+    ) -> Result<(), String> {
+        let part = self.part_with(drive, |m| matches!(m, Model::JointDrive { .. }))?;
+        let mount = JointMount::new(&self.netlist, &self.power, part, body, control)
+            .ok_or_else(|| format!("`{drive}` needs a brushless motor and an encoder"))?;
+        self.joints.push(mount);
         Ok(())
     }
 
@@ -254,9 +291,10 @@ impl Circuit {
                 let p = DcMotorParams::from_model(&self.netlist.parts[m.part].1.model)?;
                 Some((
                     m.body.clone(),
-                    (p.reflected_inertia_kg_m2, p.friction_torque_nm),
+                    (p.reflected_inertia_kg_m2, p.friction_torque_nm, 0.0),
                 ))
             })
+            .chain(self.joints.iter().map(|j| (j.body.clone(), j.extras())))
             .collect()
     }
 
@@ -265,11 +303,12 @@ impl Circuit {
     }
 
     pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
-        for m in &self.motors {
+        let motors = self.motors.iter().map(|m| (m.part, &m.body));
+        for (part, body) in motors.chain(self.joints.iter().map(|j| (j.motor, &j.body))) {
             spec.add_actuator()
-                .with_name(&format!("{prefix}{}", self.name(m.part)))
+                .with_name(&format!("{prefix}{}", self.name(part)))
                 .with_trntype(MjtTrn::mjTRN_JOINT)
-                .with_target(&format!("{prefix}{}", m.body));
+                .with_target(&format!("{prefix}{body}"));
         }
         for imu in &self.imu_mounts {
             let site = format!("{prefix}{}", self.name(imu.part));
@@ -295,18 +334,23 @@ impl Circuit {
 
     pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>) {
         let model = ids.model;
+        let actuated = |part: usize, body: &str| {
+            let joint = ids.joint_of(body)?;
+            Some((
+                ids.actuator(self.name(part))?,
+                model.jnt_qposadr()[joint] as usize,
+                model.jnt_dofadr()[joint] as usize,
+            ))
+        };
         let motors: Vec<_> = self
             .motors
             .iter()
-            .map(|m| {
-                let joint = ids.joint_of(&m.body)?;
-                let actuator = ids.actuator(self.name(m.part))?;
-                Some((
-                    actuator,
-                    model.jnt_qposadr()[joint] as usize,
-                    model.jnt_dofadr()[joint] as usize,
-                ))
-            })
+            .map(|m| actuated(m.part, &m.body))
+            .collect();
+        let joints = self
+            .joints
+            .iter()
+            .map(|j| actuated(j.motor, &j.body))
             .collect();
         for (m, link) in self.motors.iter().zip(&motors) {
             if link.is_none() {
@@ -326,6 +370,7 @@ impl Circuit {
                 Some((
                     sensor_adr(format!("{site} accel"))?,
                     sensor_adr(format!("{site} gyro"))?,
+                    ids.body(&imu.body)?,
                 ))
             })
             .collect();
@@ -336,6 +381,7 @@ impl Circuit {
             .collect();
         self.links = Links {
             motors,
+            joints,
             range_bodies,
             imus,
             own_bodies,
@@ -373,7 +419,12 @@ impl Circuit {
 
     /// Asks the onboard computers for a decision: `command` reaches the firmware once the
     /// inference that computes it is done. While one is running, only the newest request waits.
+    /// With a [`Program`], `command` is what its operator wants, and the program decides.
     pub fn send_command(&mut self, command: PolicyCommand) {
+        if self.program.is_some() {
+            self.operator = command;
+            return;
+        }
         for (&i, computer) in &mut self.state.computers {
             if self.state.powered[i] {
                 computer.request(command);
@@ -406,7 +457,9 @@ impl Circuit {
     ) {
         self.sense(data, rng);
         self.control(radio.unwrap_or_default());
+        self.run_program();
         self.drive_motors(data);
+        self.drive_joints(data);
         self.drive_lamps();
     }
 

@@ -1,0 +1,226 @@
+//! A joint on a drive that a computer commands over CAN.
+
+use std::sync::{Arc, Mutex};
+
+use bevy::prelude::*;
+use engine::prelude::*;
+
+const PARTS: [&str; 7] = [
+    r#"(id: "pack", name: "6S pack", manufacturer: "test", datasheet: "-", mass_kg: 0.5,
+    size_m: (0.1, 0.04, 0.04), material: "abs", pins: { "+": PowerOut(Battery) },
+    model: Battery(series: 6, parallel: 1, cell_capacity_ah: 4.0, cell_internal_resistance_ohm: 0.001,
+        cell_cutoff_v: 3.0, max_discharge_a: 100.0,
+        cell_ocv_curve: [(0.0, 3.0), (0.5, 3.7), (1.0, 4.2)]))"#,
+    r#"(id: "pc", name: "computer", manufacturer: "test", datasheet: "-", mass_kg: 0.3,
+    size_m: (0.1, 0.04, 0.1), material: "abs",
+    pins: { "IN": PowerIn, "USB1": Usb, "USB2": Usb },
+    power: [(pin: "IN", min_v: 10.0, max_v: 30.0, current_a: 0.5)],
+    model: Computer(interface: [], supply: "IN", full_load_extra_a: 0.5, gflops: 40.0,
+        inference_efficiency: 0.25, overhead_s: 0.0005,
+        thermal: (resistance_k_per_w: 2.0, heat_capacity_j_per_k: 200.0, throttle_start_c: 90.0,
+            throttle_full_c: 100.0, throttled_speed: 0.5, shutdown_c: 110.0)))"#,
+    r#"(id: "can", name: "USB-CAN", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.05, 0.01, 0.02), material: "abs", pins: { "USB": Usb, "CAN": Can },
+    model: CanAdapter(usb: "USB", can: "CAN"))"#,
+    r#"(id: "drive", name: "drive", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.04, 0.01, 0.03), material: "abs",
+    pins: { "VIN": PowerIn, "M": Motor, "CAN": Can,
+        "3V3": PowerOut(Regulated(from: "VIN", output_v: 3.3, dropout_v: 1.0, max_current_a: 0.1,
+            quiescent_a: 0.0, efficiency: None)),
+        "I2C": I2c(address: None, level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.0)) },
+    power: [(pin: "VIN", min_v: 8.0, max_v: 26.0, current_a: 0.02)],
+    model: JointDrive(motor_supply: "VIN", motor: "M", bus: "CAN", encoder: "I2C",
+        peak_current_a: 40.0))"#,
+    r#"(id: "motor", name: "motor", manufacturer: "test", datasheet: "-", mass_kg: 0.2,
+    size_m: (0.07, 0.03, 0.07), material: "steel", pins: { "M": Motor },
+    model: BrushlessMotor(torque_constant_nm_per_a: 0.09, kv_rpm_per_v: 150.0,
+        phase_resistance_ohm: 0.05, no_load: (20.0, 0.6), rotor_inertia_kg_m2: 5e-5))"#,
+    r#"(id: "encoder", name: "encoder", manufacturer: "test", datasheet: "-", mass_kg: 0.002,
+    size_m: (0.02, 0.003, 0.02), material: "abs",
+    pins: { "VCC": PowerIn,
+        "I2C": I2c(address: Some(0x36), level: Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.0)) },
+    power: [(pin: "VCC", min_v: 3.0, max_v: 3.6, current_a: 0.006)],
+    model: Encoder(interface: ["I2C"], counts_per_motor_rev: 4096.0))"#,
+    r#"(id: "imu", name: "USB IMU", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+    size_m: (0.02, 0.01, 0.02), material: "abs", pins: { "USB": Usb },
+    model: Imu(interface: ["USB"], rate_hz: 200.0, accel_range_g: 16.0, gyro_range_dps: 2000.0,
+        accel_noise_g_per_sqrt_hz: 0.0, gyro_noise_dps_per_sqrt_hz: 0.0, tilt_error_deg: Some(0.0)))"#,
+];
+
+const WIRES: [(&str, &str); 8] = [
+    ("pack.+", "pc.IN"),
+    ("pack.+", "drive.VIN"),
+    ("pc.USB1", "can.USB"),
+    ("imu.USB", "pc.USB2"),
+    ("can.CAN", "drive.CAN"),
+    ("drive.M", "motor.M"),
+    ("drive.3V3", "encoder.VCC"),
+    ("drive.I2C", "encoder.I2C"),
+];
+
+fn build(wires: &[(&str, &str)], names: &[&str]) -> (Option<Netlist>, String) {
+    let mut catalog = PartCatalog::default();
+    for text in PARTS {
+        catalog.add_part_ron("part", text).unwrap();
+    }
+    let part = |name: &&str| PartInstance {
+        name: name.to_string(),
+        part: name.trim_end_matches('2').into(),
+    };
+    let assembly = Assembly {
+        parts: names.iter().map(part).collect(),
+        wires: wires.iter().map(|w| (w.0.into(), w.1.into())).collect(),
+        can_ids: [("drive".into(), 1), ("drive2".into(), 1)].into(),
+        ..Default::default()
+    };
+    let (net, report) = Netlist::build(&assembly, &catalog);
+    (net, report.to_string())
+}
+
+const NAMES: [&str; 7] = ["pack", "pc", "can", "drive", "motor", "encoder", "imu"];
+
+type Seen = Arc<Mutex<Vec<(f32, Option<Vec3>)>>>;
+
+/// Tells the joint to go to `target` and remembers what it saw.
+struct Hold {
+    target: f32,
+    seen: Seen,
+}
+
+impl Program for Hold {
+    fn rate_hz(&self) -> f32 {
+        25.0
+    }
+
+    fn tick(&mut self, io: &ProgramIo) -> PolicyCommand {
+        let up = io.imu("imu").and_then(|i| i.up);
+        self.seen.lock().unwrap().push((io.time_s, up));
+        let mut command = PolicyCommand::default();
+        command[3] = self.target;
+        command
+    }
+}
+
+/// An arm of 1 kg at 0.1 m, level at 0 and starting at 0.2 rad, for `seconds`.
+fn run(target: f32, torque_limit_nm: f32, seconds: usize) -> (CircuitState, Netlist, Seen) {
+    let (net, report) = build(&WIRES, &NAMES);
+    let net = net.unwrap_or_else(|| panic!("{report}"));
+    let up = Transform::from_xyz(0.0, 1.0, 0.0);
+    let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
+    let mut joint = JointDef::hinge(Vec3::X);
+    if let JointDef::Hinge { start_rad, .. } = &mut joint {
+        *start_rad = 0.2;
+    }
+    let mut arm = BodyDef::new("arm", joint);
+    arm.inertial = Some(Inertial {
+        mass_kg: 1.0,
+        center: Vec3::new(0.0, 0.0, -0.1),
+        inertia_kg_m2: Mat3::from_diagonal(Vec3::splat(1e-3)),
+    });
+    let steel = MaterialSpec {
+        id: "steel".into(),
+        density_kg_m3: 7800.0,
+        friction: 0.5,
+        restitution: 0.0,
+        roughness: None,
+        source: String::new(),
+    };
+    // Its weight doesn't count, since the arm's is given.
+    arm.geoms
+        .push(GeomDef::new("arm", Shape::Sphere(0.02), 9.0, steel));
+    base.children.push(arm);
+
+    let seen = Seen::default();
+    let mut circuit = Circuit::new(net.clone(), ());
+    let control = JointControl {
+        gear_ratio: 15.0,
+        gear_efficiency: 0.9,
+        stiffness_nm_per_rad: 20.0,
+        damping_nm_s_per_rad: if target > 100.0 { 0.0 } else { 2.0 },
+        torque_limit_nm,
+        channel: 3,
+    };
+    circuit.mount_joint("drive", "arm", control).unwrap();
+    let on_its_side = Transform::from_rotation(Quat::from_rotation_z(0.5));
+    circuit.mount("imu", "base", on_its_side).unwrap();
+    let program = Hold {
+        target,
+        seen: seen.clone(),
+    };
+    circuit.set_program("pc", program).unwrap();
+
+    let mut app = headless_app(0);
+    let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
+    app.finish();
+    app.cleanup();
+    for _ in 0..60 * seconds {
+        app.update();
+    }
+    let state = app.world().get::<Circuit>(robot).unwrap().state.clone();
+    (state, net, seen)
+}
+
+#[test]
+fn a_drive_holds_a_load_as_stiffly_as_set() {
+    let (state, net, seen) = run(0.0, 6.0, 3);
+    let drive = net.part("drive").unwrap().0;
+    let sag = -state.joints[&drive].angle_rad;
+    let expected = 1.0 * 9.81 * 0.1 / (20.0 * 0.9);
+    assert!((sag - expected).abs() < 0.03 * expected, "{sag} rad");
+    assert!(state.battery_current_a[&0] > 0.5, "holding costs current");
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        (74..=76).contains(&seen.len()),
+        "{} ticks in 3 s",
+        seen.len()
+    );
+    let up = seen.last().unwrap().1.expect("the IMU knows up");
+    let expected = Quat::from_rotation_z(-0.5) * Vec3::Y;
+    assert!(up.abs_diff_eq(expected, 1e-3), "{up}");
+}
+
+#[test]
+fn a_motor_runs_out_of_voltage_at_its_top_speed() {
+    let (state, net, _) = run(1e6, 100.0, 4);
+    let speed = state.motors[&net.part("motor").unwrap().0].speed_rad_s;
+    let volts = state.battery_voltage_v[&0];
+    let expected = volts / 3f32.sqrt() / (0.09 / 1.5) / 15.0;
+    assert!(
+        (speed / expected - 1.0).abs() < 0.05,
+        "{speed} of {expected}"
+    );
+}
+
+#[test]
+fn wrong_bus_wiring_is_reported() {
+    let without = |pin: &str| -> Vec<(&str, &str)> {
+        let kept = WIRES.iter().filter(|w| w.0 != pin && w.1 != pin);
+        kept.copied().collect()
+    };
+    let (net, report) = build(&without("can.USB"), &NAMES);
+    assert!(
+        net.is_none() && report.contains("drive isn't connected to a computer"),
+        "{report}"
+    );
+    let (net, report) = build(&without("imu.USB"), &NAMES);
+    assert!(
+        net.is_none() && report.contains("imu.USB is not connected"),
+        "{report}"
+    );
+
+    let mut wires = WIRES.to_vec();
+    wires.extend([
+        ("pack.+", "drive2.VIN"),
+        ("can.CAN", "drive2.CAN"),
+        ("drive2.M", "motor2.M"),
+        ("drive2.3V3", "encoder2.VCC"),
+        ("drive2.I2C", "encoder2.I2C"),
+    ]);
+    let names = [&NAMES[..], &["drive2", "motor2", "encoder2"]].concat();
+    let (net, report) = build(&wires, &names);
+    assert!(
+        net.is_none() && report.contains("both number 1"),
+        "{report}"
+    );
+}

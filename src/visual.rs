@@ -8,6 +8,7 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use crate::assembly::DriveLink;
 use crate::camera::{Picture, Preview};
 use crate::catalog::Model;
 use crate::circuit::Circuit;
@@ -521,7 +522,21 @@ fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut
     };
     let state = &circuit.state;
     let mut lines = vec![format!("t = {:.1} s", state.time_s)];
+    if !state.joints.is_empty() {
+        let drives = circuit.netlist.drives.values();
+        let motors = drives.filter_map(|d| state.motors.get(&d.motor));
+        let highest = motors.map(|m| m.torque_nm.abs()).fold(0.0, f32::max);
+        lines.push(format!(
+            "{} joints on, highest torque {highest:.1} Nm",
+            state.joints.len()
+        ));
+    }
     for (i, (name, spec)) in circuit.netlist.parts.iter().enumerate() {
+        // Dozens of them wouldn't fit: the line above is for all of them.
+        let of_joint = |(drive, d): (&usize, &DriveLink)| [*drive, d.motor, d.encoder].contains(&i);
+        if circuit.netlist.drives.iter().any(of_joint) {
+            continue;
+        }
         let power = if state.powered[i] { "on " } else { "OFF" };
         let detail = match &spec.model {
             Model::Battery { .. } => format!(

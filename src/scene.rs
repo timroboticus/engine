@@ -135,8 +135,11 @@ pub enum JointDef {
         damping: f32,
         /// Dry friction torque.
         frictionloss: f32,
-        /// Lowest and highest angle, where 0 is the pose at spawn. Turns freely if `None`.
+        /// Lowest and highest angle, where 0 is the pose in which the body is defined. Turns freely
+        /// if `None`.
         limits_rad: Option<(f32, f32)>,
+        /// Angle at spawn, counted from the pose in which the body is defined.
+        start_rad: f32,
     },
     /// Free rotation about the body origin.
     Ball { damping: f32 },
@@ -151,6 +154,7 @@ impl JointDef {
             damping: 0.0,
             frictionloss: 0.0,
             limits_rad: None,
+            start_rad: 0.0,
         }
     }
 }
@@ -167,6 +171,16 @@ impl Default for SpawnOrder {
     }
 }
 
+/// Mass properties of a body, such as from its CAD model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inertial {
+    pub mass_kg: f32,
+    /// Center of mass in the body's frame.
+    pub center: Vec3,
+    /// Symmetric, about the center of mass, along the axes of the body's frame.
+    pub inertia_kg_m2: Mat3,
+}
+
 #[derive(Clone, Debug)]
 pub struct BodyDef {
     /// Unique within its tree.
@@ -174,6 +188,8 @@ pub struct BodyDef {
     /// Relative to the parent body; for a root, the world pose at spawn.
     pub pose: Transform,
     pub joint: JointDef,
+    /// Replaces the mass of the geoms, which then only give the body its shape.
+    pub inertial: Option<Inertial>,
     pub geoms: Vec<GeomDef>,
     pub children: Vec<BodyDef>,
 }
@@ -184,6 +200,7 @@ impl BodyDef {
             name: name.into(),
             pose: Transform::IDENTITY,
             joint,
+            inertial: None,
             geoms: Vec::new(),
             children: Vec::new(),
         }
@@ -202,7 +219,8 @@ impl BodyDef {
     }
 
     pub fn total_mass(&self) -> f32 {
-        self.geoms.iter().map(|g| g.mass_kg).sum::<f32>()
+        let geoms = || self.geoms.iter().map(|g| g.mass_kg).sum::<f32>();
+        self.inertial.map_or_else(geoms, |i| i.mass_kg)
             + self.children.iter().map(BodyDef::total_mass).sum::<f32>()
     }
 }

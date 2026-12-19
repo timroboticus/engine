@@ -27,7 +27,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
   of one tree's own bodies that touched, `hinge(root, body_name) -> (angle, velocity)` in rad and
-  rad/s, 0 in the pose at spawn; set `physics_hz` before the first
+  rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
@@ -38,20 +38,21 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 
 ### Scene (`scene`)
 What is simulated, in the Bevy frame:
-- `BodyDef { name, pose, joint, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
-  (for a root: its world pose at spawn). `find(name)`, `total_mass()`.
+- `BodyDef { name, pose, joint, inertial, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
+  (for a root: its world pose at spawn). `find(name)`, `total_mass()`. `inertial: Some(Inertial { mass_kg,
+  center, inertia_kg_m2 })` gives its mass properties, such as from CAD, instead of those of its geoms.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
-  frictionloss, limits_rad }` (`JointDef::hinge(axis)` turns freely; loads below
-  `frictionloss` are held), `Ball { damping }`. Contacts between a body and its parent are ignored.
+  frictionloss, limits_rad, start_rad }` (`JointDef::hinge(axis)` turns freely; loads below
+  `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`. Contacts between a body and its parent are ignored.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's
-  mass and inertia come from its geoms.
+  mass and inertia come from its geoms, unless it has an `inertial`.
 - `BodyTree(BodyDef)`: spawn it to simulate the tree. The entity is the root body; on compile it
   gets `TreeBodies` (body name → entity). Every body entity has a `SimBody { tree, name }`, a
   `Transform` that follows the simulation, and children showing its geoms.
 - `MeshAsset::new(vertices, triangles, surfaces, hulls)`: a detailed object. Cameras and the viewer see
-  its triangles; collisions and distance sensors use `hulls`, the corners of convex pieces. Each
+  its triangles; collisions and distance sensors use `hulls`, the corners of convex pieces; without any, it is only for looks. Each
   `Surface { color, texture, roughness }` may have a `Texture` (1024×1024 RGBA; holes where alpha is
   below one half). Make one per kind of object and share it between worlds: the physics, the
   cameras and the viewer then keep one copy. No glass or metal.
@@ -125,10 +126,10 @@ balance, colour, tone curve).
 - `PartSpec` (one RON file per part): id, name, manufacturer, `datasheet`, `notes`, `mass_kg`,
   `size_m`, `material`, `pins`, `power` requirements and a behaviour `model`.
 - `Pin`: `PowerIn`, `PowerOut(Battery | Regulated{..})`, `Signal{dir, level, pwm}`,
-  `I2c{address, level}`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
+  `I2c{address, level}`, `Can`, `Usb`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `LevelShifter`, `BallCaster`, `Computer`,
+  `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution, roughness }`. `roughness` makes a surface
@@ -137,22 +138,26 @@ balance, colour, tone curve).
 - Parts without electrical pins (casters) may omit `pins`.
 
 Fields of a part file. Units are in the names; `interface` lists the pins that must reach the
-microcontroller, `supply` the power pin that the rest is drawn from. Write a value that may be absent as
+microcontroller, or for a `Usb` pin a computer, `supply` the power pin that the rest is drawn from. Write a value that may be absent as
 the value itself or `None`.
 
 | Where | Fields |
 | --- | --- |
-| `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Motor`; `Camera` |
+| `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Can`; `Usb`, on both ends; `Motor`; `Camera` |
 | `level` | `Fixed(high_v, max_in_v, min_high_v)`: what it drives, tolerates, and reads as high; `Rail("PIN")` |
 | `power` | a list of `(pin, min_v, max_v, current_a)`: allowed supply, and what it typically draws |
 | `Passive` | none: regulators, or parts that are only a mass |
 | `Battery` | `series`, `parallel`, `cell_capacity_ah`, `cell_internal_resistance_ohm`, `cell_cutoff_v`, `max_discharge_a`, `cell_ocv_curve`: resting voltage of one cell against charge, as `[(0.0, 3.0), ..., (1.0, 4.2)]` from empty to full |
 | `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
 | `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m` |
-| `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz` |
+| `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz`, `tilt_error_deg` (typical error of the tilt that it works out itself; omitted if it only measures) |
 | `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox) |
 | `DcMotor` | `rated_v`, and at that voltage, at the output shaft: `free_speed_rpm`, `free_current_a`, `stall_torque_nm`, `stall_current_a`; `gear_ratio`, `rotor_inertia_kg_m2` (before the gearbox) |
 | `MotorDriver` | `motor_supply` (pin), `channels`: a list of `(in1, in2, pwm, out)` pins, `standby` (pin that enables it, or `None`), `continuous_current_a`, `peak_current_a` |
+| `BrushlessMotor` | three phases, without gears: `torque_constant_nm_per_a` (amplitude of the phase current), `kv_rpm_per_v`, `phase_resistance_ohm`, `no_load`: `(volts, amperes)` of the supply when it spins freely, `rotor_inertia_kg_m2` |
+| `JointDrive` | `motor_supply`, `motor`, `bus` and `encoder` (pins), `peak_current_a` (amplitude of the phase current) |
+| `CanAdapter` | `usb`, `can` (pins) |
+| `UsbHub` | `upstream`: the pin of its plug; its other `Usb` pins are ports |
 | `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
 | `BallCaster` | `ball_diameter_m`, `height_m` (mounting surface to ground), `ball_material` |
 | `Computer` | `interface`, `supply`, `full_load_extra_a` (on top of its `power` entry), `gflops`, `inference_efficiency` (the part of it that a neural network reaches), `overhead_s` (per inference), `thermal` |
@@ -161,19 +166,23 @@ the value itself or `None`.
 | `Camera` | see `CameraSpec` and [a real one](https://github.com/timroboticus/parts/blob/main/catalog/parts/camera-module-3-wide.ron) |
 
 ### Wiring (`assembly`)
-- `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty }`. The optional `max_duty`
+- `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty, can_ids }`. The optional `max_duty`
   says that the firmware never gives motors more PWM than this, for the warning about their voltage.
+  `can_ids` numbers the joint drives on their bus, by part name.
 - `Netlist::build(&assembly, &catalog) -> (Option<Netlist>, Report)`: validates like an engineer
   would. Errors (no netlist): unpowered parts, voltages out of range, 5 V signals into 3.3 V pins,
   output conflicts, I2C address clashes, devices not reachable from the microcontroller, driver
   inputs not driven or driven by an input-only pin, PWM on non-PWM pins or too many PWM channels, motors without a driver,
-  cameras without a computer.
+  cameras without a computer, joint drives without a motor, an encoder or a CAN bus that reaches a
+  computer, or with the number of another on their bus, USB plugs without a port. A robot without a
+  microcontroller is fine if nothing needs one.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
 - `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,
   `controller` (index of the microcontroller), `driver_inputs` ((part, pin) of every input that has to
   be driven → `InputSource::Controller(pin)` or `High` for one tied to a supply), `motor_channel`
-  (motor → (driver, index in its `channels`)). `CircuitState` uses the same indices.
+  (motor → (driver, index in its `channels`)), `drives` (joint drive → `DriveLink { motor, encoder,
+  computer }`), `usb_host` (device → computer). `CircuitState` uses the same indices.
 - `Report`/`Issue`/`IssueSeverity`; `Report` prints one line per issue.
 
 ### Circuit (`circuit`)
@@ -190,7 +199,22 @@ the value itself or `None`.
 - Every physics step: sensors sample at their rate with seeded noise, the controller ticks at the
   MCU loop rate while powered, DC motors set their joint torque from the driver's state (V =
   ±duty·Vm, back-EMF, current limit), then the power net is solved and batteries drain.
-- `Controller` trait: `tick(&mut self, io: &mut McuIo)`, optional `reset()` on power-up.
+- `Controller` trait: `tick(&mut self, io: &mut McuIo)`, optional `reset()` on power-up. `()` is one that
+  does nothing, for robots without a microcontroller.
+- `mount_joint(drive, body, JointControl { gear_ratio, gear_efficiency, stiffness_nm_per_rad,
+  damping_nm_s_per_rad, torque_limit_nm, channel })`: a brushless motor with gears on that body's hinge.
+  While powered, its drive pulls the joint to the angle in `channel` of the computer's command like a
+  spring with a damper, within the torque limit, the drive's current and the battery's voltage. The encoder
+  limits how finely it sees the angle. `CircuitState.joints[drive]: JointReading { angle_rad,
+  velocity_rad_s }`. Not modelled: backlash, time on the bus, heat of the motor, and power fed back into
+  the battery.
+- `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
+  `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
+  physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.
+  `ProgramIo`: `imu(device)`, `joint(drive)` (only what is powered and reaches that computer), `time_s` and
+  `operator`, the newest `send_command`.
+- `ImuReading { accel_mps2, gyro_rad_s, up }`: `up` points away from the ground, from sensors with a
+  `tilt_error_deg`, which is drawn once per robot.
 - `McuIo`: `range_m(device)`, `imu(device)`, `encoder_count(device)` (only if the device is wired
   to the MCU and powered), `digital_write(pin, high)`, `pwm_write(pin, duty)`, `radio(channel)`,
   `time_s`, `dt_s`.

@@ -88,15 +88,15 @@ pub(crate) struct Node {
 
 impl MeshAsset {
     /// `hulls` are the corners of convex pieces that together make up the object: what things
-    /// collide with, and what distance sensors see.
+    /// collide with, and what distance sensors see. Without any, it is only for looks.
     pub fn new(
         vertices: Vec<Vertex>,
         mut triangles: Vec<Triangle>,
         surfaces: Vec<Surface>,
         hulls: Vec<Vec<Vec3>>,
     ) -> Result<Self, String> {
-        if triangles.is_empty() || hulls.is_empty() {
-            return Err("a mesh needs triangles and at least one convex piece".into());
+        if triangles.is_empty() {
+            return Err("a mesh needs triangles".into());
         }
         if hulls.iter().any(|h| h.len() < 4) {
             return Err("a convex piece needs at least 4 corners".into());

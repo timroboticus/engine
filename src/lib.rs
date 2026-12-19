@@ -25,15 +25,17 @@ pub mod prelude {
     pub use crate::camera::{CameraPlugin, CameraSpec, CameraState, Picture, PictureFormat};
     pub use crate::catalog::{Level, MaterialSpec, Model, PartCatalog, PartSpec, Pin};
     pub use crate::circuit::{
-        AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading, McuIo,
-        MotorState, Radio, encoder_counts_per_rad,
+        AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading,
+        JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio,
+        encoder_counts_per_rad,
     };
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
     pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
     pub use crate::panels::{Mark, Panel, Panels};
     pub use crate::scene::{
-        BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies, ball_caster,
+        BodyDef, BodyTree, GeomDef, Inertial, JointDef, Shape, SimBody, StaticGeom, TreeBodies,
+        ball_caster,
     };
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, headless_app, reseed,

@@ -17,6 +17,16 @@ pub(crate) fn vec_from_mj(v: &[f64; 3]) -> Vec3 {
     Vec3::new(v[0] as f32, v[2] as f32, -v[1] as f32)
 }
 
+/// A symmetric matrix as MuJoCo lists it: the diagonal, then xy, xz and yz.
+pub(crate) fn inertia_to_mj(m: Mat3) -> [f64; 6] {
+    let c = Mat3::from_quat(to_mj_frame());
+    let m = c * m * c.transpose();
+    [
+        m.x_axis.x, m.y_axis.y, m.z_axis.z, m.y_axis.x, m.z_axis.x, m.z_axis.y,
+    ]
+    .map(f64::from)
+}
+
 /// MuJoCo quaternions are (w, x, y, z).
 pub(crate) fn quat_to_mj(q: Quat) -> [f64; 4] {
     let c = to_mj_frame();

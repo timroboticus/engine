@@ -120,12 +120,13 @@ impl Circuit {
                 gyro_range_dps,
                 accel_noise_g_per_sqrt_hz,
                 gyro_noise_dps_per_sqrt_hz,
+                tilt_error_deg,
                 ..
             } = self.netlist.parts[part].1.model
             else {
                 continue;
             };
-            let Some(Some((accel_adr, gyro_adr))) = self.links.imus.get(k).copied() else {
+            let Some(Some((accel_adr, gyro_adr, body))) = self.links.imus.get(k).copied() else {
                 continue;
             };
             if !self.imu_mounts[k].clock.due(now, rate_hz) || !self.state.powered[part] {
@@ -154,11 +155,22 @@ impl Circuit {
             let gyro = (read(gyro_adr)
                 + noise() * gyro_noise_dps_per_sqrt_hz.to_radians() * bandwidth)
                 .clamp(Vec3::splat(-gyro_limit), Vec3::splat(gyro_limit));
+            let up = tilt_error_deg.map(|error| {
+                let mount = &mut self.imu_mounts[k];
+                // Around the two axes that tilt it, which together make the error.
+                let angle = error.to_radians() / 2f32.sqrt();
+                let error = *mount
+                    .tilt
+                    .get_or_insert_with(|| Quat::from_scaled_axis(noise() * angle));
+                let pose = Self::body_pose(data, body).rotation * mount.local.rotation;
+                error * (pose.inverse() * Vec3::Y)
+            });
             self.state.imus.insert(
                 part,
                 ImuReading {
                     accel_mps2: accel,
                     gyro_rad_s: gyro,
+                    up,
                 },
             );
         }

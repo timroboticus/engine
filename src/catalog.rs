@@ -60,6 +60,10 @@ pub enum Pin {
         address: Option<u8>,
         level: Level,
     },
+    /// A CAN bus connection (CAN-H + CAN-L as one pin).
+    Can,
+    /// A USB port, on a computer, or the plug of a device.
+    Usb,
     /// Motor terminals (on a motor) or a motor output channel (on a driver).
     Motor,
     /// The data lanes of a camera ribbon cable, on a camera or a computer.
@@ -149,6 +153,9 @@ pub enum Model {
         gyro_range_dps: f32,
         accel_noise_g_per_sqrt_hz: f32,
         gyro_noise_dps_per_sqrt_hz: f32,
+        /// Typical error of the tilt that it works out by itself. `None` if it only measures.
+        #[serde(default)]
+        tilt_error_deg: Option<f32>,
     },
     /// Quadrature encoder on a motor shaft.
     Encoder {
@@ -174,6 +181,34 @@ pub enum Model {
         standby: Option<String>,
         continuous_current_a: f32,
         peak_current_a: f32,
+    },
+    /// A bare three-phase motor. Any gearbox is part of how it is mounted.
+    BrushlessMotor {
+        /// Per ampere of q-axis current (amplitude of the phase current).
+        torque_constant_nm_per_a: f32,
+        kv_rpm_per_v: f32,
+        phase_resistance_ohm: f32,
+        /// Volts of a supply, and the amperes it delivers to the motor spinning freely.
+        no_load: (f32, f32),
+        rotor_inertia_kg_m2: f32,
+    },
+    /// A controller that keeps the joint of a brushless motor at an angle, as told over CAN.
+    JointDrive {
+        motor_supply: String,
+        motor: String,
+        bus: String,
+        /// Port for the encoder on the motor's shaft.
+        encoder: String,
+        peak_current_a: f32,
+    },
+    /// Puts a computer on a CAN bus.
+    CanAdapter {
+        usb: String,
+        can: String,
+    },
+    /// Gives a computer more USB ports.
+    UsbHub {
+        upstream: String,
     },
     /// An onboard computer running a trained model. Its idle current is the `power` entry of
     /// `supply`.

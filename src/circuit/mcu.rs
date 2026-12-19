@@ -17,6 +17,11 @@ pub trait Controller: Send + Sync + 'static {
     fn reset(&mut self) {}
 }
 
+/// No firmware, for robots without a microcontroller.
+impl Controller for () {
+    fn tick(&mut self, _: &mut McuIo) {}
+}
+
 /// Host input received by the microcontroller, like channels from an RC receiver.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Radio {
