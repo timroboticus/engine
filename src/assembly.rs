@@ -98,6 +98,8 @@ pub struct Netlist {
     pub driver_inputs: BTreeMap<PinId, InputSource>,
     /// Motor part -> (driver part, channel index).
     pub motor_channel: BTreeMap<usize, (usize, usize)>,
+    /// Camera part -> computer part.
+    pub camera_host: BTreeMap<usize, usize>,
 }
 
 impl Netlist {
@@ -136,6 +138,7 @@ impl Netlist {
             readable: BTreeSet::new(),
             driver_inputs: BTreeMap::new(),
             motor_channel: BTreeMap::new(),
+            camera_host: BTreeMap::new(),
         };
         let mut checker = Checker::new();
         for (a, b) in &assembly.wires {
@@ -225,7 +228,7 @@ impl Netlist {
                     (hi - dropout_v).min(*output_v),
                 ))
             }
-            Pin::Signal { .. } | Pin::I2c { .. } | Pin::Motor => None,
+            Pin::Signal { .. } | Pin::I2c { .. } | Pin::Motor | Pin::Camera => None,
         }
     }
 
@@ -251,6 +254,7 @@ struct Checker {
     parent: BTreeMap<PinId, PinId>,
     ties: Vec<(PinId, PinId)>,
     motor_links: Vec<(PinId, PinId)>,
+    camera_links: Vec<(PinId, PinId)>,
 }
 
 impl Checker {
@@ -260,6 +264,7 @@ impl Checker {
             parent: BTreeMap::new(),
             ties: Vec::new(),
             motor_links: Vec::new(),
+            camera_links: Vec::new(),
         }
     }
 
@@ -306,6 +311,7 @@ impl Checker {
                 self.union(&a, &b);
             }
             (Pin::Motor, Pin::Motor) => self.motor_links.push((a, b)),
+            (Pin::Camera, Pin::Camera) => self.camera_links.push((a, b)),
             _ => report.error(format!(
                 "can't wire {} ({}) to {} ({})",
                 net.label(&a),
@@ -407,53 +413,36 @@ impl Checker {
                         net.readable.insert(i);
                     }
                 }
-                Model::MotorDriver {
-                    channels, standby, ..
-                } => {
-                    let mut inputs: Vec<(String, bool)> = channels
-                        .iter()
-                        .flat_map(|c| {
-                            [
-                                (c.in1.clone(), false),
-                                (c.in2.clone(), false),
-                                (c.pwm.clone(), true),
-                            ]
-                        })
-                        .collect();
-                    if let Some(s) = standby {
-                        inputs.push((s.clone(), false));
-                    }
-                    for (pin, needs_pwm) in inputs {
-                        let id = (i, pin);
-                        if tied.contains_key(&id) {
-                            net.driver_inputs.insert(id, InputSource::High);
-                            continue;
-                        }
-                        match reach(self, &id) {
-                            Some(mcu_pin) => {
-                                if needs_pwm {
-                                    let capable =
-                                        matches!(net.pin(&mcu_pin), Pin::Signal { pwm: true, .. });
-                                    if !capable {
-                                        report.error(format!(
-                                            "{} needs a PWM-capable pin, but {} isn't one",
-                                            net.label(&id),
-                                            net.label(&mcu_pin)
-                                        ));
-                                    }
-                                    pwm_pins.insert(mcu_pin.1.clone());
-                                }
-                                net.driver_inputs
-                                    .insert(id, InputSource::Controller(mcu_pin.1));
-                            }
-                            None => report.error(format!(
-                                "{} is not driven by the microcontroller or tied high",
-                                net.label(&id)
-                            )),
-                        }
-                    }
-                }
                 _ => {}
+            }
+            for (pin, needs_pwm) in control_inputs(&spec.model) {
+                let id = (i, pin);
+                if tied.contains_key(&id) {
+                    net.driver_inputs.insert(id, InputSource::High);
+                    continue;
+                }
+                match reach(self, &id) {
+                    Some(mcu_pin) => {
+                        if needs_pwm {
+                            let capable =
+                                matches!(net.pin(&mcu_pin), Pin::Signal { pwm: true, .. });
+                            if !capable {
+                                report.error(format!(
+                                    "{} needs a PWM-capable pin, but {} isn't one",
+                                    net.label(&id),
+                                    net.label(&mcu_pin)
+                                ));
+                            }
+                            pwm_pins.insert(mcu_pin.1.clone());
+                        }
+                        net.driver_inputs
+                            .insert(id, InputSource::Controller(mcu_pin.1));
+                    }
+                    None => report.error(format!(
+                        "{} is not driven by the microcontroller or tied high",
+                        net.label(&id)
+                    )),
+                }
             }
         }
         if let Some(c) = net.controller
@@ -468,6 +457,25 @@ impl Checker {
         }
 
         check_motors(net, &self.motor_links, report);
+        check_cameras(net, &self.camera_links, report);
+    }
+}
+
+/// Inputs that must be driven, and whether by PWM.
+fn control_inputs(model: &Model) -> Vec<(String, bool)> {
+    match model {
+        Model::MotorDriver {
+            channels, standby, ..
+        } => channels
+            .iter()
+            .flat_map(|c| [(&c.in1, false), (&c.in2, false), (&c.pwm, true)])
+            .chain(standby.iter().map(|s| (s, false)))
+            .map(|(pin, pwm)| (pin.clone(), pwm))
+            .collect(),
+        Model::Lamp {
+            control: Some(pin), ..
+        } => vec![(pin.clone(), true)],
+        _ => Vec::new(),
     }
 }
 
@@ -478,6 +486,7 @@ fn kind(pin: &Pin) -> &'static str {
         Pin::Signal { .. } => "signal",
         Pin::I2c { .. } => "I2C",
         Pin::Motor => "motor",
+        Pin::Camera => "camera",
     }
 }
 
@@ -589,6 +598,15 @@ fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
     {
         total += full_load_extra_a;
     }
+    if let Model::Lamp {
+        supply,
+        full_current_a,
+        ..
+    } = &spec.model
+        && supply == &input.1
+    {
+        total += full_current_a;
+    }
     if let Model::MotorDriver {
         motor_supply,
         channels,
@@ -692,6 +710,45 @@ fn check_tie(net: &Netlist, src: &PinId, dst: &PinId, report: &mut Report) {
             "{} is tied to {hi:.1} V, above the {max_in_v:.1} V it tolerates",
             net.label(dst)
         ));
+    }
+}
+
+fn check_cameras(net: &mut Netlist, links: &[(PinId, PinId)], report: &mut Report) {
+    let mut used = BTreeSet::new();
+    for (a, b) in links {
+        let (camera, port) = match (&net.parts[a.0].1.model, &net.parts[b.0].1.model) {
+            (Model::Camera(_), Model::Computer { .. }) => (a, b),
+            (Model::Computer { .. }, Model::Camera(_)) => (b, a),
+            _ => {
+                report.error(format!(
+                    "{} and {} must be a camera and a computer's camera port",
+                    net.label(a),
+                    net.label(b)
+                ));
+                continue;
+            }
+        };
+        if !used.insert(camera) || !used.insert(port) {
+            report.error(format!(
+                "a camera port takes one camera: {} and {} are connected more than once",
+                net.label(camera),
+                net.label(port)
+            ));
+        }
+        net.camera_host.insert(camera.0, port.0);
+    }
+    for (i, (name, spec)) in net.parts.iter().enumerate() {
+        if let Model::Camera(camera) = &spec.model {
+            if !net.camera_host.contains_key(&i) {
+                report.error(format!(
+                    "{name}.{} is not connected to a computer's camera port",
+                    camera.interface
+                ));
+            }
+            if let Err(problem) = camera.check() {
+                report.error(format!("camera {name} {problem}"));
+            }
+        }
     }
 }
 

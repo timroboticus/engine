@@ -8,7 +8,9 @@ use mujoco_rs::wrappers::mj_editing::MjsBody;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
+use crate::light::{Lamp, Sky};
 use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
@@ -39,6 +41,7 @@ impl Plugin for SimPlugin {
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .init_resource::<Physics>()
             .init_resource::<AmbientTemperature>()
+            .init_resource::<Sky>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
@@ -92,6 +95,7 @@ pub struct Physics {
     /// Per geom: the [`BodyTree`] or [`StaticGeom`] entity it belongs to.
     geom_owner: Vec<Entity>,
     touches: BTreeSet<(Entity, Entity)>,
+    film: Film,
 }
 
 impl Default for Physics {
@@ -104,6 +108,7 @@ impl Default for Physics {
             bodies: Vec::new(),
             geom_owner: Vec::new(),
             touches: BTreeSet::new(),
+            film: Film::default(),
         }
     }
 }
@@ -201,8 +206,10 @@ fn in_spawn_order<T: Component>(world: &mut World) -> Vec<Entity> {
 fn compile(world: &mut World) {
     let tree_entities = in_spawn_order::<BodyTree>(world);
     let static_entities = in_spawn_order::<StaticGeom>(world);
-    let current = [tree_entities.as_slice(), &static_entities].concat();
+    let lamp_entities = in_spawn_order::<Lamp>(world);
+    let current = [tree_entities.as_slice(), &static_entities, &lamp_entities].concat();
     if current == world.resource::<Physics>().compiled {
+        refresh_sky(world);
         return;
     }
     let trees: Vec<(Entity, BodyDef)> = tree_entities
@@ -294,10 +301,70 @@ fn compile(world: &mut World) {
         geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def)));
     }
     assert_eq!(geom_owner.len(), model.ffi().ngeom as usize);
+    let film = film_scene(world, &trees, &statics, &lamp_entities);
     let mut physics = world.resource_mut::<Physics>();
+    physics.film.load(film);
     physics.bodies = bodies;
     physics.geom_owner = geom_owner;
     sync_transforms(world);
+}
+
+/// What cameras see. `None` in worlds without one, which then cost nothing extra.
+fn film_scene(
+    world: &mut World,
+    trees: &[(Entity, BodyDef)],
+    statics: &[(Entity, GeomDef, Transform)],
+    lamps: &[Entity],
+) -> Option<Scene> {
+    let bodies: Vec<(Entity, String)> = trees
+        .iter()
+        .flat_map(|(tree, def)| all_names(def).into_iter().map(|name| (*tree, name)))
+        .collect();
+    let mut any = false;
+    for (tree, mut circuit) in world.query::<(Entity, &mut Circuit)>().iter_mut(world) {
+        if circuit.has_cameras() {
+            any = true;
+        }
+        circuit.link_optics(|name| {
+            bodies
+                .iter()
+                .position(|(owner, body)| *owner == tree && body == name)
+        });
+    }
+    if !any {
+        return None;
+    }
+    let fixed = statics
+        .iter()
+        .map(|(_, geom, pose)| Prim::new(geom, *pose * geom.pose))
+        .collect();
+    let lamps = lamps
+        .iter()
+        .filter_map(|&e| {
+            let pose = world.get::<Transform>(e).copied().unwrap_or_default();
+            Some((*world.get::<Lamp>(e)?, pose))
+        })
+        .collect();
+    Some(Scene::new(
+        fixed,
+        trees,
+        lamps,
+        world.resource::<Sky>().clone(),
+    ))
+}
+
+fn refresh_sky(world: &mut World) {
+    if !world.is_resource_changed::<Sky>() {
+        return;
+    }
+    let sky = world.resource::<Sky>().clone();
+    let film = &mut world.resource_mut::<Physics>().film;
+    if let Some(scene) = &film.scene
+        && scene.sky != sky
+    {
+        let changed = scene.with_sky(sky);
+        film.scene = Some(Arc::new(changed));
+    }
 }
 
 fn geom_count(def: &BodyDef) -> usize {
@@ -460,7 +527,7 @@ fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut
     }
 }
 
-fn step(world: &mut World) {
+pub(crate) fn step(world: &mut World) {
     let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
     let ambient = *world.resource::<AmbientTemperature>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
@@ -471,23 +538,62 @@ fn step(world: &mut World) {
         };
         let steps = (fixed_dt / dt).round().max(1.0) as usize;
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
-            let mut circuits = world.query::<(&mut Circuit, Option<&Radio>)>();
+            let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
             for _ in 0..steps {
                 let Some(data) = physics.data.as_mut() else {
                     return;
                 };
-                for (mut circuit, radio) in circuits.iter_mut(world) {
+                for (_, mut circuit, radio) in circuits.iter_mut(world) {
                     circuit.before_step(data, radio.copied(), &mut rng.0);
                 }
                 data.step();
-                for (mut circuit, _) in circuits.iter_mut(world) {
+                for (_, mut circuit, _) in circuits.iter_mut(world) {
                     circuit.after_step(data, ambient, dt as f32);
+                }
+                if physics.film.scene.is_some() {
+                    film(
+                        &mut physics.film,
+                        data,
+                        &physics.bodies,
+                        circuits.iter_mut(world),
+                        &mut rng.0,
+                    );
                 }
                 physics.record_touches();
             }
         });
     });
     sync_transforms(world);
+}
+
+/// Remembers how everything moves, and lets cameras take their pictures.
+fn film<'w>(
+    film: &mut Film,
+    data: &Data,
+    bodies: &[(Entity, usize)],
+    circuits: impl Iterator<Item = (Entity, Mut<'w, Circuit>, Option<&'w Radio>)>,
+    rng: &mut ChaCha8Rng,
+) {
+    let now = data.ffi().time;
+    if film.wants(now) {
+        film.record(
+            now,
+            bodies.iter().map(|&(_, id)| {
+                Pose(
+                    vec_from_mj(&data.xpos()[id]),
+                    quat_from_mj(&data.xquat()[id]),
+                )
+            }),
+        );
+    }
+    let mut circuits: Vec<_> = circuits.collect();
+    let lamps: Vec<_> = circuits
+        .iter()
+        .flat_map(|(_, circuit, _)| circuit.lit_lamps())
+        .collect();
+    for (robot, circuit, _) in &mut circuits {
+        circuit.film(now, film, *robot, &lamps, rng);
+    }
 }
 
 fn sync_transforms(world: &mut World) {

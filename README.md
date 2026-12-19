@@ -1,8 +1,8 @@
 # engine
 
 Simulation core for the robots platform: [MuJoCo](https://mujoco.org) rigid-body physics driven
-from Bevy, generated arenas, a schema for real-world parts, wiring validation, power/sensor/motor models, a microcontroller program host and
-visuals. It is generic: nothing here knows about specific robots (`framework`) or specific parts
+from Bevy, generated arenas, a schema for real-world parts, wiring validation, power/sensor/motor models, a microcontroller program host, cameras that see
+realistic light, and visuals. It is generic: nothing here knows about specific robots (`framework`) or specific parts
 (`parts`, or your own catalog).
 
 ## Public API
@@ -59,8 +59,52 @@ What is simulated, in the Bevy frame:
 - `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.
 - `ArenaLayout::spawn(&mut Commands, &config)`: spawns a layout yourself, for example to replace
   an arena (despawn the old `StaticGeom`s first).
+- `ArenaConfig::lighting`, `ArenaLayout::spawn_lit(&mut Commands, &config, Option<&Lighting>)`: light,
+  a room and varied colours, see Light.
 - `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
   inserts the layout as the `Arena` resource.
+
+### Light (`light`)
+In real units, for cameras and the viewer.
+- `Lamp { lumens, color_temperature_k, radius_m, beam_deg, flicker }`: a component; shines along its
+  entity's local −Z. `Flicker { hz, depth, phase }`.
+- `Sky` (resource): `sun_lux`, `sun_direction`, `sky_lux`, colour temperatures, and the `Window`s
+  that let daylight into a closed room. Defaults to a hazy day; `Sky::dark()` is nothing.
+- `LightingKind`: `Office`, `Home`, `Flickering`, `Dim`, `Dark`, `SunThroughWindow`, `Outdoors`;
+  `ALL`, `name()`, `from_name()`.
+- `LightingConfig { kinds, margin_m, room_height_m, mains_hz }` picks one kind per arena.
+  `Lighting::generate(seed, arena_size, obstacles, &config)` draws lamps, sky, the room around the
+  arena and colours from its own random numbers, so the layout of a seed stays the same.
+  `Lighting` is inserted as a resource when spawned. Despawn `Lamp`s too when replacing an arena.
+
+### Cameras (`camera`)
+A camera part takes pictures as a real sensor does. A ray tracer on the GPU (Vulkan, Metal or DX12; no
+ray-tracing hardware needed) follows light from lamps, sun and sky, with shadows, bounces and
+reflections. Then come the lens (angle of view, focus, dark corners, glare), the rolling shutter with
+motion blur and flicker, the sensor (noise, clipping) and the processing (automatic exposure and white
+balance, colour, tone curve).
+- `Circuit::mount_camera(name, body, local)` and `mount_lamp(name, body, local)`: both face local −Z.
+  `set_picture_format(PictureFormat { width, height, rate_hz, samples })` applies to all cameras of
+  the robot. `rate_hz` also limits the exposure time.
+- `CircuitState.cameras[part].picture`: the newest `Picture { width, height, rgb, settings, taken_s }`
+  that reached the computer. `CircuitState.lamps[part]`: brightness 0..1.
+- `Model::Lamp`: `control` pin dims it by PWM (its flicker isn't modelled), inverted with
+  `active_low`.
+- `CameraPlugin { preview }`: computes the pictures of a world after every step, and with `preview:
+  Some((width, height))` a large one for the viewer. To compute those of many worlds at
+  once: `take_shots(&mut World) -> Vec<Shot>`, one `Renderer::new()?` with
+  `render(&[Shot]) -> Vec<Photo>`, and `deliver(&mut World, photos)`. Do it at least once per picture
+  interval; a picture nobody computed is dropped. `Shot::resized` gives the same moment in another
+  size.
+- `CameraSpec`: what a part needs, from its datasheet and calibration (libcamera's tuning files).
+- The same seed gives the same pictures on the same GPU and driver, in any batch. Other GPUs may
+  round differently.
+- Light that bounces is computed once per arena (a few milliseconds) and stored every 0.25 m, for
+  static boxes. Moving bodies cast shadows from lamps and sun, but don't block or reflect stored
+  light. Of a robot's own lamp, one bounce is followed.
+- Only geoms are visible, not bare `ShapeVisual`s. Not modelled: autofocus, HDR, the colour mosaic,
+  denoising, lens ghosts, transparent things.
+- Worlds without a camera never open the GPU.
 
 ### Parts catalog (`catalog`)
 - `PartCatalog`: parts and materials by id. `load_dir(dir)` reads `dir/materials.ron` and
@@ -68,12 +112,14 @@ What is simulated, in the Bevy frame:
 - `PartSpec` (one RON file per part): id, name, manufacturer, `datasheet`, `notes`, `mass_kg`,
   `size_m`, `material`, `pins`, `power` requirements and a behaviour `model`.
 - `Pin`: `PowerIn`, `PowerOut(Battery | Regulated{..})`, `Signal{dir, level, pwm}`,
-  `I2c{address, level}`, `Motor`. `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
+  `I2c{address, level}`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `LevelShifter`, `BallCaster`, `Computer`. These are the behaviours the engine simulates; a new kind of
+  `MotorDriver`, `LevelShifter`, `BallCaster`, `Computer`,
+  `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
-- `MaterialSpec { id, density_kg_m3, friction, restitution }`. In a contact the higher of the two
+- `MaterialSpec { id, density_kg_m3, friction, restitution, roughness }`. `roughness` makes a surface
+  reflect lamps and surroundings for cameras; matte without it. In a contact the higher of the two
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
 - Parts without electrical pins (casters) may omit `pins`.
 
@@ -82,7 +128,8 @@ What is simulated, in the Bevy frame:
 - `Netlist::build(&assembly, &catalog) -> (Option<Netlist>, Report)`: validates like an engineer
   would. Errors (no netlist): unpowered parts, voltages out of range, 5 V signals into 3.3 V pins,
   output conflicts, I2C address clashes, devices not reachable from the microcontroller, driver
-  inputs not driven, PWM on non-PWM pins or too many PWM channels, motors without a driver.
+  inputs not driven, PWM on non-PWM pins or too many PWM channels, motors without a driver,
+  cameras without a computer.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
 - `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,
@@ -132,8 +179,8 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 ### Visuals (`visual`)
 - `ShapeVisual { shape: Shape, color }`: how an entity looks. Ignored when headless. Geoms
   get one automatically.
-- `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, lighting, chase camera,
-  range-sensor rays, and a HUD with the followed robot's circuit telemetry.
+- `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, the light of the scene, chase camera,
+  range-sensor rays, the followed robot's camera picture, and a HUD with the followed robot's circuit telemetry.
 - `CameraTarget`: marker; the viewer camera follows this entity. Add `ChaseCamera { distance_m,
   height_m }` next to it to change how far behind and above (default 4 m and 2.5 m).
 
@@ -151,6 +198,7 @@ bevy = { version = "0.20.1", default-features = false }
 
 ```sh
 cargo run --release --example arena -- --seed 3
+cargo run --release --example camera -- /tmp   # pictures in every kind of light
 ```
 
 ## Development

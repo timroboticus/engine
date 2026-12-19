@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::camera::CameraSpec;
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct MaterialSpec {
     pub id: String,
@@ -15,6 +17,10 @@ pub struct MaterialSpec {
     /// Kept for reference; contacts are soft (MuJoCo), so bounce is not modelled from it.
     #[serde(default)]
     pub restitution: f32,
+    /// For cameras: how blurred its reflections are, from 0.1 (polished) to 1 (dull). `None` is
+    /// fully matte. Its colour comes from the geom.
+    #[serde(default)]
+    pub roughness: Option<f32>,
     #[serde(default)]
     pub source: String,
 }
@@ -56,6 +62,8 @@ pub enum Pin {
     },
     /// Motor terminals (on a motor) or a motor output channel (on a driver).
     Motor,
+    /// The data lanes of a camera ribbon cable, on a camera or a computer.
+    Camera,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -184,13 +192,31 @@ pub enum Model {
         thermal: Thermal,
     },
     /// Passes signals between paired pins, translating levels.
-    LevelShifter { pairs: Vec<(String, String)> },
+    LevelShifter {
+        pairs: Vec<(String, String)>,
+    },
     /// A ball rolling freely in a housing (`material` is the housing's).
     BallCaster {
         ball_diameter_m: f32,
         /// Mounting surface to ground, without spacers.
         height_m: f32,
         ball_material: String,
+    },
+    Camera(Box<CameraSpec>),
+    /// A lamp on a robot, such as a headlight.
+    Lamp {
+        supply: String,
+        /// Input that switches it, and dims it by PWM. Always on without one.
+        control: Option<String>,
+        /// Lit while the input is low, also when nothing drives it.
+        #[serde(default)]
+        active_low: bool,
+        lumens: f32,
+        color_temperature_k: f32,
+        beam_deg: f32,
+        radius_m: f32,
+        /// Drawn from `supply` at full brightness, on top of its `power` entry.
+        full_current_a: f32,
     },
 }
 

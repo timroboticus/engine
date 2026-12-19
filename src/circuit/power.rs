@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::optics::full_lamp_current;
 use super::{AmbientTemperature, Circuit, CircuitState};
 use crate::assembly::{Netlist, PinId};
 use crate::catalog::{Model, PartSpec, Pin, PowerSource, interpolate};
@@ -35,6 +36,8 @@ enum Kind {
         /// Motors driven from this pin.
         motors: Vec<usize>,
         computer: bool,
+        /// Drawn by a lamp at full brightness.
+        lamp_a: f32,
     },
     Battery {
         consumers: Vec<usize>,
@@ -93,6 +96,7 @@ impl PowerNet {
                             .collect(),
                         motors: motors_on(netlist, part, name),
                         computer: matches!(&spec.model, Model::Computer { supply, .. } if supply == name),
+                        lamp_a: full_lamp_current(&spec.model, name).unwrap_or(0.0),
                     },
                     Pin::PowerOut(PowerSource::Battery) => {
                         batteries.push((part, pins.len()));
@@ -203,6 +207,7 @@ impl PowerNet {
                 regulators,
                 motors,
                 computer,
+                lamp_a,
                 ..
             } => {
                 let mut total = own_a;
@@ -228,6 +233,9 @@ impl PowerNet {
                 }
                 if *computer && let Some(computer) = state.computers.get(part) {
                     total += computer.load_current_a;
+                }
+                if *lamp_a > 0.0 {
+                    total += lamp_a * state.lamps.get(part).copied().unwrap_or(0.0);
                 }
                 for motor in motors {
                     if let Some(motor) = state.motors.get(motor) {

@@ -4,9 +4,11 @@
 
 pub mod arena;
 pub mod assembly;
+pub mod camera;
 pub mod catalog;
 pub mod circuit;
 pub mod computer;
+pub mod light;
 mod mj;
 pub mod scene;
 pub mod sim;
@@ -18,12 +20,14 @@ pub use mujoco_rs;
 pub mod prelude {
     pub use crate::arena::{Arena, ArenaConfig, ArenaLayout, ArenaPlugin, Block, Floor};
     pub use crate::assembly::{Assembly, Issue, IssueSeverity, Netlist, PartInstance, Report};
+    pub use crate::camera::{CameraPlugin, CameraSpec, CameraState, Picture, PictureFormat};
     pub use crate::catalog::{Level, MaterialSpec, Model, PartCatalog, PartSpec, Pin};
     pub use crate::circuit::{
         AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading, McuIo,
         MotorState, Radio, encoder_counts_per_rad,
     };
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Workload};
+    pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
     pub use crate::scene::{
         BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, StaticGeom, TreeBodies, ball_caster,
     };

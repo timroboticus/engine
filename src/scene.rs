@@ -177,6 +177,17 @@ pub struct SimBody {
 #[require(SpawnOrder, Transform, Visibility)]
 pub struct StaticGeom(pub GeomDef);
 
+pub(crate) fn matte(id: &str, friction: f32) -> MaterialSpec {
+    MaterialSpec {
+        id: id.into(),
+        density_kg_m3: 1000.0,
+        friction,
+        restitution: 0.0,
+        roughness: None,
+        source: String::new(),
+    }
+}
+
 /// A ball caster from a [`Model::BallCaster`] part, hanging below a mounting surface: a housing
 /// welded to the parent (raised by `spacer_m` of standoffs) and a ball free to roll in it.
 /// Put the returned body at the mounting point; its local −Y points to the ground.

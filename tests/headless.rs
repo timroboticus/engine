@@ -7,6 +7,7 @@ fn concrete() -> MaterialSpec {
         density_kg_m3: 2400.0,
         friction: 0.7,
         restitution: 0.2,
+        roughness: None,
         source: String::new(),
     }
 }

@@ -1,0 +1,319 @@
+//! Compares pictures with measurements and theory. Needs a GPU; a software one will do.
+
+use std::f32::consts::{PI, TAU};
+
+use super::control::{ZONES, settle};
+use super::scene::{Body, KEYS};
+use super::*;
+use crate::catalog::{Model, PartCatalog};
+use crate::light::{Flicker, Sky};
+use crate::scene::Shape;
+
+const DAYLIGHT: CameraSettings = CameraSettings {
+    exposure_s: 0.01,
+    gain: 1.0,
+    color_temperature_k: 6500.0,
+};
+
+fn spec() -> CameraSpec {
+    let mut catalog = PartCatalog::default();
+    catalog
+        .add_part_ron("camera", include_str!("../../tests/parts/camera.ron"))
+        .unwrap();
+    let Model::Camera(spec) = catalog.parts["camera"].model.clone() else {
+        unreachable!()
+    };
+    *spec
+}
+
+fn wall(size: Vec3, at: Vec3, albedo: f32) -> Prim {
+    Prim {
+        shape: Shape::Box(size),
+        pose: Transform::from_translation(at),
+        albedo: Vec3::splat(albedo),
+        roughness: None,
+    }
+}
+
+/// Fills the view, one meter in front of the camera.
+fn card() -> Prim {
+    wall(Vec3::new(50.0, 50.0, 0.1), Vec3::new(0.0, 0.0, -1.05), 0.18)
+}
+
+fn lamp(lumens: f32) -> Lamp {
+    Lamp {
+        lumens,
+        color_temperature_k: 6500.0,
+        radius_m: 0.05,
+        beam_deg: 120.0,
+        flicker: None,
+    }
+}
+
+fn sunny(lux: f32) -> Sky {
+    let mut sky = Sky::dark();
+    // From the side, so it lights the card at 45 degrees.
+    sky.sun_direction = Vec3::new(1.0, 0.0, 1.0).normalize();
+    sky.sun_temperature_k = 6500.0;
+    sky.sun_lux = lux * 2f32.sqrt();
+    sky
+}
+
+/// A camera at the origin that looks along −Z, on a body without geoms.
+fn shot(
+    fixed: Vec<Prim>,
+    lamps: Vec<(Lamp, Transform)>,
+    sky: Sky,
+    settings: CameraSettings,
+) -> Shot {
+    let mut scene = Scene::new(fixed, &[], lamps, sky);
+    scene.bodies.push(Body {
+        prims: Vec::new(),
+        center: Vec3::ZERO,
+        radius: 0.0,
+    });
+    let spec = spec();
+    Shot {
+        robot: Entity::PLACEHOLDER,
+        mount: 0,
+        scene: Arc::new(scene),
+        width: 32,
+        height: 18,
+        samples: 16,
+        body: 0,
+        local: Transform::IDENTITY,
+        motion: vec![[Pose(Vec3::ZERO, Quat::IDENTITY); KEYS]],
+        lamps: Vec::new(),
+        end_s: 1.0,
+        window_s: spec.readout_s + settings.exposure_s,
+        settings: Some(settings),
+        max_exposure_s: 0.05,
+        seed: 7,
+        spec: Arc::new(spec),
+    }
+}
+
+fn zones(shot: &Shot) -> Vec<Vec3> {
+    let photo = Renderer::new().unwrap().render(std::slice::from_ref(shot));
+    photo.into_iter().next().unwrap().zones
+}
+
+fn center(zones: &[Vec3]) -> Vec3 {
+    zones[ZONES.1 / 2 * ZONES.0 + ZONES.0 / 2]
+}
+
+#[test]
+fn grey_card_reads_what_the_real_sensor_read() {
+    let spec = spec();
+    let settings = CameraSettings {
+        exposure_s: spec.calibration.exposure_s,
+        gain: spec.calibration.gain,
+        ..DAYLIGHT
+    };
+    let level = center(&zones(&shot(vec![card()], vec![], sunny(810.0), settings)));
+    let ratio = level.dot(spec::LUMA) / spec.calibration.level;
+    assert!((ratio - 1.0).abs() < 0.1, "{ratio} of the measured level");
+}
+
+#[test]
+fn light_falls_off_with_the_square_of_the_distance() {
+    let at = |distance: f32| {
+        let pose = Transform::from_xyz(0.0, 0.0, distance - 1.0);
+        center(&zones(&shot(
+            vec![card()],
+            vec![(lamp(1000.0), pose)],
+            Sky::dark(),
+            DAYLIGHT,
+        )))
+        .y
+    };
+    let ratio = at(1.5) / at(3.0);
+    assert!((ratio - 4.0).abs() < 0.2, "{ratio}");
+}
+
+#[test]
+fn a_closed_room_keeps_the_light_it_should() {
+    let (side, albedo, lumens) = (4.0, 0.8, 2000.0);
+    let room = (0..6)
+        .map(|face| {
+            let mut out = Vec3::ZERO;
+            out[face / 2] = if face % 2 == 0 { 1.0 } else { -1.0 };
+            let size = Vec3::splat(side + 0.4) - out.abs() * (side + 0.2);
+            wall(size, out * (side / 2.0 + 0.1), albedo)
+        })
+        .collect();
+    // Shines at the wall behind the camera, so it sees only light that bounced.
+    let pose = Transform::from_xyz(0.0, 1.0, 0.5).looking_to(Vec3::Z, Vec3::Y);
+    let level = center(&zones(&shot(
+        room,
+        vec![(lamp(lumens), pose)],
+        Sky::dark(),
+        DAYLIGHT,
+    )))
+    .y;
+    // All walls together receive lumens / (1 − albedo); only the first part isn't spread evenly.
+    let bounced_lux = lumens * albedo / (1.0 - albedo) / (6.0 * side * side);
+    let per_luminance = (spec().sensitivity() * Vec3::ONE).y * DAYLIGHT.exposure_s;
+    let expected = bounced_lux * albedo / PI * per_luminance;
+    assert!(
+        (level / expected - 1.0).abs() < 0.15,
+        "{} of the expected light",
+        level / expected
+    );
+}
+
+#[test]
+fn noise_follows_the_calibration() {
+    for exposure_s in [0.002, 0.02] {
+        let settings = CameraSettings {
+            exposure_s,
+            gain: 4.0,
+            ..DAYLIGHT
+        };
+        let mut shot = shot(vec![card()], vec![], sunny(500.0), settings);
+        let mut spec = spec();
+        // Few sensor pixels per pixel, and no shading, to see only the noise.
+        spec.sensor_px = (64, 36);
+        spec.shading = vec![(0.0, 1.0)];
+        shot.spec = Arc::new(spec.clone());
+        let green: Vec<f32> = zones(&shot).iter().map(|z| z.y).collect();
+        let n = green.len() as f32;
+        let mean = green.iter().sum::<f32>() / n;
+        let sigma = (green.iter().map(|g| (g - mean).powi(2)).sum::<f32>() / n).sqrt();
+        // Two of the four sensor pixels are green.
+        let expected = ((spec.noise_slope.powi(2) * mean * 4.0 + (spec.read_noise * 4.0).powi(2))
+            / 2.0)
+            .sqrt();
+        assert!(
+            (sigma / expected - 1.0).abs() < 0.12,
+            "{sigma} instead of {expected}"
+        );
+    }
+}
+
+#[test]
+fn flicker_makes_bands_with_the_timing_of_the_rows() {
+    let settings = CameraSettings {
+        exposure_s: 0.002,
+        gain: 1.0,
+        ..DAYLIGHT
+    };
+    let mut flickering = lamp(5000.0);
+    flickering.flicker = Some(Flicker {
+        hz: 100.0,
+        depth: 0.8,
+        phase: 0.5,
+    });
+    let pose = Transform::from_xyz(0.0, 0.0, 1.0);
+    let column = |lamp: Lamp| {
+        let zones = zones(&shot(
+            vec![card()],
+            vec![(lamp, pose)],
+            Sky::dark(),
+            settings,
+        ));
+        (0..ZONES.1).map(move |y| zones[y * ZONES.0 + ZONES.0 / 2].y)
+    };
+    let readout_s = spec().readout_s;
+    for (y, (seen, steady)) in column(flickering).zip(column(lamp(5000.0))).enumerate() {
+        let read = 1.0 - readout_s * (1.0 - (y as f32 + 0.5) / ZONES.1 as f32);
+        let blur = (PI * 0.2).sin() / (PI * 0.2);
+        let expected = 1.0 + 0.8 * blur * (TAU * 100.0 * (read - 0.001) + 0.5).sin();
+        assert!(
+            (seen / steady - expected).abs() < 0.05,
+            "row {y}: {} instead of {expected}",
+            seen / steady
+        );
+    }
+}
+
+#[test]
+fn turning_slants_a_post() {
+    let turn = 5.0; // rad/s
+    let post = wall(Vec3::new(0.05, 4.0, 0.05), Vec3::new(0.0, 0.0, -2.0), 0.9);
+    let mut sky = sunny(2000.0);
+    sky.sun_direction = Vec3::Z;
+    let settings = CameraSettings {
+        exposure_s: 0.001,
+        ..DAYLIGHT
+    };
+    let mut shot = shot(vec![post], vec![], sky, settings);
+    (shot.width, shot.height) = (320, 180);
+    let window_s = shot.window_s;
+    shot.motion[0] = std::array::from_fn(|k| {
+        let t = window_s * (k as f32 / (KEYS - 1) as f32 - 1.0);
+        Pose(Vec3::ZERO, Quat::from_rotation_y(turn * t))
+    });
+    let picture = &Renderer::new().unwrap().render(&[shot])[0].picture;
+    let post_at = |row: usize| {
+        let row = &picture.rgb[row * 320 * 3..(row + 1) * 320 * 3];
+        let light = |x: usize| row[3 * x + 1] as f32;
+        let sum: f32 = (0..320).map(light).sum();
+        (0..320).map(|x| x as f32 * light(x)).sum::<f32>() / sum
+    };
+    let moved = post_at(130) - post_at(50);
+    let spec = spec();
+    let pixels_per_rad = spec.focal_length_mm / spec.sensor_size_mm.0 * 320.0;
+    let expected = turn * spec.readout_s * 80.0 / 180.0 * pixels_per_rad;
+    assert!(
+        (moved - expected).abs() < 1.0,
+        "{moved} instead of {expected}"
+    );
+}
+
+#[test]
+fn exposure_adapts_smoothly() {
+    let spec = spec();
+    let scene = |brightness: f32| vec![Vec3::new(0.4, 1.0, 0.6) * brightness; ZONES.0 * ZONES.1];
+    let mut control = AutoControl::default();
+    control.start(settle(&spec, 0.05, &scene(0.5)));
+    let total = |s: CameraSettings| s.exposure_s * s.gain;
+    let before = total(control.next().unwrap());
+    let wanted = total(settle(&spec, 0.05, &scene(50.0)));
+    let mut totals = Vec::new();
+    for _ in 0..60 {
+        let used = control.next().unwrap();
+        let seen: Vec<Vec3> = scene(50.0)
+            .iter()
+            .map(|z| (*z * total(used)).min(Vec3::splat(spec.clip_level)))
+            .collect();
+        control.update(&spec, 0.05, used, &seen);
+        totals.push(total(used));
+    }
+    assert_eq!(
+        totals[1], before,
+        "a measurement needs two pictures to arrive"
+    );
+    assert!(totals[3] > 1.5 * wanted, "adapts over several pictures");
+    assert!(
+        (totals[59] / wanted - 1.0).abs() < 0.1,
+        "{totals:?}, wanted {wanted}"
+    );
+    let settled = &totals[50..];
+    assert!(
+        settled.iter().all(|t| (t / totals[59] - 1.0).abs() < 0.05),
+        "keeps changing: {settled:?}"
+    );
+}
+
+#[test]
+fn a_shot_gives_the_same_picture_in_any_batch() {
+    let make = |lumens: f32| {
+        let pose = Transform::from_xyz(0.5, 0.5, 0.0);
+        let mut shot = shot(
+            vec![card(), wall(Vec3::ONE, Vec3::new(1.0, 0.0, -1.5), 0.5)],
+            vec![(lamp(lumens), pose)],
+            Sky::dark(),
+            DAYLIGHT,
+        );
+        shot.settings = None;
+        shot
+    };
+    let (a, b) = (make(1000.0), make(50.0));
+    let mut renderer = Renderer::new().unwrap();
+    let alone = renderer.render(std::slice::from_ref(&a));
+    let batch = renderer.render(&[b, a.clone()]);
+    let elsewhere = Renderer::new().unwrap().render(&[a]);
+    assert_eq!(alone[0].picture, batch[1].picture);
+    assert_eq!(alone[0].picture, elsewhere[0].picture);
+}

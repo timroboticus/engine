@@ -3,7 +3,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::catalog::{MaterialSpec, PartCatalog};
-use crate::scene::{GeomDef, Shape, StaticGeom};
+use crate::light::{Lighting, LightingConfig};
+use crate::scene::{GeomDef, Shape, StaticGeom, matte};
 use crate::sim::SimSeed;
 
 #[derive(Clone, Debug)]
@@ -20,6 +21,9 @@ pub struct ArenaConfig {
     /// Friction of the floor, and of walls and obstacles. Defaults (0.9 and 0.5) if `None`.
     pub floor_material: Option<MaterialSpec>,
     pub obstacle_material: Option<MaterialSpec>,
+    /// Lamps, a room around the arena and varied colours, for robots with cameras. With `None`
+    /// the arena is under the open sky, in fixed colours.
+    pub lighting: Option<LightingConfig>,
 }
 
 impl Default for ArenaConfig {
@@ -34,6 +38,7 @@ impl Default for ArenaConfig {
             spawn_clearance: 2.0,
             floor_material: None,
             obstacle_material: None,
+            lighting: None,
         }
     }
 }
@@ -152,33 +157,54 @@ impl ArenaLayout {
     /// Spawns the floor, walls and obstacles as static geoms. Despawn every `StaticGeom` first
     /// to replace an arena.
     pub fn spawn(&self, commands: &mut Commands, config: &ArenaConfig) {
-        let floor = Vec3::new(self.size + 2.0, 0.2, self.size + 2.0);
+        self.spawn_lit(commands, config, None);
+    }
+
+    /// Like [`ArenaLayout::spawn`], in the colours, room and light of `lighting`.
+    pub fn spawn_lit(
+        &self,
+        commands: &mut Commands,
+        config: &ArenaConfig,
+        lighting: Option<&Lighting>,
+    ) {
+        if let Some(lighting) = lighting {
+            lighting.spawn(commands);
+        }
+        let margin = config
+            .lighting
+            .as_ref()
+            .map_or(1.0, |l| l.margin_m.max(1.0));
+        let side = self.size + 2.0 * margin;
+        let floor = Vec3::new(side, 0.2, side);
         let floor_material = config
             .floor_material
             .clone()
-            .unwrap_or_else(|| default_material("floor", 0.9));
+            .unwrap_or_else(|| matte("floor", 0.9));
         let obstacle_material = config
             .obstacle_material
             .clone()
-            .unwrap_or_else(|| default_material("obstacle", 0.5));
+            .unwrap_or_else(|| matte("obstacle", 0.5));
         commands.spawn((
             Floor,
             Name::new("floor"),
             StaticGeom(
                 GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)
-                    .colored(Color::srgb(0.35, 0.37, 0.33)),
+                    .colored(lighting.map_or(Color::srgb(0.35, 0.37, 0.33), |l| l.floor_color)),
             ),
             Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
         ));
-        let blocks = self
-            .walls
-            .iter()
-            .map(|b| ("wall", b, Color::srgb(0.55, 0.55, 0.6)))
-            .chain(
-                self.obstacles
-                    .iter()
-                    .map(|b| ("obstacle", b, Color::srgb(0.7, 0.45, 0.25))),
-            );
+        let wall_color = lighting.map_or(Color::srgb(0.55, 0.55, 0.6), |l| l.wall_color);
+        let obstacle_color = |i: usize| {
+            lighting
+                .and_then(|l| l.obstacle_colors.get(i).copied())
+                .unwrap_or(Color::srgb(0.7, 0.45, 0.25))
+        };
+        let blocks = self.walls.iter().map(|b| ("wall", b, wall_color)).chain(
+            self.obstacles
+                .iter()
+                .enumerate()
+                .map(|(i, b)| ("obstacle", b, obstacle_color(i))),
+        );
         for (name, block, color) in blocks {
             commands.spawn((
                 Name::new(name),
@@ -206,20 +232,13 @@ impl Plugin for ArenaPlugin {
             Startup,
             move |mut commands: Commands, seed: Res<SimSeed>| {
                 let layout = ArenaLayout::generate(seed.0, &config);
-                layout.spawn(&mut commands, &config);
+                let lighting = config.lighting.as_ref().map(|lighting| {
+                    Lighting::generate(seed.0, layout.size, layout.obstacles.len(), lighting)
+                });
+                layout.spawn_lit(&mut commands, &config, lighting.as_ref());
                 commands.insert_resource(Arena(layout));
             },
         );
-    }
-}
-
-fn default_material(id: &str, friction: f32) -> MaterialSpec {
-    MaterialSpec {
-        id: id.into(),
-        density_kg_m3: 1000.0,
-        friction,
-        restitution: 0.0,
-        source: String::new(),
     }
 }
 

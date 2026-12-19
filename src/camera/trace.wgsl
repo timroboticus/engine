@@ -1,0 +1,584 @@
+// Light is photometric: lux, candela and cd/m², per linear sRGB channel. Times are in seconds
+// relative to the moment the last row is read.
+
+struct Params { pictures: u32, texels: u32, rays: u32, tiles: u32 }
+struct Picture {
+  size: vec4u,        // width, height, samples, seed
+  scene: vec4u,       // first body, end of bodies, light cache, first word of output
+  lamps: vec4u,       // windows from, fixed lamps from, moving lamps from, end
+  mount_pos: vec4f,   // in the mount's body; w: index of that body (a float holds it exactly)
+  mount_rot: vec4f,
+  lens: vec4f,        // polynomial from mm on the sensor to the angle
+  optics: vec4f,      // half width and height (mm), aperture radius, focus distance (m)
+  time: vec4f,        // start of the motion keys, readout time, exposure, mean flicker's weight
+  sky: vec4f,         // cd/m²; w: 1 when windows let the daylight in
+  ground: vec4f,      // cd/m²; w: glare
+  response: mat3x3f,  // linear sRGB to sensor levels, exposure and gain included
+  noise: vec4f,       // variance per level, constant variance, sensor pixels per pixel, full level
+  balance: vec4f,     // white balance gains; w: part of the shading that is corrected
+  correction: mat3x3f,
+  shading: array<vec4f, 4>,
+  tone: array<vec4f, 16>,
+}
+struct Body { prims: vec4u, sphere: vec4f, poses: array<vec4f, 16> }  // prims.z: it moves
+struct Prim { pos: vec4f, rot: vec4f, half: vec4f, albedo: vec4f, cache: vec4u }
+struct Lamp {
+  pos: vec4f,    // w: radius
+  dir: vec4f,    // w: 0 lamp, 1 sun, 2 window
+  flux: vec4f,   // peak intensity (cd) or illuminance (lux); w: beam exponent
+  right: vec4f,  // window half width; w: body it moves with, or -1
+  up: vec4f,     // window half height
+  flicker: vec4f, // frequency (rad/s), depth, phase at time 0
+}
+struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> pictures: array<Picture>;
+@group(0) @binding(2) var<storage, read> bodies: array<Body>;
+@group(0) @binding(3) var<storage, read> prims: array<Prim>;
+@group(0) @binding(4) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(5) var<storage, read_write> cache: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> light: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> output: array<u32>;
+@group(0) @binding(8) var<storage, read> texels: array<Texel>;
+
+const PI = 3.14159265;
+const FAR = 1000.0;
+const KEYS = 8u;
+const ZX = 32u;
+const ZY = 18u;
+const PROBE = 0xffffffffu;
+const LUMINANCE = vec3f(0.2126, 0.7152, 0.0722);
+
+var<private> rng: u32;
+fn pcg(v: u32) -> u32 {
+  let s = v * 747796405u + 2891336453u;
+  let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+fn rnd() -> f32 { rng = pcg(rng); return f32(rng >> 8u) / 16777216.0; }
+fn gauss() -> f32 { return sqrt(-2.0 * log(max(rnd(), 1e-7))) * cos(2.0 * PI * rnd()); }
+
+fn rot(q: vec4f, v: vec3f) -> vec3f { let t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+fn inv(q: vec4f) -> vec4f { return vec4f(-q.xyz, q.w); }
+fn basis(n: vec3f) -> mat3x3f {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
+}
+fn cosine(n: vec3f, u: vec2f) -> vec3f {
+  let r = sqrt(u.x);
+  let a = 2.0 * PI * u.y;
+  return basis(n) * vec3f(r * cos(a), r * sin(a), sqrt(1.0 - r * r));
+}
+
+struct Pose { pos: vec3f, rot: vec4f }
+fn pose_of(b: u32, start: f32, time: f32) -> Pose {
+  let k = clamp((1.0 - time / start) * f32(KEYS - 1u), 0.0, f32(KEYS - 1u));
+  let i = min(u32(k), KEYS - 2u);
+  let f = k - f32(i);
+  let p = mix(bodies[b].poses[2u * i].xyz, bodies[b].poses[2u * i + 2u].xyz, f);
+  return Pose(p, normalize(mix(bodies[b].poses[2u * i + 1u], bodies[b].poses[2u * i + 3u], f)));
+}
+
+struct Hit { t: f32, prim: i32, n: vec3f, local: vec3f, moves: bool }
+fn hit_prim(p: Prim, o0: vec3f, d0: vec3f, h: ptr<function, Hit>) -> bool {
+  let q = inv(p.rot);
+  let o = rot(q, o0 - p.pos.xyz);
+  let d = rot(q, d0);
+  if (p.pos.w == 0.0) {  // box
+    let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
+    let a = (-p.half.xyz - o) * iv;
+    let b = (p.half.xyz - o) * iv;
+    let lo = min(a, b);
+    let hi = max(a, b);
+    let tn = max(max(lo.x, lo.y), lo.z);
+    let tf = min(min(hi.x, hi.y), hi.z);
+    if (tn > tf || tf <= 1e-4) { return false; }
+    let inside = tn <= 1e-4;
+    let t = select(tn, tf, inside);
+    if (t >= (*h).t) { return false; }
+    let m = select(lo, hi, inside);
+    let s = select(-1.0, 1.0, inside);
+    var n = vec3f(0.0);
+    if (t == m.x) { n.x = s * sign(iv.x); } else if (t == m.y) { n.y = s * sign(iv.y); } else { n.z = s * sign(iv.z); }
+    (*h).t = t; (*h).n = rot(p.rot, n); (*h).local = o + d * t;
+    return true;
+  }
+  if (p.pos.w == 1.0) {  // cylinder along y: half.x radius, half.y half length
+    let a = d.x * d.x + d.z * d.z;
+    let b = o.x * d.x + o.z * d.z;
+    let disc = b * b - a * (o.x * o.x + o.z * o.z - p.half.x * p.half.x);
+    if (disc < 0.0) { return false; }
+    var best = (*h).t;
+    var n = vec3f(0.0);
+    if (a > 1e-12) {
+      let t = (-b - sqrt(disc)) / a;
+      if (t > 1e-4 && t < best && abs(o.y + t * d.y) <= p.half.y) {
+        best = t;
+        n = vec3f(o.x + t * d.x, 0.0, o.z + t * d.z) / p.half.x;
+      }
+    }
+    if (abs(d.y) > 1e-12) {
+      let t = (-sign(d.y) * p.half.y - o.y) / d.y;
+      let x = o + d * t;
+      if (t > 1e-4 && t < best && x.x * x.x + x.z * x.z <= p.half.x * p.half.x) {
+        best = t;
+        n = vec3f(0.0, -sign(d.y), 0.0);
+      }
+    }
+    if (best >= (*h).t) { return false; }
+    (*h).t = best; (*h).n = rot(p.rot, n); (*h).local = o + d * best;
+    return true;
+  }
+  let b = dot(o, d);
+  let disc = b * b - dot(o, o) + p.half.x * p.half.x;
+  if (disc < 0.0) { return false; }
+  let t = -b - sqrt(disc);
+  if (t <= 1e-4 || t >= (*h).t) { return false; }
+  (*h).t = t; (*h).local = o + d * t; (*h).n = rot(p.rot, (o + d * t) / p.half.x);
+  return true;
+}
+
+// `range`: bodies to look at. `any`: stop at the first hit, for shadows.
+fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any: bool) -> Hit {
+  var h = Hit(tmax, -1, vec3f(0.0), vec3f(0.0), false);
+  for (var i = range.x; i < range.y; i++) {
+    let moves = bodies[i].prims.z == 1u;
+    var oo = o;
+    var dd = d;
+    var q = vec4f(0.0, 0.0, 0.0, 1.0);
+    if (moves) {
+      let pose = pose_of(i, start, time);
+      q = pose.rot;
+      oo = rot(inv(q), o - pose.pos);
+      dd = rot(inv(q), d);
+      let s = bodies[i].sphere;
+      let oc = oo - s.xyz;
+      let b = dot(oc, dd);
+      let c = dot(oc, oc) - s.w * s.w;
+      if (b * b - c < 0.0 || (c > 0.0 && b > 0.0)) { continue; }
+    }
+    for (var k = bodies[i].prims.x; k < bodies[i].prims.y; k++) {
+      if (hit_prim(prims[k], oo, dd, &h)) {
+        h.prim = i32(k);
+        h.n = rot(q, h.n);
+        h.moves = moves;
+        if (any) { return h; }
+      }
+    }
+  }
+  return h;
+}
+
+fn outside(p: Picture, d: vec3f) -> vec3f { return select(p.ground.xyz, p.sky.xyz, d.y >= 0.0); }
+
+// Mean brightness of a flickering lamp while a row is exposed, from `from` for `span` seconds.
+fn flicker(f: vec4f, from_s: f32, span: f32) -> f32 {
+  let x = 0.5 * f.x * span;
+  let blur = select(1.0, sin(x) / x, x > 1e-4);
+  return 1.0 + f.y * blur * sin(f.z + f.x * (from_s + 0.5 * span));
+}
+
+struct Moment { time: f32, from_s: f32, span: f32 }  // geometry at `time`, light over the exposure
+struct Gloss { view: vec3f, alpha: f32 }             // alpha 0: matte
+
+// Irradiance from one lamp in xyz, and what a glossy surface reflects of it toward the viewer.
+struct Lit { e: vec3f, gloss: vec3f }
+fn lamp_light(p: Picture, range: vec2u, l: Lamp, x: vec3f, n: vec3f, m: Moment, g: Gloss) -> Lit {
+  let none = Lit(vec3f(0.0), vec3f(0.0));
+  var pos = l.pos.xyz;
+  var dir = l.dir.xyz;
+  var d: vec3f;
+  var dist = FAR;
+  var e: vec3f;
+  if (l.right.w >= 0.0) {
+    let pose = pose_of(u32(l.right.w), p.time.x, m.time);
+    pos = pose.pos + rot(pose.rot, pos);
+    dir = rot(pose.rot, dir);
+  }
+  if (l.dir.w == 2.0) {
+    let y = pos + l.right.xyz * (2.0 * rnd() - 1.0) + l.up.xyz * (2.0 * rnd() - 1.0);
+    let v = y - x;
+    dist = length(v);
+    d = v / dist;
+    let area = 4.0 * length(cross(l.right.xyz, l.up.xyz));
+    e = outside(p, d) * area * abs(dot(dir, d)) / (dist * dist);
+    dist = FAR;
+  } else {
+    let r = l.pos.w * sqrt(rnd());
+    let a = 2.0 * PI * rnd();
+    let b = basis(dir);
+    let offset = b[0] * r * cos(a) + b[1] * r * sin(a);
+    if (l.dir.w == 1.0) {
+      d = normalize(offset - dir);
+      e = l.flux.xyz;
+    } else {
+      let v = pos + offset - x;
+      dist = length(v);
+      d = v / dist;
+      let cl = -dot(dir, d);
+      if (cl <= 0.0) { return none; }
+      e = l.flux.xyz * pow(cl, l.flux.w) / (dist * dist) * flicker(l.flicker, m.from_s, m.span);
+    }
+  }
+  let cs = dot(n, d);
+  if (cs <= 0.0) { return none; }
+  if (trace(range, p.time.x, x, d, dist - 1e-3, m.time, true).prim >= 0) { return none; }
+  e *= cs;
+  if (g.alpha == 0.0) { return Lit(e, vec3f(0.0)); }
+  // GGX with Smith shadowing, for a plain dielectric.
+  let h = normalize(d + g.view);
+  let nh = max(dot(n, h), 0.0);
+  let nv = max(dot(n, g.view), 1e-3);
+  let a2 = g.alpha * g.alpha;
+  let den = nh * nh * (a2 - 1.0) + 1.0;
+  let shadow = cs * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(cs * cs * (1.0 - a2) + a2);
+  return Lit(e, e * fresnel(max(dot(d, h), 0.0)) * a2 / (PI * den * den) * 0.5 / shadow);
+}
+fn fresnel(c: f32) -> f32 { return 0.04 + 0.96 * pow(1.0 - c, 5.0); }
+
+fn one_of(p: Picture, range: vec2u, lo: u32, hi: u32, x: vec3f, n: vec3f, m: Moment) -> vec3f {
+  if (hi == lo) { return vec3f(0.0); }
+  let i = lo + min(u32(rnd() * f32(hi - lo)), hi - lo - 1u);
+  return f32(hi - lo) * lamp_light(p, range, lamps[i], x, n, m, Gloss(vec3f(0.0), 0.0)).e;
+}
+
+// Light that arrives after bouncing, plus daylight. False when x lies inside something.
+// `first` picks the first direction.
+fn bounced(p: Picture, range: vec2u, x0: vec3f, n0: vec3f, first: vec2f, result: ptr<function, vec3f>) -> bool {
+  let now = Moment(0.0, 0.0, 1e6);  // so long that flicker averages out
+  var x = x0;
+  var n = n0;
+  var f = vec3f(1.0);
+  var e = vec3f(0.0);
+  for (var w = p.lamps.x; w < p.lamps.y; w++) {
+    e += lamp_light(p, range, lamps[w], x, n, now, Gloss(vec3f(0.0), 0.0)).e;
+  }
+  for (var b = 0; b < 12; b++) {
+    var u = first;
+    if (b > 0) { u = vec2f(rnd(), rnd()); }
+    let d = cosine(n, u);
+    let h = trace(range, p.time.x, x, d, FAR, 0.0, false);
+    if (h.prim < 0) {
+      if (p.sky.w == 0.0) { e += f * PI * outside(p, d); }
+      break;
+    }
+    if (dot(h.n, d) > 0.0) { if (b == 0) { return false; } break; }
+    let albedo = prims[h.prim].albedo.xyz;
+    let survive = clamp(max(albedo.x, max(albedo.y, albedo.z)), 0.05, 0.95);
+    if (b > 1) { if (rnd() > survive) { break; } f /= survive; }
+    f *= albedo;
+    x += d * h.t + h.n * 1e-4;
+    n = h.n;
+    e += f * one_of(p, range, p.lamps.x, p.lamps.z, x, n, now);
+  }
+  *result = e;
+  return true;
+}
+
+// The stored light has a grid per box face. prims.cache: first texel, then cells along x, y, z.
+fn grid(c: vec4u, axis: u32) -> vec2u {
+  return select(select(c.yz, c.yw, axis == 1u), c.zw, axis == 0u);
+}
+fn face_start(c: vec4u, face: u32) -> u32 {
+  let nx = c.z * c.w;
+  let ny = c.y * c.w;
+  let nz = c.y * c.z;
+  let axis = face / 2u;
+  let side = face & 1u;
+  if (axis == 0u) { return side * nx; }
+  if (axis == 1u) { return 2u * nx + side * ny; }
+  return 2u * (nx + ny) + side * nz;
+}
+fn stored(p: Picture, prim: Prim, local: vec3f, n: vec3f, moves: bool) -> vec3f {
+  if (moves || prim.pos.w != 0.0) {  // light at the arena's center, by direction
+    let s = p.scene.z;
+    let w = n * n;
+    return w.x * cache[s + select(0u, 1u, n.x > 0.0)].xyz
+      + w.y * cache[s + select(2u, 3u, n.y > 0.0)].xyz
+      + w.z * cache[s + select(4u, 5u, n.z > 0.0)].xyz;
+  }
+  let q = local / prim.half.xyz;
+  let a = abs(q);
+  var axis = 2u;
+  var uv = q.xy;
+  if (a.x >= a.y && a.x >= a.z) { axis = 0u; uv = q.yz; } else if (a.y >= a.z) { axis = 1u; uv = q.xz; }
+  let face = 2u * axis + select(0u, 1u, q[axis] > 0.0);
+  let m = grid(prim.cache, axis);
+  let g = clamp((uv * 0.5 + 0.5) * vec2f(m) - 0.5, vec2f(0.0), vec2f(m) - 1.0);
+  let i = vec2u(g);
+  let j = min(i + 1u, m - 1u);
+  let t = g - vec2f(i);
+  let o = p.scene.z + prim.cache.x + face_start(prim.cache, face);
+  // w is the part of a texel that isn't buried in something standing on it.
+  let sum = cache[o + i.y * m.x + i.x] * (1.0 - t.x) * (1.0 - t.y)
+    + cache[o + i.y * m.x + j.x] * t.x * (1.0 - t.y)
+    + cache[o + j.y * m.x + i.x] * (1.0 - t.x) * t.y
+    + cache[o + j.y * m.x + j.x] * t.x * t.y;
+  return sum.xyz / max(sum.w, 1e-3);
+}
+
+@compute @workgroup_size(64)
+fn bake(@builtin(global_invocation_id) g: vec3u) {
+  let id = g.x + g.y * 4194240u;
+  if (id >= P.texels) { return; }
+  let t = texels[id];
+  let p = pictures[t.picture];
+  let range = vec2u(p.scene.x, p.scene.x + 1u);
+  let side = select(-1.0, 1.0, (t.face & 1u) == 1u);
+  let axis = t.face / 2u;
+  var n = vec3f(0.0);
+  n[axis] = side;
+  var slot = p.scene.z + t.face;
+  // Every texel uses the same random numbers, so that what is left of the noise varies smoothly
+  // over a wall instead of speckling it.
+  rng = pcg(t.face);
+  // Sunlight on a small patch of the room is harder to find.
+  let rays = P.rays * select(1u, 4u, p.sky.w == 1.0);
+  let side_rays = u32(sqrt(f32(rays)) + 0.5);
+  var sum = vec4f(0.0);
+  if (t.prim == PROBE) {
+    for (var r = 0u; r < rays; r++) {
+      var e: vec3f;
+      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
+      rng = pcg(r + pcg(t.face));
+      if (bounced(p, range, vec3f(0.0, 0.1, 0.0), n, u, &e)) { sum += vec4f(e, 1.0); }
+    }
+    sum = vec4f(sum.xyz / max(sum.w, 1.0), 1.0);
+  } else {
+    let prim = prims[t.prim];
+    let m = grid(prim.cache, axis);
+    slot = p.scene.z + prim.cache.x + face_start(prim.cache, t.face) + t.index;
+    let normal = rot(prim.rot, n);
+    for (var r = 0u; r < rays; r++) {
+      rng = pcg(r + pcg(t.face));
+      let u = (vec2f(f32(r % side_rays), f32(r / side_rays)) + vec2f(rnd(), rnd())) / f32(side_rays);
+      let c = (vec2f(f32(t.index % m.x), f32(t.index / m.x)) + vec2f(rnd(), rnd())) / vec2f(m) * 2.0 - 1.0;
+      var l = vec3f(c, side);
+      if (axis == 0u) { l = vec3f(side, c); } else if (axis == 1u) { l = vec3f(c.x, side, c.y); }
+      let x = prim.pos.xyz + rot(prim.rot, l * prim.half.xyz) + normal * 1e-3;
+      var e: vec3f;
+      if (bounced(p, range, x, normal, u, &e)) { sum += vec4f(e, 1.0); }
+    }
+    sum /= f32(rays);
+  }
+  cache[slot] = sum;
+}
+
+struct Pixel { p: u32, x: u32, y: u32, ok: bool }
+fn pixel(group: vec3u, local: vec3u) -> Pixel {
+  let size = pictures[0].size;  // the same for a whole batch
+  let across = (size.x + 7u) / 8u;
+  let down = (size.y + 7u) / 8u;
+  let tile = group.x + group.y * 32768u;
+  let i = tile % (across * down);
+  let px = Pixel(tile / (across * down), (i % across) * 8u + local.x, (i / across) * 8u + local.y, false);
+  return Pixel(px.p, px.x, px.y, px.p < P.pictures && px.x < size.x && px.y < size.y);
+}
+fn pixel_index(i: u32, x: u32, y: u32) -> u32 { return (i * pictures[0].size.y + y) * pictures[0].size.x + x; }
+fn zone_index(i: u32, z: u32) -> u32 { return P.pictures * pictures[0].size.x * pictures[0].size.y + i * ZX * ZY + z; }
+
+fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment) -> vec3f {
+  var h = trace(range, p.time.x, o, d, FAR, m.time, false);
+  // Lamps seen directly.
+  var glow = vec3f(-1.0);
+  for (var i = p.lamps.y; i < p.lamps.w; i++) {
+    let l = lamps[i];
+    if (l.dir.w == 1.0) {
+      let c = -dot(d, l.dir.xyz);
+      if (h.prim < 0 && c > 0.0 && length(d + c * l.dir.xyz) < l.pos.w) { glow = l.flux.xyz / (PI * l.pos.w * l.pos.w); }
+      continue;
+    }
+    var pos = l.pos.xyz;
+    var dir = l.dir.xyz;
+    if (l.right.w >= 0.0) {
+      let pose = pose_of(u32(l.right.w), p.time.x, m.time);
+      pos = pose.pos + rot(pose.rot, pos);
+      dir = rot(pose.rot, dir);
+    }
+    let c = -dot(d, dir);
+    if (c <= 1e-3) { continue; }
+    let t = -dot(pos - o, dir) / c;
+    if (t > 1e-3 && t < h.t && distance(o + d * t, pos) < l.pos.w) {
+      h.t = t;
+      glow = l.flux.xyz * pow(c, l.flux.w - 1.0) / (PI * l.pos.w * l.pos.w) * flicker(l.flicker, m.from_s, m.span);
+    }
+  }
+  if (glow.x >= 0.0) { return glow; }
+  if (h.prim < 0) { return outside(p, d); }
+
+  let prim = prims[h.prim];
+  let x = o + d * h.t + h.n * 1e-4;
+  let alpha = prim.albedo.w * prim.albedo.w;
+  let g = Gloss(-d, alpha);
+  var e = stored(p, prim, h.local, h.n, h.moves) * p.time.w;
+  var gloss = vec3f(0.0);
+  for (var i = p.lamps.y; i < p.lamps.w; i++) {
+    let lit = lamp_light(p, range, lamps[i], x, h.n, m, g);
+    e += lit.e;
+    gloss += lit.gloss;
+  }
+  // Lamps that move are not in the stored light: follow a ray from each to where it lands, and
+  // from there to here.
+  for (var i = p.lamps.z; i < p.lamps.w; i++) {
+    let l = lamps[i];
+    let pose = pose_of(u32(l.right.w), p.time.x, m.time);
+    let c = pow(rnd(), 1.0 / (l.flux.w + 1.0));
+    let s = sqrt(1.0 - c * c);
+    let a = 2.0 * PI * rnd();
+    let from_lamp = pose.pos + rot(pose.rot, l.pos.xyz);
+    let ray = basis(rot(pose.rot, l.dir.xyz)) * vec3f(s * cos(a), s * sin(a), c);
+    let spot = trace(range, p.time.x, from_lamp + ray * 1e-4, ray, FAR, m.time, false);
+    if (spot.prim < 0) { continue; }
+    let y = from_lamp + ray * spot.t + spot.n * 1e-4;
+    let v = y - x;
+    let dist = length(v);
+    let w = v / dist;
+    let cx = dot(h.n, w);
+    let cy = -dot(spot.n, w);
+    if (cx <= 0.0 || cy <= 0.0) { continue; }
+    if (trace(range, p.time.x, x, w, dist - 1e-3, m.time, true).prim >= 0) { continue; }
+    let lumens = l.flux.xyz * 2.0 * PI / (l.flux.w + 1.0);
+    // Very close to the spot its own light dominates; the limit avoids specks there.
+    e += lumens * prims[spot.prim].albedo.xyz / PI * cx * cy / max(dist * dist, 0.01);
+  }
+  var mirrored = 0.0;
+  if (alpha > 0.0) {
+    let u = rnd();
+    let c = sqrt((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u));
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let a = 2.0 * PI * rnd();
+    let r = reflect(d, basis(h.n) * vec3f(s * cos(a), s * sin(a), c));
+    mirrored = fresnel(max(dot(h.n, -d), 0.0)) * (1.0 - 0.5 * alpha);
+    if (dot(r, h.n) > 0.0) {
+      let next = trace(range, p.time.x, x, r, FAR, m.time, false);
+      if (next.prim < 0) {
+        gloss += mirrored * outside(p, r);
+      } else {
+        let y = x + r * next.t + next.n * 1e-4;
+        let np = prims[next.prim];
+        let ne = stored(p, np, next.local, next.n, next.moves) * p.time.w
+          + one_of(p, range, p.lamps.y, p.lamps.w, y, next.n, m);
+        gloss += mirrored * np.albedo.xyz / PI * ne;
+      }
+    }
+  }
+  return prim.albedo.xyz / PI * e * (1.0 - mirrored) + gloss;
+}
+
+fn table4(t: array<vec4f, 4>, at: f32) -> f32 {
+  var v = t;
+  let k = clamp(at, 0.0, 1.0) * 15.0;
+  let i = min(u32(k), 14u);
+  return mix(v[i / 4u][i % 4u], v[(i + 1u) / 4u][(i + 1u) % 4u], k - f32(i));
+}
+fn shading(p: Picture, x: u32, y: u32) -> f32 {
+  let uv = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(p.size.xy) * 2.0 - 1.0;
+  return table4(p.shading, length(uv * p.optics.xy) / length(p.optics.xy));
+}
+
+@compute @workgroup_size(8, 8)
+fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
+  let px = pixel(group, local);
+  if (!px.ok) { return; }
+  let p = pictures[px.p];
+  let range = p.scene.xy;
+  rng = pcg(px.x + pcg(px.y + pcg(p.size.w)));
+  let side = u32(sqrt(f32(p.size.z)) + 0.5);
+  let spin = rnd();
+  var seen = vec3f(0.0);
+  var scattered = 0.0;
+  // No pixel reads more than full, so a sample needs no more either: it keeps edges of lamps clean.
+  let gray = p.response * vec3f(1.0);
+  let full = p.noise.w * shading(p, px.x, px.y) / min(gray.x, min(gray.y, gray.z));
+  for (var s = 0u; s < p.size.z; s++) {
+    let j = (vec2f(f32(s % side), f32(s / side)) + vec2f(rnd(), rnd())) / f32(side);
+    let uv = (vec2f(f32(px.x), f32(px.y)) + j) / vec2f(p.size.xy);
+    let mm = (uv * 2.0 - 1.0) * vec2f(1.0, -1.0) * p.optics.xy;
+    let r2 = dot(mm, mm);
+    let r = sqrt(r2);
+    let angle = r * (p.lens.x + r2 * (p.lens.y + r2 * (p.lens.z + r2 * p.lens.w)));
+    let toward = vec3f(mm * sin(angle) / max(r, 1e-6), -cos(angle));
+    let read_at = -p.time.y * (1.0 - uv.y);
+    let m = Moment(read_at - p.time.z * fract(spin + f32(s) * 0.61803399), read_at - p.time.z, p.time.z);
+    let pose = pose_of(u32(p.mount_pos.w), p.time.x, m.time);
+    let q = p.mount_rot;
+    let a = 2.0 * PI * rnd();
+    let aperture = p.optics.z * sqrt(rnd()) * vec3f(cos(a), sin(a), 0.0);
+    let d = normalize(toward * p.optics.w / cos(angle) - aperture);
+    let o = pose.pos + rot(pose.rot, p.mount_pos.xyz + rot(q, aperture));
+    let l = luminance(p, range, o, rot(pose.rot, rot(q, d)), m);
+    seen += min(l, vec3f(full));
+    scattered += dot(l, LUMINANCE);
+  }
+  light[pixel_index(px.p, px.x, px.y)] = vec4f(seen, scattered) / f32(p.size.z);
+}
+
+fn zone_bounds(z: u32) -> vec4u {
+  let size = pictures[0].size.xy;
+  let at = vec2u(z % ZX, z / ZX);
+  return vec4u(at * size / vec2u(ZX, ZY), (at + 1u) * size / vec2u(ZX, ZY));
+}
+
+// Mean of every zone: of the light before `develop`, of the sensor levels after it.
+@compute @workgroup_size(64)
+fn zones(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x / (ZX * ZY);
+  let z = g.x % (ZX * ZY);
+  if (i >= P.pictures) { return; }
+  let b = zone_bounds(z);
+  var sum = vec4f(0.0);
+  for (var y = b.y; y < b.w; y++) {
+    for (var x = b.x; x < b.z; x++) { sum += light[pixel_index(i, x, y)]; }
+  }
+  let mean = sum / f32((b.z - b.x) * (b.w - b.y));
+  light[zone_index(i, z)] = mean;
+  let o = pictures[i].scene.w + pictures[0].size.x * pictures[0].size.y + 3u * z;
+  output[o] = bitcast<u32>(mean.x);
+  output[o + 1u] = bitcast<u32>(mean.y);
+  output[o + 2u] = bitcast<u32>(mean.z);
+}
+
+@compute @workgroup_size(8, 8)
+fn develop(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
+  let px = pixel(group, local);
+  if (!px.ok) { return; }
+  let p = pictures[px.p];
+  let i = pixel_index(px.p, px.x, px.y);
+  rng = pcg(px.x + pcg(px.y + pcg(p.size.w ^ 0x9e3779b9u)));
+
+  // Light that scatters in the lens: strongest near its source.
+  let at = (vec2f(f32(px.x), f32(px.y)) + 0.5) / f32(p.size.x);
+  var haze = 0.0;
+  var weights = 0.0;
+  if (p.ground.w > 0.0) {
+    for (var z = 0u; z < ZX * ZY; z++) {
+      let c = (vec2f(f32(z % ZX), f32(z / ZX)) + 0.5) / f32(ZX) * vec2f(1.0, f32(p.size.y) * f32(ZX) / (f32(p.size.x) * f32(ZY)));
+      let w = 1.0 / (dot(c - at, c - at) + 0.01);
+      weights += w;
+      haze += w * light[zone_index(px.p, z)].w;
+    }
+    haze *= p.ground.w / weights;
+  }
+  let dark = shading(p, px.x, px.y);
+  let exact = p.response * (light[i].xyz * (1.0 - p.ground.w) + haze) / dark;
+  // Half of the sensor's pixels are green, a quarter red and a quarter blue.
+  let count = p.noise.z * vec3f(0.25, 0.5, 0.25);
+  let sigma = sqrt((p.noise.x * max(exact, vec3f(0.0)) + p.noise.y) / count);
+  let level = clamp(exact + sigma * vec3f(gauss(), gauss(), gauss()), vec3f(0.0), vec3f(p.noise.w));
+  light[i] = vec4f(level, 1.0);
+
+  let corrected = level * (1.0 + (dark - 1.0) * p.balance.w) / p.noise.w;
+  let rgb = clamp(p.correction * min(corrected * p.balance.xyz, vec3f(1.0)), vec3f(0.0), vec3f(1.0));
+  var tone = p.tone;
+  var word = 255u << 24u;
+  for (var c = 0u; c < 3u; c++) {
+    let k = sqrt(rgb[c]) * 63.0;
+    let a = min(u32(k), 62u);
+    let v = mix(tone[a / 4u][a % 4u], tone[(a + 1u) / 4u][(a + 1u) % 4u], k - f32(a));
+    word |= u32(v * 255.0 + 0.5) << (8u * c);
+  }
+  output[p.scene.w + px.y * p.size.x + px.x] = word;
+}

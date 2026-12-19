@@ -25,6 +25,13 @@ rand_chacha = "0.9"
 rand_distr = "0.5"
 ron = "0.12.3"
 serde = { version = "1", features = ["derive"] }
+# The robot cameras' own renderer. Same version as Bevy's, so it is built once.
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = "30"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

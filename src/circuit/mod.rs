@@ -3,6 +3,7 @@
 
 mod mcu;
 mod motors;
+mod optics;
 mod power;
 mod sensors;
 
@@ -17,11 +18,13 @@ pub use motors::DcMotorParams;
 pub use sensors::encoder_counts_per_rad;
 
 use crate::assembly::Netlist;
+use crate::camera::{CameraMount, CameraState};
 use crate::catalog::Model;
 use crate::computer::{ComputerState, PolicyCommand, Workload};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::sim::{Data, JointExtras, ModelIds};
 use motors::Drive;
+use optics::LampMount;
 use power::PowerNet;
 use sensors::{EncoderMount, SampleClock, cone};
 
@@ -57,6 +60,9 @@ pub struct CircuitState {
     pub encoder_counts: BTreeMap<usize, i64>,
     pub motors: BTreeMap<usize, MotorState>,
     pub computers: BTreeMap<usize, ComputerState>,
+    pub cameras: BTreeMap<usize, CameraState>,
+    /// Brightness of the robot's lamps, 0..1.
+    pub lamps: BTreeMap<usize, f32>,
 }
 
 struct MotorMount {
@@ -100,6 +106,8 @@ pub struct Circuit {
     imu_mounts: Vec<SensorMount>,
     motors: Vec<MotorMount>,
     encoders: Vec<EncoderMount>,
+    pub(crate) cameras: Vec<CameraMount>,
+    lamps: Vec<LampMount>,
     power: PowerNet,
     next_tick_s: f32,
     last_tick_s: f32,
@@ -134,6 +142,8 @@ impl Circuit {
             imu_mounts: Vec::new(),
             motors: Vec::new(),
             encoders: Vec::new(),
+            cameras: Vec::new(),
+            lamps: Vec::new(),
             next_tick_s: 0.0,
             last_tick_s: 0.0,
             controller_was_on: false,
@@ -357,6 +367,7 @@ impl Circuit {
         self.sense(data, rng);
         self.control(radio.unwrap_or_default());
         self.drive_motors(data);
+        self.drive_lamps();
     }
 
     /// Encoders, computers and the power net, after a physics step of `dt`.

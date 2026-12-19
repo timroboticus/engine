@@ -1,7 +1,14 @@
-use bevy::prelude::*;
+use std::f32::consts::PI;
 
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::{Exposure, visibility::RenderLayers};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+use crate::camera::{Picture, Preview};
 use crate::catalog::Model;
 use crate::circuit::Circuit;
+use crate::light::{Lamp, Lighting, Room, Sky, blackbody_rgb};
 use crate::scene::Shape;
 
 /// How an entity looks. Headless apps ignore it; [`ViewerPlugin`] turns it into a mesh.
@@ -46,7 +53,15 @@ impl Plugin for ViewerPlugin {
             .add_systems(Startup, setup_scene)
             .add_systems(
                 Update,
-                (add_meshes, follow_target, draw_sensor_rays, update_hud),
+                (
+                    add_meshes,
+                    follow_target,
+                    draw_sensor_rays,
+                    update_hud,
+                    light_up,
+                    aim_headlights,
+                    show_picture,
+                ),
             );
     }
 }
@@ -61,12 +76,27 @@ fn setup_scene(mut commands: Commands) {
         Transform::from_xyz(0.0, 14.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
+        Sun,
         DirectionalLight {
-            illuminance: 10_000.0,
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        lit(),
+        Transform::default(),
+    ));
+    commands.spawn((
+        RobotPicture::default(),
+        ImageNode::default(),
+        Visibility::Hidden,
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(8.0),
+            right: Val::Px(8.0),
+            width: Val::Px(384.0),
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        },
+        BorderColor::all(Color::WHITE),
     ));
     commands.spawn((
         Hud,
@@ -85,19 +115,179 @@ fn setup_scene(mut commands: Commands) {
             ..default()
         },
     ));
+}
+
+/// The room around an arena is on its own layer: lights see it, so it casts shadows, but the
+/// camera doesn't, as it would hide the robot.
+const ROOM_LAYER: RenderLayers = RenderLayers::layer(1);
+
+fn lit() -> RenderLayers {
+    RenderLayers::from_layers(&[0, 1])
+}
+
+#[derive(Component)]
+struct Sun;
+
+fn rgb(kelvin: f32) -> Color {
+    let c = blackbody_rgb(kelvin);
+    let c = c / c.max_element();
+    Color::linear_rgb(c.x, c.y, c.z)
+}
+
+/// Bevy's spot lights take the lumens of a lamp that shines equally in all directions.
+fn spot_light(lamp: &Lamp) -> SpotLight {
+    SpotLight {
+        color: rgb(lamp.color_temperature_k),
+        intensity: lamp.peak_intensity_cd() * 4.0 * PI,
+        range: 30.0,
+        radius: lamp.radius_m,
+        outer_angle: (0.75 * lamp.beam_deg.to_radians()).min(0.48 * PI),
+        inner_angle: 0.2 * lamp.beam_deg.to_radians(),
+        shadow_maps_enabled: true,
+        ..default()
+    }
+}
+
+/// Gives the viewer the light that the robots' cameras get. Light that bounces is even here, and
+/// the darkest arenas are shown brighter than they are, to see anything at all.
+#[allow(clippy::type_complexity)]
+fn light_up(
+    mut commands: Commands,
+    sky: Res<Sky>,
+    lighting: Option<Res<Lighting>>,
+    lamps: Query<(Entity, &Lamp), Added<Lamp>>,
+    mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
+    camera: Query<Entity, With<ViewerCamera>>,
+) {
+    for (entity, lamp) in &lamps {
+        commands.entity(entity).insert((spot_light(lamp), lit()));
+    }
+    if !sky.is_changed() && !lighting.as_ref().is_some_and(|l| l.is_changed()) {
+        return;
+    }
+    for (mut light, mut pose) in &mut sun {
+        light.illuminance = sky.sun_lux;
+        light.color = rgb(sky.sun_temperature_k);
+        *pose = Transform::default().looking_to(-sky.sun_direction, Vec3::Y);
+    }
+    let lux = lighting.as_ref().map_or(
+        sky.sun_lux * sky.sun_direction.y.max(0.0) + sky.sky_lux,
+        |lighting| lighting.lux,
+    );
+    let shown = lux.max(1.0);
+    let outdoors = sky.windows.is_empty() && sky.sky_lux > 0.0;
+    let ambient = if outdoors { sky.sky_lux } else { 0.3 * lux } + 0.05 * (shown - lux);
     commands.insert_resource(GlobalAmbientLight {
-        brightness: 400.0,
+        brightness: ambient / PI,
         ..default()
     });
+    for camera in &camera {
+        // Middle grey for a surface that reflects 18%.
+        commands.entity(camera).insert(Exposure {
+            ev100: (shown / 2.5).log2(),
+        });
+    }
+}
+
+/// The light of a robot's own lamp: part of the circuit of `robot`.
+#[derive(Component)]
+struct Headlight {
+    robot: Entity,
+    index: usize,
+}
+
+fn aim_headlights(
+    mut commands: Commands,
+    circuits: Query<(Entity, &Circuit)>,
+    poses: Query<&Transform, Without<Headlight>>,
+    trees: Query<&crate::scene::TreeBodies>,
+    mut lights: Query<(Entity, &Headlight, &mut SpotLight, &mut Transform)>,
+) {
+    for (robot, circuit) in &circuits {
+        for (index, (lamp, body, local)) in circuit.lamps_by_body().enumerate() {
+            let pose = trees
+                .get(robot)
+                .ok()
+                .and_then(|bodies| poses.get(*bodies.0.get(body)?).ok());
+            let Some(pose) = pose.map(|p| *p * local) else {
+                continue;
+            };
+            let found = lights
+                .iter_mut()
+                .find(|(_, h, ..)| h.robot == robot && h.index == index);
+            if let Some((_, _, mut light, mut at)) = found {
+                light.intensity = lamp.peak_intensity_cd() * 4.0 * PI;
+                *at = pose;
+            } else {
+                commands.spawn((Headlight { robot, index }, spot_light(&lamp), lit(), pose));
+            }
+        }
+    }
+    for (entity, headlight, ..) in &lights {
+        if !circuits.contains(headlight.robot) {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// The newest picture of the followed robot's camera, in a corner.
+#[derive(Component, Default)]
+struct RobotPicture(Option<std::sync::Arc<Picture>>);
+
+fn show_picture(
+    circuits: Query<&Circuit, With<CameraTarget>>,
+    preview: Option<Res<Preview>>,
+    mut images: ResMut<Assets<Image>>,
+    mut shown: Query<(&mut RobotPicture, &mut ImageNode, &mut Visibility)>,
+) {
+    let seen = circuits.iter().next().and_then(|circuit| {
+        let camera = circuit.state.cameras.values().next()?;
+        camera.picture.clone()
+    });
+    let large = preview.and_then(|p| p.0.clone());
+    let newest = seen.map(|seen| large.unwrap_or(seen));
+    for (mut current, mut node, mut visibility) in &mut shown {
+        let Some(picture) = &newest else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Visible;
+        if current
+            .0
+            .as_ref()
+            .is_some_and(|c| std::sync::Arc::ptr_eq(c, picture))
+        {
+            continue;
+        }
+        let rgba = picture
+            .rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        node.image = images.add(Image::new(
+            Extent3d {
+                width: picture.width,
+                height: picture.height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        ));
+        current.0 = newest.clone();
+    }
 }
 
 fn add_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    visuals: Query<(Entity, &ShapeVisual), Added<ShapeVisual>>,
+    visuals: Query<(Entity, &ShapeVisual, Has<Room>), Added<ShapeVisual>>,
 ) {
-    for (entity, visual) in &visuals {
+    for (entity, visual, is_room) in &visuals {
         let mesh = match visual.shape {
             Shape::Box(size) => meshes.add(Cuboid::from_size(size)),
             Shape::Cylinder { radius, length } => meshes.add(Cylinder::new(radius, length)),
@@ -106,6 +296,9 @@ fn add_meshes(
         commands
             .entity(entity)
             .insert((Mesh3d(mesh), MeshMaterial3d(materials.add(visual.color))));
+        if is_room {
+            commands.entity(entity).insert(ROOM_LAYER);
+        }
     }
 }
 
@@ -191,6 +384,18 @@ fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut
                     if c.speed < 1.0 { "  THROTTLED" } else { "" }
                 )
             }),
+            Model::Camera(_) => match state.cameras.get(&i).and_then(|c| c.picture.as_ref()) {
+                Some(picture) => format!(
+                    "{:.1} ms  gain {:.1}  {:.0} K",
+                    1000.0 * picture.settings.exposure_s,
+                    picture.settings.gain,
+                    picture.settings.color_temperature_k
+                ),
+                None => "-".into(),
+            },
+            Model::Lamp { .. } => {
+                format!("{:.0}%", 100.0 * state.lamps.get(&i).unwrap_or(&0.0))
+            }
             _ => String::new(),
         };
         lines.push(format!("{power} {name:<12} {detail}"));
