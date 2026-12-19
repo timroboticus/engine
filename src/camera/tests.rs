@@ -318,12 +318,29 @@ fn a_shot_gives_the_same_picture_in_any_batch() {
         shot
     };
     let (a, b) = (make(1000.0), make(50.0));
-    let mut renderer = renderer();
+    let renderer = renderer();
     let alone = renderer.render(std::slice::from_ref(&a));
     let batch = renderer.render(&[b, a.clone()]);
-    let elsewhere = Renderer::new().unwrap().render(&[a]);
     assert_eq!(alone[0].picture, batch[1].picture);
-    assert_eq!(alone[0].picture, elsewhere[0].picture);
+    // With more light to store than there is room for.
+    let mut large = make(50.0);
+    large.scene = Arc::new(Scene::new(
+        vec![wall(Vec3::splat(50.0), Vec3::ZERO, 0.5); 4],
+        &[],
+        vec![],
+        Sky::dark(),
+    ));
+    large.motion.clear();
+    let photos = std::thread::scope(|scope| {
+        let others = scope.spawn(|| Renderer::new().unwrap().render(&[large]));
+        let again = renderer.render(std::slice::from_ref(&a));
+        others.join().unwrap();
+        [again, renderer.render(std::slice::from_ref(&a))]
+    });
+    let elsewhere = Renderer::alone().render(&[a]);
+    for photo in photos.iter().chain([&elsewhere]) {
+        assert_eq!(alone[0].picture, photo[0].picture);
+    }
 }
 
 /// A box made of triangles, with the corners also as its convex piece.

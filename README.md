@@ -21,7 +21,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `SimPlugin { seed }`: MuJoCo physics (implicit-fast integrator, elliptic friction cones,
   gravity −9.81 Y) at `PHYSICS_HZ` (960 Hz), advanced 16 steps per fixed 60 Hz update
   (`TIMESTEP_HZ`). Circuits run inside each physics step. Things at rest sleep until something touches
-  them, so a full room costs little; bodies with motors never do. Inserts `SimSeed` and `Physics`.
+  them, so a full room costs little; robots, meaning trees with a `Circuit`, never do
+  (`Physics::asleep(body)`). Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
@@ -107,7 +108,7 @@ balance, colour, tone curve).
   once: `take_shots(&mut World) -> Vec<Shot>`, one `Renderer::new()?` with
   `render(&[Shot]) -> Vec<Photo>`, and `deliver(&mut World, photos)`. Do it at least once per picture
   interval; a picture nobody computed is dropped. `Shot::resized` gives the same moment in another
-  size.
+  size. All renderers of a program share one GPU context, from any thread; the last one dropped closes it.
 - `CameraSpec`: what a part needs, from its datasheet and calibration (libcamera's tuning files).
 - The same seed gives the same pictures on the same GPU and driver, in any batch. Other GPUs may
   round differently.
