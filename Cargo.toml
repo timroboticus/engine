@@ -5,7 +5,19 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-bevy = "0.20.1"
+# The viewer needs 3D and UI; audio, 2D and game controllers are left out.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d_bevy_render",
+    "default_app",
+    "default_font",
+    "multi_threaded",
+    "reflect_auto_register",
+    "std",
+    "ui_bevy_render",
+    "wayland",
+    "bevy_winit",
+    "x11",
+] }
 # Statically linked MuJoCo (SHA-256-pinned download in the crate's build script): no runtime setup.
 mujoco-rs = { version = "7.2.1", features = ["download-static-mujoco"] }
 rand = "0.9"

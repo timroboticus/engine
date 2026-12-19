@@ -137,7 +137,7 @@ impl Netlist {
             driver_inputs: BTreeMap::new(),
             motor_channel: BTreeMap::new(),
         };
-        let mut checker = Checker::new(&net);
+        let mut checker = Checker::new();
         for (a, b) in &assembly.wires {
             let (Some(a), Some(b)) = (net.resolve(a, &mut report), net.resolve(b, &mut report))
             else {
@@ -254,7 +254,7 @@ struct Checker {
 }
 
 impl Checker {
-    fn new(_net: &Netlist) -> Self {
+    fn new() -> Self {
         Self {
             feeds: BTreeMap::new(),
             parent: BTreeMap::new(),

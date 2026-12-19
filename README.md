@@ -12,8 +12,10 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `engine::mujoco_rs`: re-exported MuJoCo bindings, for reading the compiled model
   (`Physics::model`). Scenes are built with `scene`, not with MuJoCo directly.
 - `engine::bevy`: re-exported Bevy. Bevy's derive macros (`#[derive(Component)]`, ...) need a
-  crate named `bevy` in *your* `Cargo.toml`, so also add `bevy = "0.20.1"` (Cargo unifies them).
-- `prelude::*` brings in everything below.
+  crate named `bevy` in *your* `Cargo.toml`, so also add it (see Usage). Cargo unifies the two: engine
+  turns on what the viewer needs, so leave out Bevy's default features unless you use them.
+- `prelude::*` brings in everything below, except catalog details that only parts need
+  (`engine::catalog`).
 
 ### Simulation (`sim`)
 - `SimPlugin { seed }`: MuJoCo physics (implicit-fast integrator, elliptic friction cones,
@@ -24,6 +26,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   trees' roots and static geoms, including the floor); set `physics_hz` before the first update to change the rate.
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
+- `reseed(&mut World, seed)`: restarts the randomness, to run another episode in the same world. With
+  the old trees and static geoms despawned, it matches a fresh app to the last bit.
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
 
@@ -50,6 +54,9 @@ What is simulated, in the Bevy frame:
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
   optional `floor_material` / `obstacle_material`.
 - `ArenaLayout::generate(seed, &config)`: deterministic layout (`walls`, `obstacles` as `Block`s).
+- `ArenaConfig::with_materials(&catalog, floor_id, obstacle_id) -> Result`: materials by id.
+- `ArenaLayout::is_free(point, clearance)`: whether a spot (x, z) is clear of obstacles.
+- `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.
 - `ArenaLayout::spawn(&mut Commands, &config)`: spawns a layout yourself, for example to replace
   an arena (despawn the old `StaticGeom`s first).
 - `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
@@ -67,7 +74,7 @@ What is simulated, in the Bevy frame:
   `MotorDriver`, `LevelShifter`, `BallCaster`, `Computer`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution }`. In a contact the higher of the two
-  frictions applies (MuJoCo). Contacts are soft, so `restitution` is kept for reference only.
+  frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
 - Parts without electrical pins (casters) may omit `pins`.
 
 ### Wiring (`assembly`)
@@ -78,6 +85,8 @@ What is simulated, in the Bevy frame:
   inputs not driven, PWM on non-PWM pins or too many PWM channels, motors without a driver.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
+- `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,
+  `controller` (index of the microcontroller). `CircuitState` uses the same indices.
 - `Report`/`Issue`/`IssueSeverity`; `Report` prints one line per issue.
 
 ### Circuit (`circuit`)
@@ -96,11 +105,13 @@ What is simulated, in the Bevy frame:
 - `McuIo`: `range_m(device)`, `imu(device)`, `encoder_count(device)` (only if the device is wired
   to the MCU and powered), `digital_write(pin, high)`, `pwm_write(pin, duty)`, `radio(channel)`,
   `time_s`, `dt_s`.
-- `Circuit::send_command(PolicyCommand)`: hands an input to the model on the robot's computer;
+- `Circuit::send_command(PolicyCommand)`: hands an input to the model on the robot's computer
+  (`COMMAND_CHANNELS` = 32 numbers, meaning up to you);
   firmware reads the answer with `McuIo::command(computer) -> Option<(PolicyCommand, age_s)>`
   once the inference is done.
 - `Radio { channels }`: host input the MCU can read, like an RC receiver.
 - `DcMotorParams::from_model`: motor constants at the output shaft.
+- `encoder_counts_per_rad(&encoder_model, &motor_model)`: at the output shaft.
 
 ### Onboard computers (`computer`)
 A `Model::Computer` part (such as a Raspberry Pi) isn't simulated beyond what its work costs the
@@ -119,7 +130,7 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
   `shut_down`, last command. Resource `AmbientTemperature(°C)`, default 25.
 
 ### Visuals (`visual`)
-- `ShapeVisual { shape: VisualShape, color }`: how an entity looks. Ignored when headless. Geoms
+- `ShapeVisual { shape: Shape, color }`: how an entity looks. Ignored when headless. Geoms
   get one automatically.
 - `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, lighting, chase camera,
   range-sensor rays, and a HUD with the followed robot's circuit telemetry.
@@ -135,7 +146,7 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 ```toml
 [dependencies]
 engine = { git = "https://github.com/timroboticus/engine", tag = "v0.5.1" }
-bevy = "0.20.1"
+bevy = { version = "0.20.1", default-features = false }
 ```
 
 ```sh

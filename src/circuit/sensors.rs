@@ -92,6 +92,7 @@ impl Circuit {
                     pose.translation,
                     dir,
                     max_range_m,
+                    body,
                     &self.links.own_bodies,
                 );
                 rays.push((
@@ -180,12 +181,21 @@ impl Circuit {
     }
 }
 
-/// Distance along a ray to the first geom not in `own` bodies, within `max`.
-fn cast(data: &mut Data, origin: Vec3, dir: Vec3, max: f32, own: &HashSet<usize>) -> Option<f32> {
+/// Distance along a ray to the first geom not in `own` bodies, within `max`. `mount` is the body
+/// the ray starts on.
+fn cast(
+    data: &mut Data,
+    origin: Vec3,
+    dir: Vec3,
+    max: f32,
+    mount: usize,
+    own: &HashSet<usize>,
+) -> Option<f32> {
     let mut travelled = 0.0;
     for _ in 0..8 {
         let from = origin + dir * travelled;
-        let (geom, distance) = data.ray(&vec_to_mj(from), &vec_to_mj(dir), None, true, None, None);
+        let (from, dir) = (vec_to_mj(from), vec_to_mj(dir));
+        let (geom, distance) = data.ray(&from, &dir, None, true, Some(mount), None);
         let geom = geom?;
         let reach = travelled + distance as f32;
         if reach > max {

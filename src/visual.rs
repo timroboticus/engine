@@ -2,27 +2,17 @@ use bevy::prelude::*;
 
 use crate::catalog::Model;
 use crate::circuit::Circuit;
-
-#[derive(Clone, Copy, Debug)]
-pub enum VisualShape {
-    Cuboid(Vec3),
-    /// Along the local Y axis, like `Collider::cylinder`.
-    Cylinder {
-        radius: f32,
-        height: f32,
-    },
-    Sphere(f32),
-}
+use crate::scene::Shape;
 
 /// How an entity looks. Headless apps ignore it; [`ViewerPlugin`] turns it into a mesh.
 #[derive(Component, Clone, Debug)]
 pub struct ShapeVisual {
-    pub shape: VisualShape,
+    pub shape: Shape,
     pub color: Color,
 }
 
 impl ShapeVisual {
-    pub fn new(shape: VisualShape, color: Color) -> Self {
+    pub fn new(shape: Shape, color: Color) -> Self {
         Self { shape, color }
     }
 }
@@ -109,9 +99,9 @@ fn add_meshes(
 ) {
     for (entity, visual) in &visuals {
         let mesh = match visual.shape {
-            VisualShape::Cuboid(size) => meshes.add(Cuboid::from_size(size)),
-            VisualShape::Cylinder { radius, height } => meshes.add(Cylinder::new(radius, height)),
-            VisualShape::Sphere(radius) => meshes.add(Sphere::new(radius)),
+            Shape::Box(size) => meshes.add(Cuboid::from_size(size)),
+            Shape::Cylinder { radius, length } => meshes.add(Cylinder::new(radius, length)),
+            Shape::Sphere(radius) => meshes.add(Sphere::new(radius)),
         };
         commands
             .entity(entity)
@@ -176,7 +166,7 @@ fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut
             },
             Model::Imu { .. } => state.imus.get(&i).map_or("-".into(), |r| {
                 format!(
-                    "acc {:5.2} {:5.2} {:5.2}  gyro z {:5.2}",
+                    "acc {:5.2} {:5.2} {:5.2}  yaw rate {:5.2}",
                     r.accel_mps2.x, r.accel_mps2.y, r.accel_mps2.z, r.gyro_rad_s.y
                 )
             }),

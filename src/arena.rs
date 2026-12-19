@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::catalog::MaterialSpec;
+use crate::catalog::{MaterialSpec, PartCatalog};
 use crate::scene::{GeomDef, Shape, StaticGeom};
 use crate::sim::SimSeed;
 
@@ -37,6 +37,28 @@ impl Default for ArenaConfig {
         }
     }
 }
+
+impl ArenaConfig {
+    /// Makes the floor, and the walls and obstacles, of materials from a catalog.
+    pub fn with_materials(
+        mut self,
+        catalog: &PartCatalog,
+        floor: &str,
+        obstacle: &str,
+    ) -> Result<Self, String> {
+        let material = |id: &str| {
+            let found = catalog.materials.get(id).cloned();
+            found.ok_or_else(|| format!("unknown material `{id}`"))
+        };
+        self.floor_material = Some(material(floor)?);
+        self.obstacle_material = Some(material(obstacle)?);
+        Ok(self)
+    }
+}
+
+/// Marks the floor of an arena, to tell resting on it from bumping into something.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Floor;
 
 /// An axis-aligned box rotated by `yaw` about +Y, resting on the floor.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +141,14 @@ impl ArenaLayout {
         }
     }
 
+    /// Whether a circle of radius `clearance` around a point (x, z) touches no obstacle.
+    pub fn is_free(&self, point: Vec2, clearance: f32) -> bool {
+        self.obstacles.iter().all(|block| {
+            let footprint = block.size.xz().length() / 2.0;
+            point.distance(block.center.xz()) > footprint + clearance
+        })
+    }
+
     /// Spawns the floor, walls and obstacles as static geoms. Despawn every `StaticGeom` first
     /// to replace an arena.
     pub fn spawn(&self, commands: &mut Commands, config: &ArenaConfig) {
@@ -132,6 +162,7 @@ impl ArenaLayout {
             .clone()
             .unwrap_or_else(|| default_material("obstacle", 0.5));
         commands.spawn((
+            Floor,
             Name::new("floor"),
             StaticGeom(
                 GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)

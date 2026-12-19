@@ -13,6 +13,7 @@ pub struct MaterialSpec {
     /// Sliding friction coefficient. In contact, the higher of the two surfaces' values applies.
     pub friction: f32,
     /// Kept for reference; contacts are soft (MuJoCo), so bounce is not modelled from it.
+    #[serde(default)]
     pub restitution: f32,
     #[serde(default)]
     pub source: String,

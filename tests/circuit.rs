@@ -393,7 +393,7 @@ fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
     for i in 0..(seconds * TIMESTEP_HZ as f32) as usize {
         if i % 3 == 1 {
             let mut circuit = app.world_mut().get_mut::<Circuit>(robot).unwrap();
-            circuit.send_command([0.5; 8]);
+            circuit.send_command([0.5; COMMAND_CHANNELS]);
         }
         app.update();
     }

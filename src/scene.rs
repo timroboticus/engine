@@ -9,7 +9,7 @@ use bevy::prelude::*;
 
 use crate::catalog::{MaterialSpec, Model, PartSpec};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
     /// Full extents.
     Box(Vec3),
@@ -144,13 +144,6 @@ impl BodyDef {
             return Some(self);
         }
         self.children.iter().find_map(|c| c.find(name))
-    }
-
-    pub fn find_mut(&mut self, name: &str) -> Option<&mut BodyDef> {
-        if self.name == name {
-            return Some(self);
-        }
-        self.children.iter_mut().find_map(|c| c.find_mut(name))
     }
 
     pub fn total_mass(&self) -> f32 {

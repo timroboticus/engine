@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bevy::{
-    ecs::schedule::SingleThreadedExecutor, mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy,
-};
+use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
 use mujoco_rs::prelude::*;
 use mujoco_rs::wrappers::mj_editing::MjsBody;
 use rand::SeedableRng;
@@ -15,7 +13,7 @@ use crate::mj::{quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
 };
-use crate::visual::{ShapeVisual, VisualShape};
+use crate::visual::ShapeVisual;
 
 /// ECS fixed-update rate: controllers, sensors and rendering see the world at this rate or
 /// faster; physics runs [`PHYSICS_HZ`] / [`TIMESTEP_HZ`] steps per fixed update.
@@ -37,7 +35,7 @@ pub struct SimPlugin {
 impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(SimSeed(self.seed))
-            .insert_resource(SimRng(ChaCha8Rng::seed_from_u64(self.seed ^ 0x5EED)))
+            .insert_resource(sensor_noise(self.seed))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .init_resource::<Physics>()
             .init_resource::<AmbientTemperature>()
@@ -45,21 +43,26 @@ impl Plugin for SimPlugin {
     }
 }
 
+fn sensor_noise(seed: u64) -> SimRng {
+    // Salted, so that noise doesn't repeat the random numbers of an arena with the same seed.
+    SimRng(ChaCha8Rng::seed_from_u64(seed ^ 0x5EED))
+}
+
+/// Restarts the world's randomness, for running another episode in the same world.
+pub fn reseed(world: &mut World, seed: u64) {
+    world.insert_resource(SimSeed(seed));
+    world.insert_resource(sensor_noise(seed));
+}
+
 /// An app without window or renderer where every `update()` advances exactly one fixed step
 /// (1/60 s). After adding your own plugins, call `app.finish(); app.cleanup();` before the first
 /// `update()`.
 pub fn headless_app(seed: u64) -> App {
     let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        AssetPlugin::default(),
-        MeshPlugin,
-        SimPlugin { seed },
-    ))
-    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / TIMESTEP_HZ,
-    )));
+    app.add_plugins((MinimalPlugins, TransformPlugin, SimPlugin { seed }))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / TIMESTEP_HZ,
+        )));
     // The first update of a clock only sets its starting point, so do that here. Otherwise the
     // first `update()` would simulate nothing.
     let mut clock = app.world_mut().resource_mut::<Time<Real>>();
@@ -282,7 +285,7 @@ fn compile(world: &mut World) {
         if world.get::<ShapeVisual>(*entity).is_none() {
             world
                 .entity_mut(*entity)
-                .insert(ShapeVisual::new(visual_shape(&geom.shape), geom.color));
+                .insert(ShapeVisual::new(geom.shape, geom.color));
         }
     }
     // Static geoms are compiled first, in order; the rest belong to trees.
@@ -340,7 +343,7 @@ fn register_bodies(
                     Name::new(geom.name.clone()),
                     ChildOf(e),
                     geom.pose,
-                    ShapeVisual::new(visual_shape(&geom.shape), geom.color),
+                    ShapeVisual::new(geom.shape, geom.color),
                 ));
             }
             map.0.insert(def.name.clone(), e);
@@ -350,17 +353,6 @@ fn register_bodies(
     bodies.push((entity, id));
     for child in &def.children {
         register_bodies(world, model, tree, child, prefix, false, map, bodies);
-    }
-}
-
-fn visual_shape(shape: &Shape) -> VisualShape {
-    match *shape {
-        Shape::Box(size) => VisualShape::Cuboid(size),
-        Shape::Sphere(r) => VisualShape::Sphere(r),
-        Shape::Cylinder { radius, length } => VisualShape::Cylinder {
-            radius,
-            height: length,
-        },
     }
 }
 

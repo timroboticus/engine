@@ -10,7 +10,8 @@ pub struct Workload {
     pub macs: f64,
 }
 
-pub const COMMAND_CHANNELS: usize = 8;
+/// Enough for one target per joint of a humanoid.
+pub const COMMAND_CHANNELS: usize = 32;
 pub type PolicyCommand = [f32; COMMAND_CHANNELS];
 
 #[derive(Clone, Debug, Default, PartialEq)]
