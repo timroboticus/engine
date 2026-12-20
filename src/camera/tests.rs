@@ -88,6 +88,7 @@ fn shot(
         window_s: spec.readout_s + settings.exposure_s,
         settings: Some(settings),
         max_exposure_s: 0.05,
+        haze_per_m: 0.0,
         seed: 7,
         spec: Arc::new(spec),
     }
@@ -121,6 +122,26 @@ fn grey_card_reads_what_the_real_sensor_read() {
     let level = center(&zones(&shot(vec![card()], vec![], sunny(810.0), settings)));
     let ratio = level.dot(spec::LUMA) / spec.calibration.level;
     assert!((ratio - 1.0).abs() < 0.1, "{ratio} of the measured level");
+}
+
+#[test]
+fn dust_fades_what_is_behind_it_and_glows() {
+    let level = |albedo: f32, haze_per_m: f32| {
+        let card = wall(
+            Vec3::new(50.0, 50.0, 0.1),
+            Vec3::new(0.0, 0.0, -1.05),
+            albedo,
+        );
+        let shot = shot(vec![card], vec![], sunny(500.0), DAYLIGHT);
+        center(&zones(&Shot { haze_per_m, ..shot })).y
+    };
+    // Half of the light gets through one meter.
+    let haze = 0.693;
+    let contrast = (level(0.8, haze) - level(0.0, haze)) / (level(0.8, 0.0) - level(0.0, 0.0));
+    assert!((contrast / 0.5 - 1.0).abs() < 0.05, "{contrast}");
+    let glow = level(0.0, haze) / level(0.18, 0.0);
+    let expected = 0.5 * 0.944 * 2f32.sqrt() / (4.0 * 0.18);
+    assert!((glow / expected - 1.0).abs() < 0.1, "{glow}");
 }
 
 #[test]

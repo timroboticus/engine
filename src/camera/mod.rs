@@ -97,6 +97,7 @@ pub struct Shot {
     /// `None` for the first picture, which is measured first.
     settings: Option<CameraSettings>,
     max_exposure_s: f32,
+    haze_per_m: f32,
     seed: u32,
 }
 
@@ -257,6 +258,7 @@ impl CameraMount {
             window_s,
             settings,
             max_exposure_s,
+            haze_per_m: film.haze_per_m,
             seed: rng.random(),
         });
     }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use bevy::math::{Mat3, Quat, Vec3};
 use bytemuck::{Pod, Zeroable};
@@ -148,6 +148,8 @@ struct Gpu {
     layout: wgpu::BindGroupLayout,
     bake: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
+    /// Like `render`, but through dust.
+    render_dust: LazyLock<wgpu::ComputePipeline, Box<dyn FnOnce() -> wgpu::ComputePipeline + Send>>,
     zones: wgpu::ComputePipeline,
     develop: wgpu::ComputePipeline,
     name: String,
@@ -286,8 +288,9 @@ impl Gpu {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let pipeline = |entry: &str, constants: &[(&str, f64)]| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let compiler = device.clone();
+        let pipeline = move |entry: &str, constants: &[(&str, f64)]| {
+            compiler.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,
@@ -304,6 +307,7 @@ impl Gpu {
             render: pipeline("render", &[]),
             zones: pipeline("zones", &[]),
             develop: pipeline("develop", &[]),
+            render_dust: LazyLock::new(Box::new(move || pipeline("render", &[("DUSTY", 1.0)]))),
             stored: Mutex::new(Stored {
                 assets: Assets::new(&device),
                 cache: storage(&device, 16, CACHE_USES),
@@ -492,7 +496,12 @@ impl Gpu {
             let tiles = n as u32 * width.div_ceil(8) * height.div_ceil(8);
             let (x, y) = (tiles.min(32768), tiles.div_ceil(32768));
             let zone_groups = ((n * ZONE_COUNT) as u32).div_ceil(64);
-            pass.set_pipeline(&self.render);
+            let dusty = shots.iter().any(|(shot, _)| shot.haze_per_m > 0.0);
+            pass.set_pipeline(if dusty {
+                &self.render_dust
+            } else {
+                &self.render
+            });
             pass.dispatch_workgroups(x, y, 1);
             pass.set_pipeline(&self.zones);
             pass.dispatch_workgroups(zone_groups, 1, 1);
@@ -861,7 +870,7 @@ impl Batch {
             tone: std::array::from_fn(|i| std::array::from_fn(|j| curve(4 * i + j))),
             grid_low: v4(grid_low, 0.0),
             grid: [grid[0], grid[1], grid[2], slot + texel],
-            grid_step: v4(GRID_M, 0.0),
+            grid_step: v4(GRID_M, shot.haze_per_m),
         });
     }
 }

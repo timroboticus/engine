@@ -19,7 +19,7 @@ struct Picture {
   correction: mat3x3f,
   grid_low: vec4f,    // light stored in the air: lowest point
   grid: vec4u,        // points along x, y, z (0: none), first texel
-  grid_step: vec4f,
+  grid_step: vec4f,   // w: share of light that dust takes per metre
 }
 struct Curves { shading: array<vec4f, 4>, tone: array<vec4f, 16> }
 struct Job { picture: Picture, curves: Curves }
@@ -58,6 +58,8 @@ struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
 
 // Whether rays first look at the box around a thing. Good for pictures, but slows the bake down.
 override BOXES: bool = true;
+// Apart, so that pictures through clean air don't pay for it or change.
+override DUSTY: bool = false;
 const PI = 3.14159265;
 const FAR = 1000.0;
 const KEYS = 8u;
@@ -586,6 +588,8 @@ fn pixel(group: vec3u, local: vec3u) -> Pixel {
 fn pixel_index(i: u32, x: u32, y: u32) -> u32 { return (i * jobs[0].picture.size.y + y) * jobs[0].picture.size.x + x; }
 fn zone_index(i: u32, z: u32) -> u32 { return P.pictures * jobs[0].picture.size.x * jobs[0].picture.size.y + i * ZX * ZY + z; }
 
+// How far away is what `luminance` saw last.
+var<private> seen_at: f32;
 fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) -> vec3f {
   var h = trace(range, p.time.x, o, d, FAR, m.time, false);
   // Lamps seen directly.
@@ -612,6 +616,7 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
       glow = l.flux.xyz * pow(c, l.flux.w - 1.0) / (PI * l.pos.w * l.pos.w) * flicker(l.flicker, m.from_s, m.span);
     }
   }
+  seen_at = h.t;
   if (glow.x >= 0.0) { return glow; }
   if (h.prim < 0) { return outside(p, d); }
 
@@ -687,6 +692,34 @@ fn luminance(p: Picture, range: vec2u, o: vec3f, d: vec3f, m: Moment, u: vec2f) 
   return look.xyz / PI * e * (1.0 - mirrored) + gloss;
 }
 
+// Light scattered by dust at x, once and equally in all directions, with the albedo of desert dust.
+fn dust_glow(p: Picture, range: vec2u, x: vec3f, m: Moment) -> vec3f {
+  let n = vec3f(0.57735027);
+  // Irradiance from two sides makes up half of the light that passes x.
+  var e = 2.0 * p.time.w * (stored(p, prims[0], n, x, n, true) + stored(p, prims[0], n, x, -n, true));
+  for (var i = p.lamps.y; i < p.lamps.w; i++) {
+    let l = lamps[i];
+    var toward = -l.dir.xyz;
+    if (l.dir.w != 1.0) {
+      var pos = l.pos.xyz;
+      if (l.right.w >= 0.0) {
+        let pose = pose_of(u32(l.right.w), p.time.x, m.time);
+        pos = pose.pos + rot(pose.rot, pos);
+      }
+      toward = normalize(pos - x);
+    }
+    e += lamp_light(p, range, l, x, toward, m, Gloss(vec3f(0.0), 0.0)).e;
+  }
+  return vec3f(0.95, 0.945, 0.92) * e / (4.0 * PI);
+}
+// What is seen `distance` away, through dust that shines at one random place in between.
+fn through_dust(p: Picture, range: vec2u, o: vec3f, d: vec3f, seen: vec3f, distance: f32, m: Moment) -> vec3f {
+  let haze = p.grid_step.w;
+  let left = exp(-haze * distance);
+  let at = -log(1.0 - rnd() * (1.0 - left)) / haze;
+  return seen * left + (1.0 - left) * dust_glow(p, range, o + d * at, m);
+}
+
 fn shading(i: u32, x: u32, y: u32) -> f32 {
   let size = vec2f(jobs[i].picture.size.xy);
   let optics = jobs[i].picture.optics.xy;
@@ -727,8 +760,10 @@ fn render(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) loc
     let aperture = p.optics.z * sqrt(rnd()) * vec3f(cos(a), sin(a), 0.0);
     let d = normalize(toward * p.optics.w / cos(angle) - aperture);
     let o = pose.pos + rot(pose.rot, p.mount_pos.xyz + rot(q, aperture));
-    let l = luminance(p, range, o, rot(pose.rot, rot(q, d)), m,
+    let toward_scene = rot(pose.rot, rot(q, d));
+    var l = luminance(p, range, o, toward_scene, m,
       fract(turn + f32(s) * vec2f(0.7548777, 0.5698403)));
+    if (DUSTY && p.grid_step.w > 0.0) { l = through_dust(p, range, o, toward_scene, l, seen_at, m); }
     seen += min(l, vec3f(full));
     scattered += dot(l, LUMINANCE);
   }
