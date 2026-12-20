@@ -15,16 +15,16 @@ const ENDURANCE_CYCLES: f64 = 2e6;
 const SURVIVED_SHOCKS: f64 = 30.0;
 
 /// Share of its life that a material loses when it is once loaded with this share of its strength
-/// (Basquin's and Miner's rules). Loads below its endurance cost nothing.
+/// (Basquin's and Miner's rules). Loads below its endurance cost far less, but not nothing (Haibach's rule).
 pub(crate) fn fatigue(load: f32, strength: &Strength) -> f64 {
     if load >= 1.0 {
         return 1.0;
     }
+    let mut exponent = f64::from(strength.fatigue_exponent);
     if load <= strength.endurance {
-        return 0.0;
+        exponent = 2.0 * exponent - 1.0;
     }
-    f64::from(load / strength.endurance).powf(f64::from(strength.fatigue_exponent))
-        / ENDURANCE_CYCLES
+    f64::from(load / strength.endurance).powf(exponent) / ENDURANCE_CYCLES
 }
 
 /// The change of speed (m/s) in a half sine of this peak (g) and length (ms).
@@ -132,7 +132,7 @@ mod tests {
             fatigue_exponent: 5.5,
             ..default()
         };
-        assert_eq!(fatigue(0.09, &pla), 0.0);
+        assert!((fatigue(0.05, &pla) * 2e6 - 0.5f64.powi(10)).abs() < 1e-6);
         assert!((fatigue(0.2, &pla) * 2e6 - 2f64.powf(5.5)).abs() < 1e-3);
         assert_eq!(fatigue(1.0, &pla), 1.0);
     }

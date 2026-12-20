@@ -176,7 +176,7 @@ balance, colour, tone curve).
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
   `heat`: `(specific_heat_j_per_kg_k, conductivity_w_per_m_k, softens_c, max_c)`, where `softens_c` leaves a tenth of the
   strength and `max_c` is withstood for 20 000 hours. `strength`: `(tensile_mpa, impact_kj_m2, endurance,
-  fatigue_exponent)`, where `endurance` is the share of the tensile strength that it withstands two million times.
+  fatigue_exponent)`, where `endurance` is the share of the tensile strength that it withstands two million times. Smaller loads count far less (Haibach's rule).
   Without them a material counts as a common plastic (`HeatSpec::default()`, `Strength::default()`).
 - Parts without electrical pins (casters, wheels) may omit `pins`.
 
