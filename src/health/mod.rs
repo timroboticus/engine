@@ -93,7 +93,11 @@ impl Item {
     }
 }
 
-const LOAD_SETTLES_S: f32 = 0.005;
+/// Real limbs and gears give, which rigid ones here don't: a load takes about this long to get through. An estimate, from
+/// 1 kg on a printed leg and its gears of 10 kN/m; larger robots are stiffer in proportion.
+const LOAD_SETTLES_S: f32 = 0.01;
+/// A blow is over when its energy hasn't grown for so long.
+const HIT_ENDS_S: f32 = 0.005;
 /// Speeds that change slower than this don't count as a shock. Longer than contacts in MuJoCo take to stop a fall,
 /// and short enough that gravity alone makes no difference.
 const SHOCK_S: f32 = 0.03;
@@ -756,7 +760,7 @@ impl Health {
                 continue;
             }
             link.hit_over_s += dt;
-            if link.hit_over_s < LOAD_SETTLES_S {
+            if link.hit_over_s < HIT_ENDS_S {
                 continue;
             }
             // Cold or soft, it takes about the same energy, since what is softer gives more.
