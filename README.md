@@ -321,7 +321,8 @@ designs and to teach a robot to be careful, not to promise hours.
 | `Load` | links at their joints, gears | force and bending that MuJoCo finds at the joint, smoothed over 10 ms as real limbs give, against a section of the nearest shape with the link's real mass, weaker when warm. Above its strength it breaks; repeated loads follow the material's S-N curve |
 | `Hit` | links | energy that goes into a contact, against the material's impact strength |
 | `Shock` | parts | sudden change of speed, against that of the part's `shock` |
-| `Wear` | gears, casters, rollers | (torque / rated)³ × turns / life |
+| `Wear` | gears | (torque / rated)³ × turns / life |
+| `Wear` | casters, rollers | load × distance rolled, at the wear rate of dry POM on steel, until 1 mm is gone |
 | `Heat` | all | life halves for every 10 K above `max_c`, and ends at `fails_c` |
 
 - With `DamageEffects(true)`: a warm motor has more resistance and weaker magnets. Worn gears rub more. A broken motor, or the

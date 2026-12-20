@@ -246,3 +246,49 @@ fn worn_gears_turn_harder() {
     let (new, worn) = (speed(0.0), speed(0.85));
     assert!(worn > 0.5 * new && worn < 0.95 * new, "{new} {worn}");
 }
+
+#[test]
+fn casters_wear_with_load_and_distance() {
+    const RADIUS_M: f32 = 0.01;
+    let tilt = Quat::from_rotation_x(0.1);
+    let mut rig = Rig::new(0.0, true, 0.01, 0.05, "steel");
+    let world = rig.app.world_mut();
+    let mut floor = world.query_filtered::<&mut Transform, With<StaticGeom>>();
+    let mut floor = floor.single_mut(world).unwrap();
+    *floor = Transform::from_rotation(tilt) * *floor;
+    let mut body = world.get_mut::<BodyTree>(rig.robot).unwrap();
+    body.0.pose = Transform::from_rotation(tilt) * Transform::from_xyz(0.0, 0.033, 0.0);
+    let steel = body.0.geoms[0].material.clone();
+    for (name, z) in [("front", -0.04), ("back", 0.04)] {
+        let mut axle =
+            BodyDef::new(name, JointDef::hinge(Vec3::X)).at(Transform::from_xyz(0.0, -0.022, z));
+        let shape = Shape::Cylinder {
+            radius: RADIUS_M,
+            length: 0.08,
+        };
+        let across = Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+        axle.geoms
+            .push(GeomDef::solid("roller", shape, steel.clone()).at(across));
+        body.0.children.push(axle);
+    }
+    let pressed_n = body.0.total_mass() * 9.81 * 0.1f32.cos();
+    let at = |rig: &Rig| {
+        rig.app
+            .world()
+            .get::<Transform>(rig.robot)
+            .unwrap()
+            .translation
+    };
+    rig.run(0.1);
+    let start = at(&rig);
+    let before = rig.circuit().health.item("link:trunk").unwrap().damage[Cause::Wear as usize];
+    rig.run(1.0);
+    let after = rig.circuit().health.item("link:trunk").unwrap().damage[Cause::Wear as usize];
+    let rolled_m = at(&rig).distance(start);
+    assert!(rolled_m > 0.2, "{rolled_m}");
+    // Each of the two carries half, and the link's wear is their average.
+    let lost_mm3 = f64::from(pressed_n / 2.0 * rolled_m) * 1e-5;
+    let expected = lost_mm3 / f64::from(RADIUS_M * 1000.0).powi(2);
+    let ratio = (after - before) / expected;
+    assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
+}

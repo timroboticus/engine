@@ -101,8 +101,11 @@ const HIT_ENDS_S: f32 = 0.005;
 /// Speeds that change slower than this don't count as a shock. Longer than contacts in MuJoCo take to stop a fall,
 /// and short enough that gravity alone makes no difference.
 const SHOCK_S: f32 = 0.03;
-/// How far a wheel without a motor rolls under the robot's whole weight until its bearing is worn out. An estimate.
-const ROLLING_LIFE_M: f64 = 100_000.0;
+/// Volume (m³) that a dry plastic bearing loses per N of load and m of sliding on steel: POM's is about 1e-5 mm³/N/m
+/// (Unal 2003). An estimate for other plastics.
+const WEAR_M3_PER_NM: f64 = 1e-14;
+/// A roller's bearing is worn out when it has lost this much over an area as wide and long as the roller's radius.
+const WORN_M: f64 = 1e-3;
 /// Copper's share of a motor's mass, an estimate.
 const COPPER_SHARE: f32 = 0.15;
 /// Share of the rated torque that worn-out gears take.
@@ -747,8 +750,10 @@ impl Health {
             for roller in &link.rollers {
                 let spin = data.qvel()[roller.dofs.clone()].iter().map(|v| v * v);
                 let rolled = spin.sum::<f64>().sqrt() * f64::from(roller.radius_m * dt);
-                let share = f64::from(roller.pressed_n / self.weight_n);
-                item.hurt(Cause::Wear, share.powi(3) * rolled / ROLLING_LIFE_M);
+                let lost = WEAR_M3_PER_NM * f64::from(roller.pressed_n) * rolled;
+                let enough = WORN_M * f64::from(roller.radius_m).powi(2);
+                // A wheel with many rollers is worn out when they are on average.
+                item.hurt(Cause::Wear, lost / enough / link.rollers.len() as f64);
             }
             if took == 0.0 && link.hit_peak_j == 0.0 {
                 continue;
