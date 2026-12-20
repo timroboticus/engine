@@ -5,7 +5,7 @@ use std::time::Duration;
 use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
 use mujoco_rs::error::MjEditError;
 use mujoco_rs::prelude::*;
-use mujoco_rs::wrappers::mj_editing::{MjsBody, MjtLimited};
+use mujoco_rs::wrappers::mj_editing::{MjsBody, MjsGeom, MjtLimited};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -157,6 +157,30 @@ impl Physics {
     pub fn touching_itself(&self, tree: Entity) -> impl Iterator<Item = (Entity, Entity)> + '_ {
         let own = self.inner_touches.iter().filter(move |t| t.0 == tree);
         own.map(|&(_, a, b)| (a, b))
+    }
+
+    /// Which of a tree's own bodies touch what now: pairs of a body and the static geom or other tree
+    /// that it touches.
+    pub fn bodies_touching(&self, tree: Entity) -> BTreeSet<(Entity, Entity)> {
+        let Some(data) = &self.data else {
+            return BTreeSet::new();
+        };
+        let pairs = data.contact().iter().filter_map(|contact| {
+            let [a, b] = contact.geom.map(|g| g as usize);
+            let (own, other) = if self.geom_owner[a] == tree {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let touched = self.geom_owner[other];
+            if self.geom_owner[own] != tree || touched == tree {
+                return None;
+            }
+            let id = data.model().geom_bodyid()[own] as usize;
+            let body = self.bodies.iter().find(|b| b.1 == id)?.0;
+            Some((body, touched))
+        });
+        pairs.collect()
     }
 
     /// Whether a body is at rest and skipped until something wakes it.
@@ -370,6 +394,10 @@ fn describe(
         {
             opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
         }
+        // Friction stiffer than the push of a contact, so that a held thing doesn't creep.
+        if trees.iter().any(|(_, def)| grips(def)) {
+            opt.impratio = 10.0;
+        }
     }
     spec.compiler_mut().set_degree(false);
     let mut meshes = HashSet::new();
@@ -401,6 +429,9 @@ fn describe(
             .map(|c| c.joint_extras())
             .unwrap_or_default();
         add_body(spec.world_body_mut(), def, &prefix(*entity), &extras);
+        if def.joint == JointDef::Fixed {
+            leave_room(&mut spec, def, def, &prefix(*entity));
+        }
         if let Some(circuit) = world.get::<Circuit>(*entity) {
             circuit.add_to_spec(&mut spec, &prefix(*entity));
             keep_awake(&mut spec, def, &prefix(*entity));
@@ -689,6 +720,32 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
     }
 }
 
+fn grips(def: &BodyDef) -> bool {
+    def.geoms.iter().any(|g| g.grips) || def.children.iter().any(grips)
+}
+
+/// Bodies next to each other don't collide, except in MuJoCo if the first is welded to the world.
+fn leave_room(spec: &mut MjSpec, root: &BodyDef, welded: &BodyDef, prefix: &str) {
+    for child in &welded.children {
+        if child.joint == JointDef::Fixed {
+            leave_room(spec, root, child, prefix);
+        } else {
+            exclude_welded(spec, root, &child.name, prefix);
+        }
+    }
+}
+
+fn exclude_welded(spec: &mut MjSpec, welded: &BodyDef, moving: &str, prefix: &str) {
+    spec.add_exclude()
+        .with_bodyname1(&format!("{prefix}{}", welded.name))
+        .with_bodyname2(&format!("{prefix}{moving}"));
+    for child in &welded.children {
+        if child.joint == JointDef::Fixed {
+            exclude_welded(spec, child, moving, prefix);
+        }
+    }
+}
+
 /// MuJoCo only does this by itself for trees with motors. Its trees start at the first body that
 /// moves.
 fn keep_awake(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
@@ -759,6 +816,9 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
             if !geom.collides {
                 g.with_contype(0).with_conaffinity(0);
             }
+            if geom.grips {
+                grip(g);
+            }
         }
         return;
     }
@@ -790,6 +850,17 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
     }
+    if geom.grips {
+        grip(g);
+    }
+}
+
+fn grip(geom: &mut MjsGeom) {
+    // Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
+    // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches.
+    geom.with_condim(4)
+        .with_solimp([0.998, 0.998, 0.001, 0.5, 2.0])
+        .with_solmix(1e3);
 }
 
 /// Puts hinges at the angle they start with.

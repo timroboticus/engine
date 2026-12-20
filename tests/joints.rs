@@ -326,3 +326,37 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
     let (sag, _) = hold(3.0);
     assert!(sag < -0.5, "2.9 N·m are too much: {sag} rad");
 }
+
+#[test]
+fn a_bolted_base_leaves_room_for_its_first_link() {
+    let mut base = BodyDef::new("base", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
+    let mut plate = BodyDef::new("plate", JointDef::Fixed);
+    let mut link = BodyDef::new("link", JointDef::hinge(Vec3::Y));
+    let plastic = MaterialSpec {
+        id: "abs".into(),
+        density_kg_m3: 1000.0,
+        friction: 0.4,
+        restitution: 0.0,
+        roughness: None,
+        source: String::new(),
+    };
+    let cube = |name: &str, x: f32| {
+        let shape = Shape::Box(Vec3::splat(0.1));
+        GeomDef::solid(name, shape, plastic.clone()).at(Transform::from_xyz(x, 0.0, 0.0))
+    };
+    base.geoms.push(cube("base", 0.0));
+    plate.geoms.push(cube("plate", 0.03));
+    link.geoms
+        .push(cube("link", 0.0).at(Transform::from_xyz(0.05, 0.0, 0.03)));
+    base.children.extend([plate, link]);
+    let mut app = headless_app(0);
+    let tree = app.world_mut().spawn(BodyTree(base)).id();
+    app.finish();
+    app.cleanup();
+    for _ in 0..30 {
+        app.update();
+    }
+    let physics = app.world().resource::<Physics>();
+    assert_eq!(physics.hinge(tree, "link").unwrap().0, 0.0);
+    assert_eq!(physics.touching_itself(tree).count(), 0);
+}
