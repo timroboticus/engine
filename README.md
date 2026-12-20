@@ -26,7 +26,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
-  of one tree's own bodies that touched, `hinge(root, body_name) -> (angle, velocity)` in rad and
+  of one tree's own bodies that touched, `bodies_touching(root) -> (body, entity)` pairs of one of its bodies and the static geom
+  or other tree that it touches now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
@@ -46,7 +47,8 @@ What is simulated, in the Bevy frame:
   center, inertia_kg_m2 })` gives its mass properties, such as from CAD, instead of those of its geoms.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
   frictionloss, limits_rad, start_rad }` (`JointDef::hinge(axis)` turns freely; loads below
-  `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`. Contacts between a body and its parent are ignored.
+  `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`. Contacts between a body and its parent are ignored, also if
+  the parent is fixed in the world.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's
