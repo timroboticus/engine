@@ -25,7 +25,7 @@ pub use control::CameraSettings;
 pub use render::Renderer;
 pub use spec::{Calibration, CameraSpec, DepthSpec};
 
-use crate::circuit::{Circuit, SampleClock};
+use crate::circuit::{Circuit, SampleClock, TagPicture};
 use crate::light::Lamp;
 use crate::sim::{Physics, TIMESTEP_HZ};
 use control::AutoControl;
@@ -157,6 +157,8 @@ pub struct CameraState {
     /// The newest one that the computer has received.
     pub picture: Option<Arc<Picture>>,
     pub depth: Option<Arc<DepthPicture>>,
+    /// The newest look for tags, if any were asked for.
+    pub tags: Option<TagPicture>,
 }
 
 /// A camera on a robot.

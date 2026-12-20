@@ -20,7 +20,7 @@ use crate::sim::Data;
 pub(crate) struct SampleClock(f32);
 
 impl SampleClock {
-    fn due(&mut self, now: f32, rate_hz: f32) -> bool {
+    pub fn due(&mut self, now: f32, rate_hz: f32) -> bool {
         if now + 1e-6 < self.0 {
             return false;
         }
@@ -52,7 +52,7 @@ pub fn encoder_counts_per_rad(encoder: &Model, motor: &Model) -> Option<f32> {
 }
 
 impl Circuit {
-    fn body_pose(data: &Data, body: usize) -> Transform {
+    pub(super) fn body_pose(data: &Data, body: usize) -> Transform {
         Transform::from_translation(vec_from_mj(&data.xpos()[body]))
             .with_rotation(quat_from_mj(&data.xquat()[body]))
     }
@@ -115,6 +115,7 @@ impl Circuit {
         }
 
         self.measure_depth(data, rng);
+        self.read_tags(data, rng);
         for k in 0..self.imu_mounts.len() {
             let part = self.imu_mounts[k].part;
             let Model::Imu {
@@ -257,7 +258,7 @@ impl Circuit {
 
 /// Distance along a ray to the first geom not in `own` bodies, within `max`. `mount` is the body
 /// the ray starts on.
-fn cast(
+pub(super) fn cast(
     data: &mut Data,
     origin: Vec3,
     dir: Vec3,

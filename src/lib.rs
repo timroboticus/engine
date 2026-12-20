@@ -29,8 +29,8 @@ pub mod prelude {
     pub use crate::catalog::{Level, MaterialSpec, Model, PartCatalog, PartSpec, Pin};
     pub use crate::circuit::{
         AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading,
-        JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio,
-        encoder_counts_per_rad,
+        JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio, Tag, TagFormat,
+        TagPicture, TagSeen, encoder_counts_per_rad,
     };
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};

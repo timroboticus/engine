@@ -121,6 +121,11 @@ balance, colour, tone curve).
   `Circuit::set_depth_format(DepthFormat { width, height, rate_hz })`; `CircuitState.cameras[part].depth` is the
   newest `DepthPicture { width, height, distances_m, taken_s }`, along the camera's axis, NaN where nothing is in
   range. Not modelled: blind spots beside near things, and surfaces that are hard to see.
+- `Circuit::look_for_tags(tags, TagFormat)`: every camera of the robot looks for these printed squares, such as
+  AprilTags (`Tag { id, size_m, pose }`, facing along +Z, fixed in the world). `CircuitState.cameras[part].tags` is the
+  newest `TagPicture { seen, taken_s }`, with `TagSeen { id, position_m }` from the lens. This is worked out from where
+  things are, without pictures or the GPU: a tag is missed when it is not whole in the picture, too small in it, hidden in its
+  middle, or blurred because the camera turns too fast. The numbers of `TagFormat` are estimates. Not modelled: light, and mistakes.
 - `Circuit::set_filming(false)`: no colour pictures, for when only depth is needed.
 - `CameraSpec`: what a part needs, from its datasheet and calibration (libcamera's tuning files).
 - The same seed gives the same pictures on the same GPU and driver, in any batch. Other GPUs may
@@ -227,7 +232,7 @@ the value itself or `None`.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.
-  `ProgramIo`: `imu(device)`, `joint(drive)`, `depth(camera)` (only what is powered and reaches that computer), `time_s` and
+  `ProgramIo`: `imu(device)`, `joint(drive)`, `depth(camera)`, `tags(camera)` (only what is powered and reaches that computer), `time_s` and
   `operator`, the newest `send_command`.
 - `ImuReading { accel_mps2, gyro_rad_s, up }`: `up` points away from the ground, from sensors with a
   `tilt_error_deg`, which is drawn once per robot.

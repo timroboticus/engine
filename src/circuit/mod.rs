@@ -8,6 +8,7 @@ mod optics;
 mod power;
 mod program;
 mod sensors;
+mod tags;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -20,6 +21,7 @@ pub use mcu::{Controller, McuIo, Radio};
 pub use motors::DcMotorParams;
 pub use program::{Program, ProgramIo};
 pub use sensors::encoder_counts_per_rad;
+pub use tags::{Tag, TagFormat, TagPicture, TagSeen};
 
 use crate::assembly::Netlist;
 use crate::camera::{CameraMount, CameraState};
@@ -34,6 +36,7 @@ use power::PowerNet;
 use program::Running;
 pub(crate) use sensors::SampleClock;
 use sensors::{EncoderMount, cone};
+use tags::TagReader;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuReading {
@@ -127,6 +130,7 @@ pub struct Circuit {
     operator: PolicyCommand,
     encoders: Vec<EncoderMount>,
     pub(crate) cameras: Vec<CameraMount>,
+    tags: TagReader,
     films: bool,
     lamps: Vec<LampMount>,
     power: PowerNet,
@@ -168,6 +172,7 @@ impl Circuit {
             operator: PolicyCommand::default(),
             encoders: Vec::new(),
             cameras: Vec::new(),
+            tags: TagReader::default(),
             films: true,
             lamps: Vec::new(),
             next_tick_s: 0.0,

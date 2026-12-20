@@ -115,6 +115,47 @@ fn a_depth_camera_measures_along_its_axis() {
 }
 
 #[test]
+fn a_camera_reads_tags_that_it_can_see() {
+    let seen = |yaw: f32, hidden: bool| {
+        let mut app = headless_app(0);
+        let world = app.world_mut();
+        let wall = GeomDef::new(
+            "wall",
+            Shape::Box(Vec3::new(1.0, 1.0, 0.1)),
+            0.0,
+            parts::abs(),
+        );
+        let z = if hidden { -1.0 } else { -3.0 };
+        world.spawn((StaticGeom(wall), Transform::from_xyz(0.0, 0.0, z)));
+        let mut circuit = parts::circuit(PictureFormat::default(), true);
+        circuit.set_filming(false);
+        let tag = Tag {
+            id: 7,
+            size_m: 0.16,
+            pose: Transform::from_xyz(0.2, 0.0, -2.0),
+        };
+        circuit.look_for_tags(vec![tag], TagFormat::default());
+        let pose = Transform::from_rotation(Quat::from_rotation_y(yaw));
+        world.spawn((parts::rig(pose, JointDef::Fixed), circuit));
+        app.finish();
+        app.cleanup();
+        for _ in 0..20 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let circuit = world.query::<&Circuit>().single(world).unwrap();
+        let state = &circuit.state.cameras[&parts::CAMERA_PART];
+        state.tags.clone().unwrap().seen
+    };
+    let ahead = seen(0.0, false);
+    assert_eq!(ahead[0].id, 7);
+    let off = ahead[0].position_m - Vec3::new(0.2, 0.0, -1.949);
+    assert!(off.length() < 0.05, "{off}");
+    assert!(seen(0.0, true).is_empty(), "behind a wall");
+    assert!(seen(1.0, false).is_empty(), "out of the picture");
+}
+
+#[test]
 fn a_camera_needs_a_computer() {
     let mut catalog = PartCatalog::default();
     catalog

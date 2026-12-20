@@ -1,6 +1,6 @@
 //! A program on the onboard computer, such as a policy that walks.
 
-use super::{Circuit, CircuitState, ImuReading, JointReading};
+use super::{Circuit, CircuitState, ImuReading, JointReading, TagPicture};
 use crate::assembly::Netlist;
 use crate::camera::DepthPicture;
 use crate::computer::PolicyCommand;
@@ -42,6 +42,15 @@ impl ProgramIo<'_> {
         let here = self.netlist.camera_host.get(&i) == Some(&self.computer);
         let depth = self.state.cameras.get(&i)?.depth.as_deref();
         depth.filter(|_| here && self.state.powered[i])
+    }
+
+    /// The tags in the newest picture that was searched for them, see
+    /// [`Circuit::look_for_tags`].
+    pub fn tags(&self, device: &str) -> Option<&TagPicture> {
+        let (i, _) = self.netlist.part(device)?;
+        let here = self.netlist.camera_host.get(&i) == Some(&self.computer);
+        let tags = self.state.cameras.get(&i)?.tags.as_ref();
+        tags.filter(|_| here && self.state.powered[i])
     }
 
     /// What the named drive measures of its joint.
