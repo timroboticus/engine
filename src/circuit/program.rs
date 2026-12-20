@@ -28,12 +28,19 @@ pub struct ProgramIo<'a> {
 impl ProgramIo<'_> {
     pub fn imu(&self, device: &str) -> Option<ImuReading> {
         let (i, _) = self.netlist.part(device)?;
-        let here = self.netlist.usb_host.get(&i) == Some(&self.computer);
+        let here = self.netlist.host(i) == Some(self.computer);
         self.state
             .imus
             .get(&i)
             .copied()
             .filter(|_| here && self.state.powered[i])
+    }
+
+    /// Whether a switch is closed.
+    pub fn switch(&self, device: &str) -> Option<bool> {
+        let (i, _) = self.netlist.part(device)?;
+        let here = self.netlist.host(i) == Some(self.computer);
+        self.state.switches.get(&i).copied().filter(|_| here)
     }
 
     /// The newest distances that a depth camera has delivered.

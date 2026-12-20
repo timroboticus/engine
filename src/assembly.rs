@@ -116,12 +116,20 @@ pub struct Netlist {
     pub camera_host: BTreeMap<usize, usize>,
     /// USB device -> computer part, also through hubs.
     pub usb_host: BTreeMap<usize, usize>,
+    /// Sensor whose interface pins are wired to a computer -> that computer.
+    pub wired_host: BTreeMap<usize, usize>,
     pub drives: BTreeMap<usize, DriveLink>,
 }
 
 impl Netlist {
     pub fn part(&self, name: &str) -> Option<(usize, &PartSpec)> {
         self.index.get(name).map(|&i| (i, &self.parts[i].1))
+    }
+
+    /// The computer that reads a sensor, over USB or its own pins.
+    pub fn host(&self, sensor: usize) -> Option<usize> {
+        let over_usb = self.usb_host.get(&sensor);
+        over_usb.or(self.wired_host.get(&sensor)).copied()
     }
 
     pub fn name(&self, part: usize) -> &str {
@@ -157,6 +165,7 @@ impl Netlist {
             motor_channel: BTreeMap::new(),
             camera_host: BTreeMap::new(),
             usb_host: BTreeMap::new(),
+            wired_host: BTreeMap::new(),
             drives: BTreeMap::new(),
         };
         let mut checker = Checker::new();
@@ -412,8 +421,7 @@ impl Checker {
         check_motors(net, &self.motor_links, max_duty, report);
         check_drives(net, nets.values(), can_ids, report);
 
-        let reach = |checker: &mut Checker, from: &PinId| -> Option<PinId> {
-            let controller = net.controller?;
+        let reach = |checker: &mut Checker, from: &PinId, to: usize| -> Option<PinId> {
             let mut seen = BTreeSet::new();
             let mut queue = VecDeque::from([from.clone()]);
             while let Some(pin) = queue.pop_front() {
@@ -426,7 +434,7 @@ impl Checker {
                     .cloned()
                     .unwrap_or_else(|| vec![pin.clone()]);
                 for member in &members {
-                    if member.0 == controller {
+                    if member.0 == to {
                         return Some(member.clone());
                     }
                     for (a, b) in &shifter_links {
@@ -441,6 +449,9 @@ impl Checker {
             None
         };
 
+        let computers: Vec<usize> = (0..net.parts.len())
+            .filter(|&i| matches!(net.parts[i].1.model, Model::Computer { .. }))
+            .collect();
         let mut pwm_pins = BTreeSet::new();
         for i in 0..net.parts.len() {
             let spec = net.parts[i].1.clone();
@@ -450,9 +461,18 @@ impl Checker {
             match &spec.model {
                 // Its devices are on USB, and nobody has to talk to it.
                 Model::Computer { .. } if net.controller.is_none() => {}
+                Model::Imu { interface, .. } | Model::Switch { interface, .. }
+                    if let Some(&computer) = computers.iter().find(|&&computer| {
+                        let mut pins = interface.iter();
+                        pins.all(|pin| reach(self, &(i, pin.clone()), computer).is_some())
+                    }) =>
+                {
+                    net.wired_host.insert(i, computer);
+                }
                 Model::RangeSensor { interface, .. }
                 | Model::Computer { interface, .. }
                 | Model::Imu { interface, .. }
+                | Model::Switch { interface, .. }
                 | Model::Encoder { interface, .. } => {
                     let mut ok = true;
                     for pin in interface {
@@ -464,7 +484,10 @@ impl Checker {
                             }
                             continue;
                         }
-                        if reach(self, &(i, pin.clone())).is_none() {
+                        let wired = net
+                            .controller
+                            .and_then(|c| reach(self, &(i, pin.clone()), c));
+                        if wired.is_none() {
                             ok = false;
                             report.error(format!(
                                 "{} is not connected to a microcontroller, so {} can't be read",
@@ -485,7 +508,7 @@ impl Checker {
                     net.driver_inputs.insert(id, InputSource::High);
                     continue;
                 }
-                match reach(self, &id) {
+                match net.controller.and_then(|c| reach(self, &id, c)) {
                     Some(mcu_pin) => {
                         if matches!(net.pin(&mcu_pin), Pin::Signal { dir: Dir::In, .. }) {
                             report.error(format!(

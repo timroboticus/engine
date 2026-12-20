@@ -368,3 +368,104 @@ fn a_bolted_base_leaves_room_for_its_first_link() {
     assert_eq!(physics.hinge(tree, "link").unwrap().0, 0.0);
     assert_eq!(physics.touching_itself(tree).count(), 0);
 }
+
+#[test]
+fn a_computer_reads_the_sensors_on_its_own_pins() {
+    let level = "Fixed(high_v: 3.3, max_in_v: 3.6, min_high_v: 2.0)";
+    let pi = format!(
+        r#"(id: "pi", name: "computer", manufacturer: "test", datasheet: "-", mass_kg: 0.3,
+        size_m: (0.1, 0.04, 0.1), material: "abs", pins: {{ "IN": PowerIn,
+            "I2C": I2c(address: None, level: {level}), "GPIO": Signal(dir: In, level: {level}) }},
+        power: [(pin: "IN", min_v: 10.0, max_v: 30.0, current_a: 0.5)],
+        model: Computer(interface: [], supply: "IN", full_load_extra_a: 0.5, gflops: 40.0,
+            inference_efficiency: 0.25, overhead_s: 0.0005,
+            thermal: (resistance_k_per_w: 2.0, heat_capacity_j_per_k: 200.0, throttle_start_c: 90.0,
+                throttle_full_c: 100.0, throttled_speed: 0.5, shutdown_c: 110.0)))"#
+    );
+    let gyro = format!(
+        r#"(id: "gyro", name: "I2C IMU", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+        size_m: (0.02, 0.01, 0.02), material: "abs",
+        pins: {{ "I2C": I2c(address: Some(0x28), level: {level}) }},
+        model: Imu(interface: ["I2C"], rate_hz: 100.0, accel_range_g: 4.0, gyro_range_dps: 2000.0,
+            accel_noise_g_per_sqrt_hz: 0.0, gyro_noise_dps_per_sqrt_hz: 0.0, tilt_error_deg: Some(0.0)))"#
+    );
+    let switch = format!(
+        r#"(id: "switch", name: "switch", manufacturer: "test", datasheet: "-", mass_kg: 0.001,
+        size_m: (0.02, 0.01, 0.01), material: "abs",
+        pins: {{ "OUT": Signal(dir: Out, level: {level}) }},
+        model: Switch(interface: ["OUT"], operating_force_n: 1.5, releasing_force_n: 0.3))"#
+    );
+    let mut catalog = PartCatalog::default();
+    for text in [PARTS[0], &pi, &gyro, &switch] {
+        catalog.add_part_ron("part", text).unwrap();
+    }
+    let part = |name: &str| PartInstance {
+        name: name.into(),
+        part: name.into(),
+    };
+    let build = |wires: &[(&str, &str)]| {
+        let assembly = Assembly {
+            parts: ["pack", "pi", "gyro", "switch"].map(part).into(),
+            wires: wires.iter().map(|w| (w.0.into(), w.1.into())).collect(),
+            ..Default::default()
+        };
+        Netlist::build(&assembly, &catalog)
+    };
+    let wires = [
+        ("pack.+", "pi.IN"),
+        ("pi.I2C", "gyro.I2C"),
+        ("pi.GPIO", "switch.OUT"),
+    ];
+    assert!(build(&wires[..2]).1.to_string().contains("switch.OUT"));
+    let net = build(&wires).0.unwrap();
+
+    struct Feel(Arc<Mutex<Vec<bool>>>);
+    impl Program for Feel {
+        fn rate_hz(&self) -> f32 {
+            50.0
+        }
+        fn tick(&mut self, io: &ProgramIo) -> PolicyCommand {
+            if io.imu("gyro").is_some() {
+                self.0.lock().unwrap().extend(io.switch("switch"));
+            }
+            PolicyCommand::default()
+        }
+    }
+    let felt = |mass_kg: f32| {
+        let plastic = MaterialSpec {
+            id: "abs".into(),
+            density_kg_m3: 1000.0,
+            friction: 0.4,
+            restitution: 0.0,
+            roughness: None,
+            source: String::new(),
+        };
+        let cube = |name: &str, mass_kg| {
+            GeomDef::new(name, Shape::Box(Vec3::splat(0.1)), mass_kg, plastic.clone())
+        };
+        let mut foot = BodyDef::new("foot", JointDef::Free).at(Transform::from_xyz(0.0, 0.3, 0.0));
+        foot.geoms.push(cube("foot", mass_kg));
+        let mut circuit = Circuit::new(net.clone(), ());
+        circuit.mount("gyro", "foot", Transform::IDENTITY).unwrap();
+        circuit
+            .mount("switch", "foot", Transform::IDENTITY)
+            .unwrap();
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        circuit.set_program("pi", Feel(closed.clone())).unwrap();
+        let mut app = headless_app(0);
+        app.world_mut().spawn((BodyTree(foot), circuit));
+        app.world_mut().spawn((
+            StaticGeom(cube("floor", 0.0)),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+        ));
+        app.finish();
+        app.cleanup();
+        for _ in 0..90 {
+            app.update();
+        }
+        let closed = closed.lock().unwrap();
+        (closed[0], *closed.last().unwrap())
+    };
+    assert_eq!(felt(1.0), (false, true), "10 N in the end");
+    assert_eq!(felt(0.02), (false, false), "0.2 N in the end");
+}

@@ -118,6 +118,7 @@ impl Circuit {
             self.state.ranges_m.insert(part, reading);
         }
 
+        self.press_switches(data);
         self.measure_depth(data, rng);
         self.read_tags(data, rng);
         for k in 0..self.imu_mounts.len() {
@@ -181,6 +182,38 @@ impl Circuit {
                     up,
                 },
             );
+        }
+    }
+
+    fn press_switches(&mut self, data: &Data) {
+        if self.switches.is_empty() {
+            return;
+        }
+        let owner = data.model().geom_bodyid();
+        for ((part, _), body) in self.switches.iter().zip(&self.links.switch_bodies) {
+            let (
+                Some(body),
+                Model::Switch {
+                    operating_force_n,
+                    releasing_force_n,
+                    ..
+                },
+            ) = (*body, &self.netlist.parts[*part].1.model)
+            else {
+                continue;
+            };
+            let contacts = data.contact().iter().enumerate();
+            let pressed_n: f64 = contacts
+                .filter(|(_, c)| c.geom.iter().any(|&g| owner[g as usize] as usize == body))
+                .map(|(i, _)| data.contact_force(i)[0])
+                .sum();
+            let closed = self.state.switches.entry(*part).or_insert(false);
+            let needed_n = if *closed {
+                releasing_force_n
+            } else {
+                operating_force_n
+            };
+            *closed = pressed_n as f32 >= *needed_n;
         }
     }
 

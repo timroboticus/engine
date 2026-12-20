@@ -167,7 +167,7 @@ balance, colour, tone curve).
 - `Pin`: `PowerIn`, `PowerOut(Battery | Mains{..} | Regulated{..})`, `Signal{dir, level, pwm}`,
   `I2c{address, level}`, `Can`, `Usb`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
-- `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
+- `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Switch`, `Encoder`, `DcMotor`,
   `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `OmniWheel`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
@@ -177,7 +177,7 @@ balance, colour, tone curve).
 - Parts without electrical pins (casters, wheels) may omit `pins`.
 
 Fields of a part file. Units are in the names; `interface` lists the pins that must reach the
-microcontroller, or for a `Usb` pin a computer, `supply` the power pin that the rest is drawn from. Write a value that may be absent as
+microcontroller, or for a `Usb` pin a computer (an `Imu` or `Switch` can also be wired to a computer's own pins), `supply` the power pin that the rest is drawn from. Write a value that may be absent as
 the value itself or `None`.
 
 | Where | Fields |
@@ -190,6 +190,7 @@ the value itself or `None`.
 | `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
 | `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m`, `optical` (measures with light, which dust weakens; false by default) |
 | `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz`, `tilt_error_deg` (typical error of the tilt that it works out itself; omitted if it only measures) |
+| `Switch` | closes while enough force presses on the body that it is built into, such as a foot: `interface`, `operating_force_n`, `releasing_force_n` (below which it opens again) |
 | `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox) |
 | `DcMotor` | `rated_v`, and at that voltage, at the output shaft: `free_speed_rpm`, `free_current_a`, `stall_torque_nm`, `stall_current_a`; `gear_ratio`, `rotor_inertia_kg_m2` (before the gearbox) |
 | `MotorDriver` | `motor_supply` (pin), `channels`: a list of `(in1, in2, pwm, out)` pins, `standby` (pin that enables it, or `None`), `continuous_current_a`, `peak_current_a` |
@@ -256,7 +257,7 @@ the value itself or `None`.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.
-  `ProgramIo`: `imu(device)`, `joint(drive)`, `depth(camera)`, `tags(camera)` (only what is powered and reaches that computer), `time_s` and
+  `ProgramIo`: `imu(device)`, `switch(device)`, `joint(drive)`, `depth(camera)`, `tags(camera)` (only what is powered and reaches that computer), `time_s` and
   `operator`, the newest `send_command`.
 - `ImuReading { accel_mps2, gyro_rad_s, up }`: `up` points away from the ground, from sensors with a
   `tilt_error_deg`, which is drawn once per robot.

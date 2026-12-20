@@ -164,6 +164,14 @@ pub enum Model {
         #[serde(default)]
         tilt_error_deg: Option<f32>,
     },
+    /// Closes while enough force presses on what it is built into, such as a foot on the ground.
+    Switch {
+        interface: Vec<String>,
+        /// Force at which it closes.
+        operating_force_n: f32,
+        /// Force below which it opens again.
+        releasing_force_n: f32,
+    },
     /// Quadrature encoder on a motor shaft.
     Encoder {
         interface: Vec<String>,

@@ -71,6 +71,8 @@ pub struct CircuitState {
     /// Rays of the last range measurement: (from, to, hit).
     pub rays: BTreeMap<usize, Vec<(Vec3, Vec3, bool)>>,
     pub imus: BTreeMap<usize, ImuReading>,
+    /// Whether each switch is closed.
+    pub switches: BTreeMap<usize, bool>,
     pub encoder_counts: BTreeMap<usize, i64>,
     pub motors: BTreeMap<usize, MotorState>,
     /// What each joint drive measures, while it is on.
@@ -110,6 +112,7 @@ struct Links {
     camera_bodies: Vec<Option<usize>>,
     /// Per IMU: accelerometer and gyro sensor addresses, and its body.
     imus: Vec<Option<(usize, usize, usize)>>,
+    switch_bodies: Vec<Option<usize>>,
     own_bodies: HashSet<usize>,
 }
 
@@ -124,6 +127,8 @@ pub struct Circuit {
     controller: Box<dyn Controller>,
     range_mounts: Vec<SensorMount>,
     imu_mounts: Vec<SensorMount>,
+    /// Parts and the bodies that they are built into.
+    switches: Vec<(usize, String)>,
     motors: Vec<MotorMount>,
     joints: Vec<JointMount>,
     program: Option<Running>,
@@ -169,6 +174,7 @@ impl Circuit {
             controller: Box::new(controller),
             range_mounts: Vec::new(),
             imu_mounts: Vec::new(),
+            switches: Vec::new(),
             motors: Vec::new(),
             joints: Vec::new(),
             program: None,
@@ -210,6 +216,7 @@ impl Circuit {
         match spec.model {
             Model::RangeSensor { .. } => self.mount_range_sensor(name, body, front),
             Model::Imu { .. } => self.mount_imu(name, body, center),
+            Model::Switch { .. } => self.mount_switch(name, body),
             Model::Camera(_) => self.mount_camera(name, body, front),
             Model::Lamp { .. } => self.mount_lamp(name, body, front),
             _ => Ok(()),
@@ -248,6 +255,13 @@ impl Circuit {
             cone: Vec::new(),
             tilt: None,
         });
+        Ok(())
+    }
+
+    /// Builds a switch into `body`, where it feels everything that presses on that body.
+    pub fn mount_switch(&mut self, name: &str, body: &str) -> Result<(), String> {
+        let part = self.part_with(name, |m| matches!(m, Model::Switch { .. }))?;
+        self.switches.push((part, body.into()));
         Ok(())
     }
 
@@ -401,6 +415,7 @@ impl Circuit {
             range_bodies,
             camera_bodies: self.cameras.iter().map(|c| ids.body(&c.body)).collect(),
             imus,
+            switch_bodies: self.switches.iter().map(|s| ids.body(&s.1)).collect(),
             own_bodies,
         };
     }
