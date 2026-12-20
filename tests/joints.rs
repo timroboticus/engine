@@ -148,6 +148,7 @@ fn run(
         peak_torque_nm: 8.0,
         peak_channel: Some(4),
         channel: 3,
+        by_speed: false,
     };
     circuit.mount_joint("drive", "arm", control).unwrap();
     let on_its_side = Transform::from_rotation(Quat::from_rotation_z(0.5));
@@ -282,7 +283,7 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let servo = net.part("servo").unwrap().0;
 
-    let hold = |mass_kg: f32| {
+    let hold = |mass_kg: f32, target: f32, by_speed: bool| {
         let up = Transform::from_xyz(0.0, 1.0, 0.0);
         let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
         let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
@@ -302,10 +303,11 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
             peak_torque_nm: 10.0,
             peak_channel: None,
             channel: 3,
+            by_speed,
         };
         circuit.mount_joint("servo", "arm", control).unwrap();
         let program = Hold {
-            target: 0.0,
+            target,
             peak: false,
             seen: Seen::default(),
         };
@@ -320,11 +322,17 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
         let state = &app.world().get::<Circuit>(robot).unwrap().state;
         (state.joints[&servo].angle_rad, state.motors[&servo])
     };
-    let (sag, motor) = hold(0.5);
+    let (sag, motor) = hold(0.5, 0.0, false);
     assert!((-0.07..-0.02).contains(&sag), "{sag} rad");
     assert!(motor.supply_current_a > 0.05, "holding costs current");
-    let (sag, _) = hold(3.0);
+    let (sag, _) = hold(3.0, 0.0, false);
     assert!(sag < -0.5, "2.9 N·m are too much: {sag} rad");
+    let (angle, motor) = hold(0.01, 3.0, true);
+    assert!(
+        (motor.speed_rad_s - 3.0).abs() < 0.05 && (angle - 9.0).abs() < 0.2,
+        "{} rad/s, {angle} rad",
+        motor.speed_rad_s
+    );
 }
 
 #[test]

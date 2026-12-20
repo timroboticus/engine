@@ -27,6 +27,10 @@ pub struct JointControl {
     pub peak_channel: Option<usize>,
     /// Which number of the computer's command is this joint's angle.
     pub channel: usize,
+    /// For a servo in its wheel mode: the command is a speed (rad/s) and the joint turns without end. The
+    /// stiffness then makes up for what it lags behind, as the integral part of a speed control does.
+    #[serde(default)]
+    pub by_speed: bool,
 }
 
 /// What a drive measures of its joint.
@@ -115,6 +119,8 @@ pub(super) struct JointMount {
     peak_current_a: f32,
     /// Of the joint, per step of the encoder.
     resolution_rad: f32,
+    /// By speed: where the joint would be without a load.
+    aim_rad: Option<f32>,
 }
 
 impl JointMount {
@@ -159,6 +165,7 @@ impl JointMount {
             supply: power.id(&(drive, supply.clone())),
             peak_current_a,
             resolution_rad: TAU / (counts_per_motor_rev * control.gear_ratio),
+            aim_rad: None,
         })
     }
 
@@ -178,13 +185,12 @@ impl JointMount {
 
 impl Circuit {
     pub(super) fn drive_joints(&mut self, data: &mut Data) {
-        for (mount, link) in self.joints.iter().zip(&self.links.joints) {
+        let dt = data.model().ffi().opt.timestep as f32;
+        for (mount, link) in self.joints.iter_mut().zip(&self.links.joints) {
             let &Some((actuator, qpos, dof)) = link else {
                 continue;
             };
-            let JointMount {
-                control, params, ..
-            } = mount;
+            let (control, params) = (mount.control, mount.params);
             let speed = data.qvel()[dof] as f32;
             let counts = (data.qpos()[qpos] as f32 / mount.resolution_rad).round();
             let on = self.state.powered[mount.drive] && self.state.powered[mount.encoder];
@@ -224,9 +230,17 @@ impl Circuit {
                 speed_rad_s: speed,
                 ..Default::default()
             };
-            if let Some(target) = target.filter(|_| on && volts > 0.0) {
-                let wanted = (control.stiffness_nm_per_rad * (target - angle)
-                    - control.damping_nm_s_per_rad * speed)
+            let target = target.filter(|_| on && volts > 0.0);
+            let goal = target.filter(|_| control.by_speed).map(|target| {
+                let lag = mount.aim_rad.map_or(0.0, |aim| aim + target * dt - angle);
+                let most = limit / control.stiffness_nm_per_rad.max(1e-6);
+                (angle + lag.clamp(-most, most), target)
+            });
+            mount.aim_rad = goal.map(|(aim, _)| aim);
+            if let Some(target) = target {
+                let (aim, target_speed) = goal.unwrap_or((target, 0.0));
+                let wanted = (control.stiffness_nm_per_rad * (aim - angle)
+                    - control.damping_nm_s_per_rad * (speed - target_speed))
                     .clamp(-limit, limit);
                 let induced = params.induced * speed * control.gear_ratio;
                 let reach = volts * params.reach;

@@ -39,7 +39,7 @@ pub mod prelude {
     pub use crate::panels::{Mark, Panel, Panels};
     pub use crate::scene::{
         BodyDef, BodyTree, GeomDef, Inertial, JointDef, Shape, SimBody, StaticGeom, TreeBodies,
-        ball_caster,
+        ball_caster, omni_wheel,
     };
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,

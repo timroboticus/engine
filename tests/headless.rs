@@ -366,3 +366,55 @@ fn plate_rests_on_ball_casters_at_their_height() {
     assert!((bottom - 0.024).abs() < 0.001, "plate bottom at {bottom} m");
     assert!(pose.up().y > 0.9999, "plate should be level");
 }
+
+const OMNI: &str = r#"(
+    id: "omni", name: "omni wheel", manufacturer: "test", datasheet: "-", mass_kg: 0.2,
+    size_m: (0.1, 0.04, 0.1), material: "abs",
+    model: OmniWheel(diameter_m: 0.1, plates: 2, plate_spacing_m: 0.019, rollers_per_plate: 6,
+        roller_length_m: 0.029, roller_diameter_m: 0.02, roller_mass_kg: 0.008, roller_material: "rubber"),
+)"#;
+
+#[test]
+fn an_omni_wheel_that_stands_still_rolls_along_its_axle() {
+    let mut catalog = PartCatalog::default();
+    catalog.add_part_ron("omni", OMNI).unwrap();
+    for id in ["abs", "rubber"] {
+        catalog.materials.insert(id.into(), concrete());
+    }
+    let slides = |by_mps: Vec3| {
+        let mut app = headless_app(0);
+        app.add_plugins(ArenaPlugin::default());
+        let mut cart =
+            BodyDef::new("cart", JointDef::Free).at(Transform::from_xyz(0.0, 0.051, 0.0));
+        for (i, (x, z)) in [(0.1, 0.1), (-0.1, 0.1), (0.0, -0.1)].iter().enumerate() {
+            let across =
+                Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+            let name = format!("wheel {i}");
+            let (geoms, rollers) =
+                omni_wheel(&name, &catalog.parts["omni"], &catalog.materials).unwrap();
+            let mut wheel =
+                BodyDef::new(name, JointDef::Fixed).at(Transform::from_xyz(*x, 0.0, *z) * across);
+            wheel.geoms = geoms;
+            wheel.children = rollers;
+            cart.children.push(wheel);
+        }
+        assert!((cart.total_mass() - 0.6).abs() < 1e-4);
+        let cart = app.world_mut().spawn(BodyTree(cart)).id();
+        app.finish();
+        app.cleanup();
+        for _ in 0..30 {
+            app.update();
+        }
+        let place = |app: &App| app.world().get::<Transform>(cart).unwrap().translation;
+        let start = place(&app);
+        app.world_mut()
+            .resource_mut::<Physics>()
+            .shove(cart, by_mps);
+        for _ in 0..60 {
+            app.update();
+        }
+        place(&app).distance(start)
+    };
+    let (along, across) = (slides(Vec3::X * 0.5), slides(Vec3::Z * 0.5));
+    assert!(along > 0.4 && across < 0.05, "{along} m, {across} m");
+}
