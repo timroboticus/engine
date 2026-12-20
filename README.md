@@ -217,7 +217,7 @@ the value itself or `None`.
   inputs not driven or driven by an input-only pin, PWM on non-PWM pins or too many PWM channels, motors without a driver,
   cameras without a computer, joint drives without a motor, an encoder or a CAN bus that reaches a
   computer, or with the number of another on their bus, USB plugs without a port. A robot without a
-  microcontroller is fine if nothing needs one.
+  microcontroller is fine if nothing needs one; its computer's `interface` then stays free.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
 - `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,

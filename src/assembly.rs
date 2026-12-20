@@ -447,6 +447,8 @@ impl Checker {
                 continue;
             }
             match &spec.model {
+                // Its devices are on USB, and nobody has to talk to it.
+                Model::Computer { .. } if net.controller.is_none() => {}
                 Model::RangeSensor { interface, .. }
                 | Model::Computer { interface, .. }
                 | Model::Imu { interface, .. }
