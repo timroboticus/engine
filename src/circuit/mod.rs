@@ -29,6 +29,7 @@ use crate::catalog::Model;
 use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::sim::{Data, JointExtras, ModelIds};
+use crate::weather::Weather;
 use joints::JointMount;
 use motors::Drive;
 use optics::LampMount;
@@ -139,6 +140,8 @@ pub struct Circuit {
     controller_was_on: bool,
     workload: Workload,
     vision: Option<Vision>,
+    airflow_mps: f32,
+    haze_per_m: f32,
     links: Links,
 }
 
@@ -180,6 +183,8 @@ impl Circuit {
             controller_was_on: false,
             workload: Workload::default(),
             vision: None,
+            airflow_mps: 0.0,
+            haze_per_m: 0.0,
             links: Links::default(),
         }
     }
@@ -406,6 +411,17 @@ impl Circuit {
                 .battery_soc
                 .insert(i, f64::from(soc.clamp(0.0, 1.0)));
         }
+    }
+
+    /// Puts the robot into this weather. The simulation does so before every step; only
+    /// [`Circuit::warm_up`] needs to know it earlier.
+    pub fn expose(&mut self, weather: &Weather) {
+        self.set_air(weather.wind_mps.length(), weather.haze_per_m());
+    }
+
+    pub(crate) fn set_air(&mut self, airflow_mps: f32, haze_per_m: f32) {
+        self.airflow_mps = airflow_mps;
+        self.haze_per_m = haze_per_m;
     }
 
     /// The model that the onboard computers run.

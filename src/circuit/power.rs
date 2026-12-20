@@ -354,16 +354,16 @@ impl Circuit {
     /// `rate_hz` for an hour, instead of starting cold.
     pub fn warm_up(&mut self, rate_hz: f32, ambient: AmbientTemperature) {
         for &(part, _, idle_a) in &self.power.computers {
-            let model = &self.netlist.parts[part].1.model;
-            if let Model::Computer { supply, .. } = model
-                && let Some(spec) = ComputerSpec::from_model(model)
+            let part_spec = &self.netlist.parts[part].1;
+            if let Model::Computer { supply, .. } = &part_spec.model
+                && let Some(spec) = ComputerSpec::from_part(part_spec)
                 && let Some((_, volts)) = self.netlist.voltage_range(&(part, supply.clone()))
                 && let Some(computer) = self.state.computers.get_mut(&part)
             {
                 let vision = self.vision;
                 let looking = vision.map_or(0.0, |v| spec.inference_s(v.workload) * v.rate_hz);
                 let work_s = spec.inference_s(self.workload) * rate_hz + looking;
-                computer.warm_up(&spec, work_s, ambient.0, volts, idle_a);
+                computer.warm_up(&spec, work_s, ambient.0, self.airflow_mps, volts, idle_a);
             }
         }
     }
@@ -373,7 +373,7 @@ impl Circuit {
             let volts = self.power.voltage(&self.state, supply);
             let powered = self.state.powered[part];
             let (Some(spec), Some(computer)) = (
-                ComputerSpec::from_model(&self.netlist.parts[part].1.model),
+                ComputerSpec::from_part(&self.netlist.parts[part].1),
                 self.state.computers.get_mut(&part),
             ) else {
                 continue;
@@ -388,7 +388,7 @@ impl Circuit {
             } else {
                 computer.stop();
             }
-            computer.heat(&spec, power_w, ambient_c, dt);
+            computer.heat(&spec, power_w, ambient_c, self.airflow_mps, dt);
         }
     }
 }

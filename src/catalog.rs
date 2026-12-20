@@ -147,6 +147,9 @@ pub enum Model {
         /// Standard deviation as a fraction of the distance.
         noise_fraction: f32,
         resolution_m: f32,
+        /// Measures with light, which dust weakens.
+        #[serde(default)]
+        optical: bool,
     },
     Imu {
         interface: Vec<String>,

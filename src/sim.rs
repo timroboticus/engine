@@ -9,6 +9,7 @@ use mujoco_rs::wrappers::mj_editing::{MjsBody, MjtLimited};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+use crate::arena::Floor;
 use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::light::{Lamp, Sky};
@@ -18,6 +19,7 @@ use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
 };
 use crate::visual::ShapeVisual;
+use crate::weather::{Air, Sail, Weather};
 
 /// ECS fixed-update rate: controllers, sensors and rendering see the world at this rate or
 /// faster; physics runs [`PHYSICS_HZ`] / [`TIMESTEP_HZ`] steps per fixed update.
@@ -40,10 +42,12 @@ impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(SimSeed(self.seed))
             .insert_resource(sensor_noise(self.seed))
+            .insert_resource(Air::new(self.seed))
             .insert_resource(Time::<Fixed>::from_hz(TIMESTEP_HZ))
             .init_resource::<Physics>()
             .init_resource::<AmbientTemperature>()
             .init_resource::<Sky>()
+            .init_resource::<Weather>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
@@ -57,6 +61,7 @@ fn sensor_noise(seed: u64) -> SimRng {
 pub fn reseed(world: &mut World, seed: u64) {
     world.insert_resource(SimSeed(seed));
     world.insert_resource(sensor_noise(seed));
+    world.insert_resource(Air::new(seed));
 }
 
 /// An app without window or renderer where every `update()` advances exactly one fixed step
@@ -101,6 +106,10 @@ pub struct Physics {
     /// Bodies of the same tree that touched: (tree, body, body).
     inner_touches: BTreeSet<(Entity, Entity, Entity)>,
     film: Film,
+    /// Worked out when the wind first blows.
+    sails: Option<Vec<Sail>>,
+    /// Whether MuJoCo still has forces of the wind.
+    blown: bool,
 }
 
 impl Default for Physics {
@@ -115,6 +124,8 @@ impl Default for Physics {
             touches: BTreeSet::new(),
             inner_touches: BTreeSet::new(),
             film: Film::default(),
+            sails: None,
+            blown: false,
         }
     }
 }
@@ -183,6 +194,41 @@ impl Physics {
                 }
             }
         }
+    }
+
+    /// Gets ready for wind, or takes its forces away once it is over.
+    fn catch_wind(&mut self, world: &World, windy: bool) {
+        if !windy {
+            if std::mem::take(&mut self.blown)
+                && let Some(data) = &mut self.data
+            {
+                data.xfrc_applied_mut().fill([0.0; 6]);
+            }
+            return;
+        }
+        self.blown = true;
+        let (None, Some(model)) = (&self.sails, self.model.as_deref()) else {
+            return;
+        };
+        let mut sails = Vec::new();
+        for &tree in &self.compiled {
+            let Some(BodyTree(root)) = world.get::<BodyTree>(tree) else {
+                continue;
+            };
+            let robot = world.get::<Circuit>(tree).is_some();
+            let weight_n = (!robot).then(|| root.total_mass() * 9.81);
+            let prefix = prefix(tree);
+            let ids = ModelIds { model, prefix };
+            let mut bodies = vec![root];
+            while let Some(def) = bodies.pop() {
+                bodies.extend(&def.children);
+                sails.extend(
+                    ids.body(&def.name)
+                        .and_then(|id| Sail::new(def, id, weight_n)),
+                );
+            }
+        }
+        self.sails = Some(sails);
     }
 
     /// Angle (rad, 0 in the pose in which the body is defined) and velocity (rad/s) of the hinge that the body named
@@ -326,14 +372,20 @@ fn describe(
     for (_, def) in &trees {
         add_meshes(&mut spec, &mut meshes, def);
     }
+    let dusty = world.resource::<Weather>().floor_friction;
     for (entity, geom, pose) in &statics {
+        let mut geom = GeomDef {
+            pose: *pose * geom.pose,
+            ..geom.clone()
+        };
+        let dusty = dusty.filter(|_| world.get::<Floor>(*entity).is_some());
+        geom.material.friction = dusty.unwrap_or(geom.material.friction);
         add_geom(
             spec.world_body_mut(),
             &format!("static/{}", entity.to_bits()),
-            &GeomDef {
-                pose: *pose * geom.pose,
-                ..geom.clone()
-            },
+            &geom,
+            // Of two surfaces MuJoCo takes the higher friction, unless one has priority.
+            i32::from(dusty.is_some()),
         );
     }
     for (entity, def) in &trees {
@@ -399,6 +451,8 @@ fn compile(world: &mut World) {
     physics.model = Some(model.clone());
     physics.data = Some(data);
     physics.compiled = current;
+    physics.sails = None;
+    physics.blown = false;
 
     let mut bodies = Vec::new();
     for (entity, def) in &trees {
@@ -621,7 +675,7 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
         }
     }
     for geom in &def.geoms {
-        add_geom(body, &format!("{name}/{}", geom.name), geom);
+        add_geom(body, &format!("{name}/{}", geom.name), geom, 0);
     }
     for child in &def.children {
         add_body(body, child, prefix, extras);
@@ -671,7 +725,7 @@ fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
     }
 }
 
-fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
+fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     if let Shape::Mesh(mesh) = &geom.shape {
         // Each piece weighs in proportion to the box around it.
         let sizes: Vec<f32> = mesh
@@ -693,7 +747,8 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
                 .with_pos(vec_to_mj(geom.pose.translation))
                 .with_quat(quat_to_mj(geom.pose.rotation))
                 .with_mass((geom.mass_kg * size / total) as f64)
-                .with_friction([geom.material.friction as f64, 0.005, 0.0001]);
+                .with_friction([geom.material.friction as f64, 0.005, 0.0001])
+                .with_priority(priority);
             if !geom.collides {
                 g.with_contype(0).with_conaffinity(0);
             }
@@ -723,6 +778,7 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
         .with_quat(quat_to_mj(geom.pose.rotation))
         .with_mass(geom.mass_kg as f64)
         .with_friction([geom.material.friction as f64, 0.005, 0.0001])
+        .with_priority(priority)
         .with_rgba([c.red, c.green, c.blue, 1.0]);
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
@@ -771,6 +827,7 @@ fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut
 pub(crate) fn step(world: &mut World) {
     let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
     let ambient = *world.resource::<AmbientTemperature>();
+    let weather = *world.resource::<Weather>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
         let physics = &mut *physics;
         physics.forget_touches();
@@ -778,14 +835,28 @@ pub(crate) fn step(world: &mut World) {
             return;
         };
         let steps = (fixed_dt / dt).round().max(1.0) as usize;
+        let mut air = world.resource_mut::<Air>();
+        air.advance(&weather, fixed_dt as f32);
+        let wind = air.wind_mps;
+        let windy = wind != Vec3::ZERO;
+        physics.catch_wind(world, windy);
+        physics.film.haze_per_m = weather.haze_per_m();
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
             let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
+            for (_, mut circuit, _) in circuits.iter_mut(world) {
+                circuit.set_air(wind.length(), weather.haze_per_m());
+            }
             for _ in 0..steps {
                 let Some(data) = physics.data.as_mut() else {
                     return;
                 };
                 for (_, mut circuit, radio) in circuits.iter_mut(world) {
                     circuit.before_step(data, radio.copied(), &mut rng.0);
+                }
+                if windy {
+                    for sail in physics.sails.iter().flatten() {
+                        sail.push(data, wind);
+                    }
                 }
                 data.step();
                 for (_, mut circuit, _) in circuits.iter_mut(world) {

@@ -1,7 +1,9 @@
 //! An onboard computer running a trained model. The computation itself is not simulated, only its
 //! consequences: how long an inference takes, the power it draws and the heat that becomes.
 
-use crate::catalog::{Model, Thermal};
+use bevy::prelude::*;
+
+use crate::catalog::{Model, PartSpec, Thermal};
 
 /// What the computer runs: the cost of one inference.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -105,10 +107,11 @@ pub(crate) struct ComputerSpec<'a> {
     inference_efficiency: f32,
     overhead_s: f32,
     thermal: &'a Thermal,
+    size_m: Vec3,
 }
 
 impl<'a> ComputerSpec<'a> {
-    pub fn from_model(model: &'a Model) -> Option<Self> {
+    pub fn from_part(part: &'a PartSpec) -> Option<Self> {
         let Model::Computer {
             full_load_extra_a,
             gflops,
@@ -116,7 +119,7 @@ impl<'a> ComputerSpec<'a> {
             overhead_s,
             thermal,
             ..
-        } = model
+        } = &part.model
         else {
             return None;
         };
@@ -126,7 +129,23 @@ impl<'a> ComputerSpec<'a> {
             inference_efficiency: *inference_efficiency,
             overhead_s: *overhead_s,
             thermal,
+            size_m: part.size_m.into(),
         })
+    }
+
+    /// Thermal resistance in wind: what it has anyway together with that of a flat plate, as large
+    /// as its two largest sides (Incropera's correlations for laminar flow and mixed convection,
+    /// air at 300 K).
+    fn blown(&self, resistance: f32, airflow_mps: f32) -> f32 {
+        const CONDUCTIVITY: f32 = 0.0263;
+        const VISCOSITY: f32 = 1.589e-5;
+        const PRANDTL: f32 = 0.707;
+        let length = self.size_m.max_element();
+        let area = 2.0 * self.size_m.element_product() / self.size_m.min_element();
+        let reynolds = airflow_mps * length / VISCOSITY;
+        let nusselt = 0.664 * reynolds.sqrt() * PRANDTL.cbrt();
+        let wind = nusselt * CONDUCTIVITY / length * area;
+        (resistance.powi(-3) + wind.powi(3)).cbrt().recip()
     }
 
     /// Time per inference at full speed. A multiply-accumulate is two operations.
@@ -199,7 +218,14 @@ impl ComputerState {
     }
 
     /// All electrical power ends up as heat in one lump that cools toward the ambient air.
-    pub(crate) fn heat(&mut self, spec: &ComputerSpec, power_w: f32, ambient_c: f32, dt: f32) {
+    pub(crate) fn heat(
+        &mut self,
+        spec: &ComputerSpec,
+        power_w: f32,
+        ambient_c: f32,
+        airflow_mps: f32,
+        dt: f32,
+    ) {
         let t = spec.thermal;
         let mut resistance = t.resistance_k_per_w;
         if let Some(fan) = &t.fan {
@@ -208,6 +234,9 @@ impl ComputerState {
             if self.fan_on {
                 resistance = fan.resistance_k_per_w;
             }
+        }
+        if airflow_mps > 0.0 {
+            resistance = spec.blown(resistance, airflow_mps);
         }
         // Exact for constant power, so it is stable for any `dt`.
         let settled = ambient_c + power_w * resistance;
@@ -229,6 +258,7 @@ impl ComputerState {
         spec: &ComputerSpec,
         work_s: f32,
         ambient_c: f32,
+        airflow_mps: f32,
         supply_v: f32,
         idle_a: f32,
     ) {
@@ -236,7 +266,7 @@ impl ComputerState {
             let busy = (work_s / self.speed).min(1.0);
             let current = idle_a + busy * self.speed * spec.full_load_extra_a;
             self.utilisation = busy;
-            self.heat(spec, supply_v * current, ambient_c, 1.0);
+            self.heat(spec, supply_v * current, ambient_c, airflow_mps, 1.0);
             if self.shut_down {
                 return self.stop();
             }

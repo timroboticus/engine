@@ -118,6 +118,95 @@ fn a_sleeping_box_wakes_when_something_hits_it() {
     assert!(poses[70].translation.distance(poses[119].translation) > 0.01);
 }
 
+/// A world with a large concrete floor and nothing else.
+fn outdoors(weather: Weather) -> App {
+    let mut app = headless_app(0);
+    app.insert_resource(weather);
+    let size = Vec3::new(40.0, 0.1, 40.0);
+    let floor = GeomDef::new("floor", Shape::Box(size), 0.0, concrete());
+    let pose = Transform::from_xyz(0.0, -0.05, 0.0);
+    app.world_mut().spawn((Floor, StaticGeom(floor), pose));
+    app
+}
+
+fn spawn_box(app: &mut App, size: Vec3, kg: f32, friction: f32, at: Vec3) -> Entity {
+    let mut body = BodyDef::new("box", JointDef::Free).at(Transform::from_translation(at));
+    let material = MaterialSpec {
+        friction,
+        ..concrete()
+    };
+    let geom = GeomDef::new("box", Shape::Box(size), kg, material);
+    body.geoms.push(geom);
+    app.world_mut().spawn(BodyTree(body)).id()
+}
+
+fn wind(mps: f32) -> Weather {
+    Weather {
+        wind_mps: Vec3::X * mps,
+        ..default()
+    }
+}
+
+#[test]
+fn wind_carries_a_falling_box_along() {
+    let mut app = outdoors(wind(10.0));
+    let size = Vec3::new(0.1, 0.2, 0.3);
+    let falling = spawn_box(&mut app, size, 1.0, 0.7, Vec3::Y * 2.0);
+    for _ in 0..6 {
+        app.update();
+    }
+    let physics = app.world().resource::<Physics>();
+    let (velocity, _) = physics.body_velocity(falling).unwrap();
+    // ½·1.2·1.05·0.06 m² make it 10 − 1 / (0.1 + 0.0378·t) m/s fast.
+    assert!((velocity.x - 0.364).abs() < 0.01, "{velocity}");
+}
+
+#[test]
+fn wind_wakes_what_it_can_move() {
+    let mut app = outdoors(Weather::default());
+    let cube = Vec3::splat(0.2);
+    let light = spawn_box(&mut app, cube, 0.1, 0.7, Vec3::new(0.0, 0.1, 0.0));
+    let heavy = spawn_box(&mut app, cube, 50.0, 0.7, Vec3::new(0.0, 0.1, 1.0));
+    let run = |app: &mut App| {
+        for _ in 0..120 {
+            app.update();
+        }
+        [light, heavy].map(|e| *app.world().get::<Transform>(e).unwrap())
+    };
+    let before = run(&mut app);
+    for resting in [light, heavy] {
+        assert!(app.world().resource::<Physics>().asleep(resting));
+    }
+    app.insert_resource(wind(10.0));
+    let after = run(&mut app);
+    assert!(after[0].translation.x > before[0].translation.x + 0.5);
+    assert_eq!(after[1], before[1]);
+    assert!(app.world().resource::<Physics>().asleep(heavy));
+
+    app.insert_resource(Weather::default());
+    run(&mut app);
+    assert!(app.world().resource::<Physics>().asleep(light));
+}
+
+#[test]
+fn a_dusty_floor_is_slippery() {
+    let mut app = outdoors(Weather {
+        floor_friction: Some(0.3),
+        ..default()
+    });
+    let size = Vec3::new(0.3, 0.04, 0.3);
+    let sliding = spawn_box(&mut app, size, 1.0, 0.9, Vec3::Y * 0.02);
+    app.update();
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    physics.shove(sliding, Vec3::X * 2.0);
+    for _ in 0..120 {
+        app.update();
+    }
+    // v² / (2·μ·g)
+    let slid = app.world().get::<Transform>(sliding).unwrap().translation.x;
+    assert!((slid / 0.68 - 1.0).abs() < 0.1, "{slid} m");
+}
+
 #[test]
 fn every_update_is_one_step() {
     let mut app = headless_app(0);

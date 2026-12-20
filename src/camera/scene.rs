@@ -169,6 +169,8 @@ fn next_id() -> u64 {
 #[derive(Default)]
 pub(crate) struct Film {
     pub scene: Option<Arc<Scene>>,
+    /// Share of light that dust takes per metre.
+    pub haze_per_m: f32,
     history: VecDeque<(f64, Vec<Pose>)>,
 }
 

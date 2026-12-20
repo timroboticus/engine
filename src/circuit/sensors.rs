@@ -14,6 +14,7 @@ use crate::camera::DepthPicture;
 use crate::catalog::Model;
 use crate::mj::{quat_from_mj, vec_from_mj, vec_to_mj};
 use crate::sim::Data;
+use crate::weather::optical_range_m;
 
 /// When a sensor measures next.
 #[derive(Default)]
@@ -67,6 +68,7 @@ impl Circuit {
                 rate_hz,
                 noise_fraction,
                 resolution_m,
+                optical,
                 ..
             } = self.netlist.parts[part].1.model
             else {
@@ -84,6 +86,8 @@ impl Circuit {
                 continue;
             }
             let pose = Self::body_pose(data, body) * local;
+            let haze = if optical { self.haze_per_m } else { 0.0 };
+            let reach_m = optical_range_m(max_range_m, haze);
             let mut nearest: Option<f32> = None;
             let rays = self.state.rays.entry(part).or_default();
             rays.clear();
@@ -93,13 +97,13 @@ impl Circuit {
                     data,
                     pose.translation,
                     dir,
-                    max_range_m,
+                    reach_m,
                     body,
                     &self.links.own_bodies,
                 );
                 rays.push((
                     pose.translation,
-                    pose.translation + dir * distance.unwrap_or(max_range_m),
+                    pose.translation + dir * distance.unwrap_or(reach_m),
                     distance.is_some(),
                 ));
                 if let Some(d) = distance {
@@ -199,6 +203,7 @@ impl Circuit {
             {
                 let pose = Self::body_pose(data, body) * camera.local;
                 let half = |fov: f32| (fov.to_radians() / 2.0).tan();
+                let reach_m = optical_range_m(depth.max_range_m, self.haze_per_m);
                 let (wide, high) = (half(depth.fov_deg.0), half(depth.fov_deg.1));
                 let across = |i: u32, n: u32| (2 * i + 1) as f32 / n as f32 - 1.0;
                 let pixels = (0..format.height)
@@ -212,7 +217,7 @@ impl Circuit {
                             data,
                             pose.translation,
                             pose.rotation * ray / stretch,
-                            depth.max_range_m * stretch,
+                            reach_m * stretch,
                             body,
                             // It also sees the robot itself, all but what it is mounted on.
                             &HashSet::new(),

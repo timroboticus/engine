@@ -39,6 +39,22 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 
+### Weather (`weather`)
+- Resource `Weather { wind_mps, gusts, visibility_m, floor_friction }`: calm and clean by default, which costs
+  nothing. Change it at any time, but set `floor_friction` before the floor is spawned.
+- `wind_mps` is the mean, the same everywhere; `gusts` is their standard deviation as a share of it (0.2
+  outdoors), for both horizontal directions. `Air::wind_mps` is the wind right now. It pushes every body by the area
+  that its geoms show it (drag coefficient 1.05, or 0.47 for spheres), in every physics step. Things without a
+  `Circuit` are left alone while that is below 2% of their weight, so that they can sleep. It also cools
+  computers.
+- `visibility_m`: dust in the air. Range sensors with `optical: true` and depth cameras see less far,
+  others don't notice. Pictures are veiled by light that the dust scatters.
+- `floor_friction`: of a dusty floor. It counts alone for everything that touches a `Floor`. Otherwise the
+  higher friction of two surfaces counts.
+- Not modelled: shelter behind walls or other bodies, less wind near the ground, vertical gusts, lift, drag
+  in calm air, dust that settles on lenses and fans, false echoes from dust, and dust that hides printed
+  tags.
+
 ### Scene (`scene`)
 What is simulated, in the Bevy frame:
 - `BodyDef { name, pose, joint, inertial, geoms, children }`: a rigid body (names are unique per tree); `pose` is relative to its parent
@@ -166,7 +182,7 @@ the value itself or `None`.
 | `Passive` | none: regulators, or parts that are only a mass |
 | `Battery` | `series`, `parallel`, `cell_capacity_ah`, `cell_internal_resistance_ohm`, `cell_cutoff_v`, `max_discharge_a`, `cell_ocv_curve`: resting voltage of one cell against charge, as `[(0.0, 3.0), ..., (1.0, 4.2)]` from empty to full |
 | `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
-| `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m` |
+| `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m`, `optical` (measures with light, which dust weakens; false by default) |
 | `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz`, `tilt_error_deg` (typical error of the tilt that it works out itself; omitted if it only measures) |
 | `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox) |
 | `DcMotor` | `rated_v`, and at that voltage, at the output shaft: `free_speed_rpm`, `free_current_a`, `stall_torque_nm`, `stall_current_a`; `gear_ratio`, `rotor_inertia_kg_m2` (before the gearbox) |
@@ -259,11 +275,12 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
   number of the picture is `ComputerState::looking_at()` while it is worked on and turns up in
   `ComputerState.seen: Option<(u64, time_s)>` when it is done; act on its result from then on.
 - Supply current rises from idle to full load with the share of time spent computing. All of it
-  becomes heat in one thermal mass, `C·dT/dt = P − (T − T_ambient)/R`, where a fan lowers `R`.
+  becomes heat in one thermal mass, `C·dT/dt = P − (T − T_ambient)/R`, where a fan lowers `R`. So does wind, as over
+  a flat plate the size of the part; for a computer in a closed case that is optimistic.
 - It slows down between `throttle_start_c` and `throttle_full_c`. At `shutdown_c` it turns off
   until its power is cut.
 - `Circuit::warm_up(rate_hz, AmbientTemperature)`: starts at the temperature it settles at when
-  asked `rate_hz` times per second, instead of at air temperature.
+  asked `rate_hz` times per second, instead of at air temperature. In wind, call `expose(&weather)` first.
 - `CircuitState.computers[part]: ComputerState`: temperature, fan, speed, latency, utilisation,
   `shut_down`, last command. Resource `AmbientTemperature(°C)`, default 25.
 
@@ -271,7 +288,7 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 - `ShapeVisual { shape: Shape, color }`: how an entity looks. Ignored when headless. Geoms
   get one automatically.
 - `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, the light of the scene, chase camera,
-  range-sensor rays, the followed robot's camera picture, its distance and motion sensors drawn as
+  range-sensor rays, wind as drifting lines and dust as fog, the followed robot's camera picture, its distance and motion sensors drawn as
   pictures, and a HUD with its circuit telemetry. `V` hides and shows the pictures.
 - Resource `Panels(Vec<Panel { title, width, height, rgb, marks }>)`: your own pictures below the
   camera's, with `Mark { area, label, color }` around what a program found in them.

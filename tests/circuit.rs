@@ -65,7 +65,7 @@ const TOF: &str = r#"(
     pins: { "VIN": PowerIn, "I2C": I2c(address: Some(0x29), level: Rail("VIN")) },
     power: [(pin: "VIN", min_v: 2.6, max_v: 5.5, current_a: 0.02)],
     model: RangeSensor(interface: ["I2C"], min_range_m: 0.03, max_range_m: 2.0, fov_deg: 25.0,
-        rate_hz: 30.0, noise_fraction: 0.0, resolution_m: 0.001),
+        rate_hz: 30.0, noise_fraction: 0.0, resolution_m: 0.001, optical: true),
 )"#;
 
 const SONAR: &str = r#"(
@@ -384,10 +384,25 @@ fn empty_battery_runs_nothing() {
     assert!(speed.abs() < 0.1, "speed {speed} rad/s");
 }
 
-#[test]
-fn range_sensor_sees_a_wall() {
+/// What the optical sensor measures, and one without light beside it, with a wall ahead.
+fn ranges(wall_m: f32, visibility_m: Option<f32>) -> [Option<f32>; 2] {
     let mut app = headless_app(0);
-    let (net, report) = Netlist::build(&assembly(&[], &[]), &catalog());
+    app.insert_resource(Weather {
+        visibility_m,
+        ..default()
+    });
+    let sonar = TOF
+        .replace("\"tof\"", "\"ping\"")
+        .replace("0x29", "0x30")
+        .replace("optical: true", "optical: false");
+    let mut catalog = catalog();
+    catalog.add_part_ron("ping", &sonar).unwrap();
+    let mut assembly = assembly(&[("mcu.3V3", "ping.VIN"), ("mcu.I2C", "ping.I2C")], &[]);
+    assembly.parts.push(PartInstance {
+        name: "ping".into(),
+        part: "ping".into(),
+    });
+    let (net, report) = Netlist::build(&assembly, &catalog);
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let abs = material("abs", 1050.0, 0.4);
     let mut mount = BodyDef::new("mount", JointDef::Fixed).at(Transform::from_xyz(0.0, 0.5, 0.0));
@@ -398,11 +413,12 @@ fn range_sensor_sees_a_wall() {
         abs.clone(),
     ));
     let mut circuit = Circuit::new(net, Forward);
-    circuit
-        .mount("tof", "mount", Transform::from_xyz(0.0, 0.0, -0.005))
-        .unwrap();
+    for sensor in ["tof", "ping"] {
+        circuit
+            .mount(sensor, "mount", Transform::from_xyz(0.0, 0.0, -0.005))
+            .unwrap();
+    }
     let robot = app.world_mut().spawn((BodyTree(mount), circuit)).id();
-    // Its face 0.6 m ahead of the sensor.
     app.world_mut().spawn((
         StaticGeom(GeomDef::new(
             "wall",
@@ -410,7 +426,7 @@ fn range_sensor_sees_a_wall() {
             0.0,
             abs,
         )),
-        Transform::from_xyz(0.0, 0.5, -0.66),
+        Transform::from_xyz(0.0, 0.5, -0.01 - wall_m - 0.05),
     ));
     app.finish();
     app.cleanup();
@@ -418,9 +434,23 @@ fn range_sensor_sees_a_wall() {
         app.update();
     }
     let circuit = app.world().get::<Circuit>(robot).unwrap();
-    let range = circuit.state.ranges_m.values().next().copied().flatten();
-    let range = range.expect("the wall is in range");
+    ["tof", "ping"].map(|name| {
+        let (part, _) = circuit.netlist.part(name).unwrap();
+        circuit.state.ranges_m[&part]
+    })
+}
+
+#[test]
+fn range_sensor_sees_a_wall() {
+    let range = ranges(0.6, None)[0].expect("the wall is in range");
     assert!((range - 0.6).abs() < 0.05, "range {range} m");
+}
+
+#[test]
+fn dust_hides_a_wall_from_light_but_not_from_sound() {
+    let [near, far] = [0.9, 1.0].map(|wall_m| ranges(wall_m, Some(5.0)));
+    assert!(near.iter().all(Option::is_some), "{near:?}");
+    assert!(far[0].is_none() && far[1].is_some(), "{far:?}");
 }
 
 /// Drives a pin with the first channel of the computer's commands.
@@ -435,12 +465,19 @@ impl Controller for Obey {
 
 /// Runs the computer with an inference of `macs` requested 20 times per second.
 fn compute(macs: f64, ambient_c: f32, seconds: f32) -> Circuit {
-    compute_and_look(macs, None, ambient_c, seconds)
+    compute_in(Weather::default(), macs, None, ambient_c, seconds)
 }
 
 /// Also hands it a numbered picture, 30 times per second.
-fn compute_and_look(macs: f64, vision: Option<Vision>, ambient_c: f32, seconds: f32) -> Circuit {
+fn compute_in(
+    weather: Weather,
+    macs: f64,
+    vision: Option<Vision>,
+    ambient_c: f32,
+    seconds: f32,
+) -> Circuit {
     let mut app = headless_app(0);
+    app.insert_resource(weather);
     let wires = [
         ("buck.OUT", "pi.5V"),
         ("pi.TX", "mcu.RX"),
@@ -473,6 +510,7 @@ fn compute_and_look(macs: f64, vision: Option<Vision>, ambient_c: f32, seconds: 
     circuit.set_workload(Workload::macs(macs));
     circuit.set_vision(vision);
     app.insert_resource(AmbientTemperature(ambient_c));
+    circuit.expose(&weather);
     circuit.warm_up(20.0, AmbientTemperature(ambient_c));
     let body = BodyTree(BodyDef::new("board", JointDef::Fixed));
     let robot = app.world_mut().spawn((body, circuit)).id();
@@ -519,6 +557,18 @@ fn computer_heats_with_the_size_of_its_model() {
 }
 
 #[test]
+fn wind_cools_a_computer() {
+    let wind = Weather {
+        wind_mps: Vec3::X * 5.0,
+        ..default()
+    };
+    let computer = compute_in(wind, 1e4, None, 25.0, 2.0);
+    // 2.8 W at 4.59 K/W.
+    let temperature_c = pi(&computer).temperature_c;
+    assert!((temperature_c - 37.9).abs() < 1.0, "{temperature_c}");
+}
+
+#[test]
 fn hot_computer_throttles_then_shuts_down() {
     let warm = compute(1e8, 25.0, 2.0);
     let hot = compute(1e8, 60.0, 2.0);
@@ -538,7 +588,7 @@ fn vision_lags_behind_and_heats_the_computer() {
         rate_hz: 30.0,
     };
     let blind = compute(1e4, 25.0, 2.0);
-    let seeing = compute_and_look(1e4, Some(vision), 25.0, 2.0);
+    let seeing = compute_in(Weather::default(), 1e4, Some(vision), 25.0, 2.0);
     let (picture, done_s) = pi(&seeing).seen.unwrap();
     let lag = done_s - picture as f32 / 30.0;
     // It starts on the newest picture, which is up to a frame old.
