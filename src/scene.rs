@@ -76,6 +76,8 @@ pub struct GeomDef {
     pub texture: Option<Tiles>,
     /// False for geoms that only add mass and looks (e.g. a part fully inside another).
     pub collides: bool,
+    /// For fingers: what it touches also resists twisting, and hardly creeps out of a grasp.
+    pub grips: bool,
 }
 
 impl GeomDef {
@@ -95,6 +97,7 @@ impl GeomDef {
             color: Color::srgb(0.6, 0.6, 0.6),
             texture: None,
             collides: true,
+            grips: false,
         }
     }
 

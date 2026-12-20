@@ -59,6 +59,8 @@ What is simulated, in the Bevy frame:
   `Surface { color, texture, roughness }` may have a `Texture` (1024×1024 RGBA; holes where alpha is
   below one half). Make one per kind of object and share it between worlds: the physics, the
   cameras and the viewer then keep one copy. No glass or metal.
+- `GeomDef.grips`: for fingers. What they touch also resists twisting, and hardly creeps out of a grasp. It makes friction in
+  the whole world stiffer, so leave it off elsewhere.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already
