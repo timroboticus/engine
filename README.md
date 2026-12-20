@@ -286,7 +286,7 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.8.0" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.9.0" }
 bevy = { version = "0.20.1", default-features = false }
 ```
 
