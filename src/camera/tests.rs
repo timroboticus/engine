@@ -135,10 +135,12 @@ fn dust_fades_what_is_behind_it_and_glows() {
         let shot = shot(vec![card], vec![], sunny(500.0), DAYLIGHT);
         center(&zones(&Shot { haze_per_m, ..shot })).y
     };
-    // Half of the light gets through one meter.
+    // Half of the light gets through one meter. The card fills half of what the dust sees, so dust
+    // scatters some of its light to the camera as well.
     let haze = 0.693;
     let contrast = (level(0.8, haze) - level(0.0, haze)) / (level(0.8, 0.0) - level(0.0, 0.0));
-    assert!((contrast / 0.5 - 1.0).abs() < 0.05, "{contrast}");
+    let expected = 0.5 + 0.5 * 0.944 / 2.0;
+    assert!((contrast / expected - 1.0).abs() < 0.05, "{contrast}");
     let glow = level(0.0, haze) / level(0.18, 0.0);
     let expected = 0.5 * 0.944 * 2f32.sqrt() / (4.0 * 0.18);
     assert!((glow / expected - 1.0).abs() < 0.1, "{glow}");
