@@ -65,7 +65,9 @@ pub(crate) struct Body {
 impl Body {
     fn new(def: &BodyDef) -> Self {
         Self {
-            prims: def.geoms.iter().map(|g| Prim::new(g, g.pose)).collect(),
+            prims: (def.geoms.iter().filter(|g| !g.hidden))
+                .map(|g| Prim::new(g, g.pose))
+                .collect(),
         }
     }
 

@@ -636,7 +636,7 @@ fn register_bodies(
                 tree,
                 name: def.name.clone(),
             });
-            for geom in &def.geoms {
+            for geom in def.geoms.iter().filter(|g| !g.hidden) {
                 world.spawn((
                     Name::new(geom.name.clone()),
                     ChildOf(e),

@@ -78,6 +78,8 @@ pub struct GeomDef {
     pub collides: bool,
     /// For fingers: what it touches also resists twisting, and hardly creeps out of a grasp.
     pub grips: bool,
+    /// Not drawn, because other geoms show what it looks like.
+    pub hidden: bool,
 }
 
 impl GeomDef {
@@ -98,6 +100,7 @@ impl GeomDef {
             texture: None,
             collides: true,
             grips: false,
+            hidden: false,
         }
     }
 
