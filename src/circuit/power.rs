@@ -42,6 +42,9 @@ enum Kind {
     Battery {
         consumers: Vec<usize>,
     },
+    Mains {
+        output_v: f32,
+    },
     Regulated {
         from: usize,
         output_v: f32,
@@ -104,6 +107,9 @@ impl PowerNet {
                             consumers: consumers(&pin_id),
                         }
                     }
+                    Pin::PowerOut(PowerSource::Mains { output_v, .. }) => Kind::Mains {
+                        output_v: *output_v,
+                    },
                     Pin::PowerOut(PowerSource::Regulated {
                         from,
                         output_v,
@@ -170,6 +176,7 @@ impl PowerNet {
                 .get(&pin.part)
                 .copied()
                 .unwrap_or(0.0),
+            Kind::Mains { output_v } => *output_v,
             Kind::Regulated {
                 from,
                 output_v,
@@ -203,6 +210,8 @@ impl PowerNet {
                 // The part's own use of its rail (e.g. a microcontroller core on 3V3).
                 total + own_a
             }
+            // Nothing is worked out from what the grid delivers.
+            Kind::Mains { .. } => 0.0,
             Kind::Input {
                 regulators,
                 motors,

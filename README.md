@@ -162,7 +162,7 @@ balance, colour, tone curve).
   `dir/parts/*.ron`; `add_part_ron`, `add_materials_ron` and `merge` combine catalogs.
 - `PartSpec` (one RON file per part): id, name, manufacturer, `datasheet`, `notes`, `mass_kg`,
   `size_m`, `material`, `pins`, `power` requirements and a behaviour `model`.
-- `Pin`: `PowerIn`, `PowerOut(Battery | Regulated{..})`, `Signal{dir, level, pwm}`,
+- `Pin`: `PowerIn`, `PowerOut(Battery | Mains{..} | Regulated{..})`, `Signal{dir, level, pwm}`,
   `I2c{address, level}`, `Can`, `Usb`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
@@ -180,7 +180,7 @@ the value itself or `None`.
 
 | Where | Fields |
 | --- | --- |
-| `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Can`; `Usb`, on both ends; `Motor`; `Camera` |
+| `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Mains(output_v, max_current_a))`, a wall adapter, whose voltage stays the same at any load (more than `max_current_a` is a warning, but doesn't switch it off); `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Can`; `Usb`, on both ends; `Motor`; `Camera` |
 | `level` | `Fixed(high_v, max_in_v, min_high_v)`: what it drives, tolerates, and reads as high; `Rail("PIN")` |
 | `power` | a list of `(pin, min_v, max_v, current_a)`: allowed supply, and what it typically draws |
 | `Passive` | none: regulators, or parts that are only a mass |

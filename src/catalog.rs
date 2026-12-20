@@ -97,6 +97,8 @@ pub enum Level {
 pub enum PowerSource {
     /// The pack terminal of a [`Model::Battery`].
     Battery,
+    /// A wall adapter's plug. The grid behind it never runs out.
+    Mains { output_v: f32, max_current_a: f32 },
     /// A regulator fed from another pin of the same part.
     Regulated {
         from: String,

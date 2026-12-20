@@ -605,3 +605,35 @@ fn circuits_are_deterministic_to_the_last_bit() {
         assert_eq!(run(), first);
     }
 }
+
+#[test]
+fn a_wall_adapter_feeds_the_robot() {
+    let mut catalog = catalog();
+    let adapter = BATTERY
+        .split("pins:")
+        .next()
+        .unwrap()
+        .replace("pack", "adapter")
+        + r#"pins: { "+": PowerOut(Mains(output_v: 7.4, max_current_a: 0.01)) }, model: Passive)"#;
+    catalog.add_part_ron("adapter", &adapter).unwrap();
+    let mut assembly = assembly(&[], &[]);
+    assembly.parts[0].part = "adapter".into();
+    let (net, report) = Netlist::build(&assembly, &catalog);
+    let warning = report.to_string();
+    assert!(warning.contains("above its 0.01 A rated"), "{warning}");
+
+    let mut app = headless_app(0);
+    let mut body = BodyDef::new("board", JointDef::Fixed);
+    let abs = material("abs", 1050.0, 0.4);
+    let shape = Shape::Box(Vec3::splat(0.02));
+    body.geoms.push(GeomDef::solid("board", shape, abs));
+    let circuit = Circuit::new(net.unwrap(), Forward);
+    let robot = app.world_mut().spawn((BodyTree(body), circuit)).id();
+    app.finish();
+    app.cleanup();
+    app.update();
+    let circuit = app.world().get::<Circuit>(robot).unwrap();
+    assert_eq!(circuit.voltage(&(0, "+".into())), 7.4);
+    assert!(circuit.state.powered.iter().all(|on| *on));
+    assert!(circuit.state.battery_soc.is_empty());
+}

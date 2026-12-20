@@ -236,6 +236,7 @@ impl Netlist {
                 }
                 _ => None,
             },
+            Pin::PowerOut(PowerSource::Mains { output_v, .. }) => Some((*output_v, *output_v)),
             Pin::PowerOut(PowerSource::Regulated {
                 from,
                 output_v,
@@ -595,9 +596,10 @@ fn check_current(net: &Netlist, report: &mut Report) {
         for (pin, def) in &spec.pins {
             let id = (i, pin.clone());
             let (limit, what) = match def {
-                Pin::PowerOut(PowerSource::Regulated { max_current_a, .. }) => {
-                    (*max_current_a, "rated")
-                }
+                Pin::PowerOut(
+                    PowerSource::Regulated { max_current_a, .. }
+                    | PowerSource::Mains { max_current_a, .. },
+                ) => (*max_current_a, "rated"),
                 Pin::PowerOut(PowerSource::Battery) => match &spec.model {
                     Model::Battery {
                         max_discharge_a,
