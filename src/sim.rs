@@ -5,7 +5,7 @@ use std::time::Duration;
 use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
 use mujoco_rs::error::MjEditError;
 use mujoco_rs::prelude::*;
-use mujoco_rs::wrappers::mj_editing::{MjsBody, MjtLimited};
+use mujoco_rs::wrappers::mj_editing::{MjsBody, MjsGeom, MjtLimited};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -755,7 +755,7 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
                 g.with_contype(0).with_conaffinity(0);
             }
             if geom.grips {
-                g.with_condim(GRIP);
+                grip(g);
             }
         }
         return;
@@ -788,12 +788,17 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef) {
         g.with_contype(0).with_conaffinity(0);
     }
     if geom.grips {
-        g.with_condim(GRIP);
+        grip(g);
     }
 }
 
-/// Dimensions of a contact: its push, sliding friction both ways, and friction against twisting.
-const GRIP: i32 = 4;
+fn grip(geom: &mut MjsGeom) {
+    // Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
+    // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches.
+    geom.with_condim(4)
+        .with_solimp([0.998, 0.998, 0.001, 0.5, 2.0])
+        .with_solmix(1e3);
+}
 
 /// Puts hinges at the angle they start with.
 fn bend_joints(ids: &ModelIds, def: &BodyDef, data: &mut Data) {
