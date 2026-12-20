@@ -254,9 +254,10 @@ fn outline(corners: &[Vec3], axis: usize) -> Vec<Vec2> {
 /// Where a horizontal line at `y` enters and leaves a convex outline.
 fn span(outline: &[Vec2], y: f32) -> Option<Vec2> {
     let next = outline.iter().cycle().skip(1);
-    let crossings = outline.iter().zip(next).filter_map(|(a, b)| {
-        ((a.y <= y) != (b.y <= y)).then(|| a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x))
-    });
+    let sides = outline.iter().zip(next);
+    let crossings = sides
+        .filter(|(a, b)| (a.y <= y) != (b.y <= y))
+        .map(|(a, b)| a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
     let (low, high) = crossings.fold((f32::MAX, f32::MIN), |(l, h), x| (l.min(x), h.max(x)));
     (low < high).then_some(Vec2::new(low, high))
 }

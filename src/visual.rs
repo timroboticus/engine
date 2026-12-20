@@ -5,6 +5,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, visibility::RenderLayers};
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::PrimitiveTopology;
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
@@ -16,6 +17,7 @@ use crate::light::{Lamp, Lighting, Room, Sky, blackbody_rgb};
 use crate::mesh::{MeshAsset, Texture};
 use crate::panels::{PanelColumn, PanelsPlugin};
 use crate::scene::{GeomDef, Shape, Tiles};
+use crate::weather::{Air, Weather};
 
 /// How an entity looks. Headless apps ignore it; [`ViewerPlugin`] turns it into a mesh.
 #[derive(Component, Clone, Debug)]
@@ -78,6 +80,8 @@ impl Plugin for ViewerPlugin {
                     add_meshes,
                     follow_target,
                     draw_sensor_rays,
+                    draw_wind,
+                    show_dust,
                     update_hud,
                     light_up,
                     aim_headlights,
@@ -515,13 +519,73 @@ fn draw_sensor_rays(circuits: Query<&Circuit>, mut gizmos: Gizmos) {
     }
 }
 
+/// Short lines that drift with the air around the camera's target.
+fn draw_wind(
+    time: Res<Time>,
+    air: Res<Air>,
+    target: Query<&Transform, With<CameraTarget>>,
+    mut drift: Local<Vec3>,
+    mut gizmos: Gizmos,
+) {
+    let side = Vec3::splat(4.0);
+    let Ok(target) = target.single() else { return };
+    if air.wind_mps == Vec3::ZERO {
+        return;
+    }
+    *drift = (*drift + air.wind_mps * time.delta_secs()).rem_euclid(side);
+    let corner = target.translation - Vec3::new(2.0, 0.5, 2.0);
+    for i in 1..=60 {
+        // Spreads evenly (Roberts' sequence).
+        let start = (i as f32 * Vec3::new(0.81917, 0.67104, 0.5497)).fract() * side;
+        let at = corner + (start + *drift - corner).rem_euclid(side);
+        let color = Color::srgba(0.95, 0.93, 0.85, 0.35);
+        gizmos.line(at, at + 0.02 * air.wind_mps, color);
+    }
+}
+
+fn show_dust(
+    mut commands: Commands,
+    weather: Res<Weather>,
+    camera: Query<Entity, With<ViewerCamera>>,
+) {
+    if !weather.is_changed() {
+        return;
+    }
+    for camera in &camera {
+        let mut camera = commands.entity(camera);
+        if weather.visibility_m.is_none() {
+            camera.remove::<DistanceFog>();
+            continue;
+        }
+        camera.insert(DistanceFog {
+            color: Color::srgb(0.62, 0.57, 0.48),
+            falloff: FogFalloff::Exponential {
+                density: weather.haze_per_m(),
+            },
+            ..default()
+        });
+    }
+}
+
 /// Telemetry of the robot the camera follows.
-fn update_hud(circuits: Query<&Circuit, With<CameraTarget>>, mut hud: Query<&mut Text, With<Hud>>) {
+fn update_hud(
+    circuits: Query<&Circuit, With<CameraTarget>>,
+    weather: Res<Weather>,
+    air: Res<Air>,
+    mut hud: Query<&mut Text, With<Hud>>,
+) {
     let (Ok(circuit), Ok(mut text)) = (circuits.single(), hud.single_mut()) else {
         return;
     };
     let state = &circuit.state;
     let mut lines = vec![format!("t = {:.1} s", state.time_s)];
+    if *weather != Weather::default() {
+        let dust = weather
+            .visibility_m
+            .map_or(String::new(), |m| format!(", visibility {m:.0} m"));
+        let wind = air.wind_mps.length();
+        lines.push(format!("wind {wind:.1} m/s{dust}"));
+    }
     if !state.joints.is_empty() {
         let drives = circuit.netlist.drives.values();
         let motors = drives.filter_map(|d| state.motors.get(&d.motor));
