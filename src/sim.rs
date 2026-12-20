@@ -19,7 +19,7 @@ use crate::scene::{
     BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
 };
 use crate::visual::ShapeVisual;
-use crate::weather::{Air, Sail, Weather};
+use crate::weather::{Air, Sail, Weather, steadiness_n};
 
 /// ECS fixed-update rate: controllers, sensors and rendering see the world at this rate or
 /// faster; physics runs [`PHYSICS_HZ`] / [`TIMESTEP_HZ`] steps per fixed update.
@@ -207,25 +207,32 @@ impl Physics {
             return;
         }
         self.blown = true;
-        let (None, Some(model)) = (&self.sails, self.model.as_deref()) else {
+        let (None, Some(model), Some(data)) = (&self.sails, self.model.as_deref(), &self.data)
+        else {
             return;
         };
+        let floor_friction = world.resource::<Weather>().floor_friction;
         let mut sails = Vec::new();
         for &tree in &self.compiled {
             let Some(BodyTree(root)) = world.get::<BodyTree>(tree) else {
                 continue;
             };
             let robot = world.get::<Circuit>(tree).is_some();
-            let weight_n = (!robot).then(|| root.total_mass() * 9.81);
             let prefix = prefix(tree);
             let ids = ModelIds { model, prefix };
             let mut bodies = vec![root];
             while let Some(def) = bodies.pop() {
                 bodies.extend(&def.children);
-                sails.extend(
-                    ids.body(&def.name)
-                        .and_then(|id| Sail::new(def, id, weight_n)),
-                );
+                let Some(id) = ids.body(&def.name) else {
+                    continue;
+                };
+                let holds_n = (!robot).then(|| {
+                    let pose = Transform::from_translation(vec_from_mj(&data.xpos()[id]))
+                        .with_rotation(quat_from_mj(&data.xquat()[id]));
+                    let center = vec_from_mj(&data.xipos()[id]);
+                    steadiness_n(def, pose, center, floor_friction)
+                });
+                sails.extend(Sail::new(def, id, holds_n));
             }
         }
         self.sails = Some(sails);

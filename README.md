@@ -45,7 +45,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `wind_mps` is the mean, the same everywhere; `gusts` is their standard deviation as a share of it (0.2
   outdoors), for both horizontal directions. `Air::wind_mps` is the wind right now. It pushes every body by the area
   that its geoms show it (drag coefficient 1.05, or 0.47 for spheres), in every physics step. Things without a
-  `Circuit` are left alone while that is below 2% of their weight, so that they can sleep. It also cools
+  `Circuit` that rest are left alone while that is too little to slide them or tip them over, so that they sleep. It also cools
   computers.
 - `visibility_m`: dust in the air. Range sensors with `optical: true` and depth cameras see less far,
   others don't notice. Pictures are veiled by light that the dust scatters.

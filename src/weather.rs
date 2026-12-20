@@ -18,8 +18,8 @@ const CD_SPHERE: f32 = 0.47;
 /// Length of gusts about a metre above the ground, and their default strength, from Dryden's model
 /// for low altitudes (MIL-F-8785C).
 const GUST_LENGTH_M: f32 = 8.0;
-/// Things are left alone below this share of their weight, so that they can sleep. An estimate.
-const NOTICED: f32 = 0.02;
+/// Share of the force that would move a resting thing up to which it is left alone. An estimate.
+const MARGIN: f32 = 0.7;
 
 /// What the air and the floor are like. The default is calm and clean.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
@@ -102,12 +102,12 @@ pub(crate) struct Sail {
     drag_area: Vec3,
     /// Middle of what is seen along each axis.
     centers: [Vec3; 3],
-    /// Of the whole tree, for things that may sleep.
-    weight_n: Option<f32>,
+    /// Force that doesn't move it while it rests, for things that may sleep.
+    holds_n: Option<f32>,
 }
 
 impl Sail {
-    pub fn new(def: &BodyDef, body: usize, weight_n: Option<f32>) -> Option<Self> {
+    pub fn new(def: &BodyDef, body: usize, holds_n: Option<f32>) -> Option<Self> {
         let round = def
             .geoms
             .iter()
@@ -119,7 +119,7 @@ impl Sail {
             body,
             drag_area: cd * area,
             centers: seen.map(|(_, center)| center),
-            weight_n,
+            holds_n,
         })
     }
 
@@ -128,11 +128,11 @@ impl Sail {
         let rotation = quat_from_mj(&data.xquat()[self.body]);
         let air = rotation.inverse() * (wind - vec_from_mj(&[v[3], v[4], v[5]]));
         let force = 0.5 * AIR_KG_M3 * air.length() * self.drag_area * air;
-        let noticed = self
-            .weight_n
-            .is_none_or(|weight| force.length() > NOTICED * weight);
+        // Any force at all would keep a thing awake.
+        let rests = v.iter().all(|v| v.abs() < 0.05);
+        let holds = rests && self.holds_n.is_some_and(|holds| force.length() < holds);
         let mut push = [0.0; 6];
-        if noticed {
+        if !holds {
             // MuJoCo takes forces at the center of mass.
             let to_center = rotation.inverse()
                 * (vec_from_mj(&data.xipos()[self.body]) - vec_from_mj(&data.xpos()[self.body]));
@@ -144,6 +144,43 @@ impl Sail {
         }
         data.xfrc_applied_mut()[self.body] = push;
     }
+}
+
+/// The force that a thing withstands in its present pose before it slides or tips over, less a margin.
+/// `center` is its center of mass.
+pub(crate) fn steadiness_n(
+    def: &BodyDef,
+    pose: Transform,
+    center: Vec3,
+    floor_friction: Option<f32>,
+) -> f32 {
+    let solid = || def.geoms.iter().filter(|g| g.collides);
+    let points: Vec<Vec3> = solid()
+        .flat_map(corners)
+        .flatten()
+        .map(|corner| pose.rotation * corner + pose.translation)
+        .collect();
+    let heights = points.iter().map(|p| p.y);
+    let (low, high) = heights.fold((f32::MAX, f32::MIN), |(l, h), y| (l.min(y), h.max(y)));
+    let height = high - low;
+    let standing: Vec<Vec3> = points
+        .into_iter()
+        .filter(|p| p.y < low + 0.01 * height)
+        .collect();
+    let base = outline(&standing, 1);
+    if base.len() < 3 {
+        return 0.0;
+    }
+    let center = Vec2::new(center.z, center.x);
+    let to_edge = base
+        .iter()
+        .zip(base.iter().cycle().skip(1))
+        .map(|(a, b)| (b - a).normalize_or_zero().perp_dot(center - a))
+        .fold(f32::MAX, f32::min);
+    let tips = to_edge.max(0.0) / (height / 2.0);
+    let frictions = solid().map(|g| g.material.friction);
+    let slides = floor_friction.unwrap_or_else(|| frictions.fold(f32::MAX, f32::min));
+    MARGIN * tips.min(slides) * def.total_mass() * 9.81
 }
 
 /// Area and middle of what one sees of `geoms` looking along an axis: 0 for X, 1 for Y, 2 for Z.
@@ -298,6 +335,22 @@ mod tests {
         body.geoms.push(ball);
         let sail = Sail::new(&body, 1, None).unwrap();
         assert!((sail.drag_area.x / (0.47 * PI * 0.01) - 1.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn low_things_slide_and_tall_ones_tip() {
+        let holds = |size: Vec3, turn: f32| {
+            let mut body = BodyDef::new("box", JointDef::Free);
+            let wood = matte("wood", 0.5);
+            body.geoms
+                .push(GeomDef::new("box", Shape::Box(size), 1.0, wood));
+            let pose = Transform::from_rotation(Quat::from_rotation_x(turn));
+            steadiness_n(&body, pose, Vec3::ZERO, None) / (MARGIN * 9.81)
+        };
+        let tall = Vec3::new(0.2, 1.0, 0.3);
+        assert!((holds(tall, 0.0) - 0.2).abs() < 1e-3);
+        assert!((holds(tall, PI / 2.0) - 0.5).abs() < 1e-3);
+        assert!(holds(tall, 0.3) < 1e-3, "on an edge");
     }
 
     #[test]

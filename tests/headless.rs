@@ -166,7 +166,7 @@ fn wind_wakes_what_it_can_move() {
     let mut app = outdoors(Weather::default());
     let cube = Vec3::splat(0.2);
     let light = spawn_box(&mut app, cube, 0.1, 0.7, Vec3::new(0.0, 0.1, 0.0));
-    let heavy = spawn_box(&mut app, cube, 50.0, 0.7, Vec3::new(0.0, 0.1, 1.0));
+    let heavy = spawn_box(&mut app, cube, 2.0, 0.7, Vec3::new(0.0, 0.1, 1.0));
     let run = |app: &mut App| {
         for _ in 0..120 {
             app.update();
@@ -177,6 +177,7 @@ fn wind_wakes_what_it_can_move() {
     for resting in [light, heavy] {
         assert!(app.world().resource::<Physics>().asleep(resting));
     }
+    // 2.5 N: enough to slide 0.1 kg, but not 2 kg.
     app.insert_resource(wind(10.0));
     let after = run(&mut app);
     assert!(after[0].translation.x > before[0].translation.x + 0.5);
