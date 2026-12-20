@@ -224,7 +224,7 @@ fn silhouette(geoms: &[GeomDef], axis: usize) -> (f32, Vec3) {
 }
 
 /// Corners of the convex pieces of a geom, in the frame of its body.
-fn corners(geom: &GeomDef) -> Vec<Vec<Vec3>> {
+pub(crate) fn corners(geom: &GeomDef) -> Vec<Vec<Vec3>> {
     let ring = |r: f32, y: f32| {
         (0..16).map(move |i| {
             let (sin, cos) = (TAU * i as f32 / 16.0).sin_cos();

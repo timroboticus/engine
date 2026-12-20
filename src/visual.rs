@@ -73,6 +73,7 @@ impl Plugin for ViewerPlugin {
         app.add_plugins(PanelsPlugin)
             .insert_resource(ClearColor(Color::srgb(0.55, 0.7, 0.85)))
             .insert_resource(WhitePoint(5500.0))
+            .init_resource::<HealthView>()
             .add_systems(Startup, setup_scene)
             .add_systems(
                 Update,
@@ -86,6 +87,7 @@ impl Plugin for ViewerPlugin {
                     light_up,
                     aim_headlights,
                     show_picture,
+                    (choose_health, color_health).chain(),
                 ),
             );
     }
@@ -501,6 +503,90 @@ fn follow_target(
     camera.look_at(target.translation, Vec3::Y);
 }
 
+/// What colours the robots, instead of their own looks. `H` goes from one to the next.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HealthView {
+    #[default]
+    Off,
+    /// From blue at 20 °C to red at 100 °C.
+    Temperature,
+    /// From blue to red for what is broken. A little already shows.
+    Damage,
+}
+
+fn choose_health(keys: Res<ButtonInput<KeyCode>>, mut view: ResMut<HealthView>) {
+    if keys.just_pressed(KeyCode::KeyH) {
+        *view = match *view {
+            HealthView::Off => HealthView::Temperature,
+            HealthView::Temperature => HealthView::Damage,
+            HealthView::Damage => HealthView::Off,
+        };
+    }
+}
+
+/// What an entity looks like without a [`HealthView`].
+#[derive(Component)]
+struct OwnLook(Handle<StandardMaterial>);
+
+type Looks<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut MeshMaterial3d<StandardMaterial>,
+        Option<&'static OwnLook>,
+    ),
+>;
+
+#[allow(clippy::too_many_arguments)]
+fn color_health(
+    mut commands: Commands,
+    view: Res<HealthView>,
+    circuits: Query<(&Circuit, &crate::scene::TreeBodies)>,
+    names: Query<&Name>,
+    children: Query<&Children>,
+    mut looks: Looks,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut shades: Local<HashMap<u8, Handle<StandardMaterial>>>,
+) {
+    if *view == HealthView::Off && !view.is_changed() {
+        return;
+    }
+    for (circuit, bodies) in &circuits {
+        for (body, &entity) in &bodies.0 {
+            let link = circuit.health.item(&format!("link:{body}"));
+            for geom in children.get(entity).into_iter().flatten() {
+                let part = names.get(*geom).ok().and_then(|n| circuit.health.item(n));
+                let Some(item) = part.or(link) else { continue };
+                let share = match *view {
+                    HealthView::Damage => item.total().powf(0.2),
+                    _ => (item.hottest_c() - 20.0) / 80.0,
+                };
+                let step = (share.clamp(0.0, 1.0) * 32.0) as u8;
+                let shade = shades.entry(step).or_insert_with(|| {
+                    let hue = 240.0 * (1.0 - f32::from(step) / 32.0);
+                    materials.add(Color::hsl(hue, 0.9, 0.5))
+                });
+                let pieces = children.get(*geom).into_iter().flatten();
+                for piece in pieces.chain([geom]) {
+                    let Ok((mut look, own)) = looks.get_mut(*piece) else {
+                        continue;
+                    };
+                    match (*view, own) {
+                        (HealthView::Off, Some(own)) => look.0 = own.0.clone(),
+                        (HealthView::Off, None) => {}
+                        (_, own) => {
+                            if own.is_none() {
+                                commands.entity(*piece).insert(OwnLook(look.0.clone()));
+                            }
+                            look.0 = shade.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Component)]
 struct Hud;
 
@@ -593,6 +679,17 @@ fn update_hud(
         lines.push(format!(
             "{} joints on, highest torque {highest:.1} Nm",
             state.joints.len()
+        ));
+    }
+    let items = || circuit.health.items.iter();
+    if let Some(hot) = items().max_by(|a, b| a.hottest_c().total_cmp(&b.hottest_c())) {
+        lines.push(format!("hottest {} {:.0} C", hot.name, hot.hottest_c()));
+    }
+    if let Some(worst) = items().max_by(|a, b| a.total().total_cmp(&b.total())) {
+        lines.push(format!(
+            "worst {} {:.2}%",
+            worst.name,
+            100.0 * worst.total()
         ));
     }
     for (i, (name, spec)) in circuit.netlist.parts.iter().enumerate() {

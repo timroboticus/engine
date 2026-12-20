@@ -8,6 +8,7 @@ use super::power::PowerNet;
 use super::{Circuit, MotorState};
 use crate::assembly::Netlist;
 use crate::catalog::Model;
+use crate::health::GearSpec;
 use crate::sim::Data;
 
 /// How a motor is geared to its joint, and the settings stored in its drive.
@@ -38,6 +39,8 @@ pub struct JointControl {
 pub struct JointReading {
     pub angle_rad: f32,
     pub velocity_rad_s: f32,
+    /// Inside a servo that tells.
+    pub temperature_c: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +124,7 @@ pub(super) struct JointMount {
     resolution_rad: f32,
     /// By speed: where the joint would be without a load.
     aim_rad: Option<f32>,
+    thermometer: bool,
 }
 
 impl JointMount {
@@ -166,7 +170,64 @@ impl JointMount {
             peak_current_a,
             resolution_rad: TAU / (counts_per_motor_rev * control.gear_ratio),
             aim_rad: None,
+            thermometer: matches!(
+                model(drive),
+                Model::Servo {
+                    thermometer: true,
+                    ..
+                }
+            ),
         })
+    }
+
+    /// What the motor and its gears withstand.
+    pub fn gear(&self, netlist: &Netlist) -> GearSpec {
+        let spec = &netlist.parts[self.motor].1;
+        let ratio = self.control.gear_ratio * self.control.gear_efficiency;
+        let limits = &spec.limits;
+        let Motor {
+            torque_constant,
+            resistance_ohm,
+            friction,
+            phases,
+            ..
+        } = self.params;
+        // A bare motor runs its whole life, servos have small metal gears and brushes. All estimates.
+        let (stall_nm, full_speed, life_h) = match spec.model {
+            Model::Servo {
+                stall_torque_nm,
+                free_speed_rpm,
+                ..
+            } => (stall_torque_nm, free_speed_rpm * TAU / 60.0, 500.0),
+            Model::BrushlessMotor {
+                kv_rpm_per_v,
+                no_load,
+                ..
+            } => (
+                self.control.peak_torque_nm / ratio,
+                kv_rpm_per_v * no_load.0 * TAU / 60.0,
+                5000.0,
+            ),
+            _ => unreachable!("other motors have no drive"),
+        };
+        let rated = limits.rated_torque_nm;
+        let usual = match spec.model {
+            Model::Servo { .. } => 0.25 * stall_nm,
+            _ => self.control.torque_limit_nm / ratio,
+        };
+        let continuous = rated.or(matches!(spec.model, Model::Servo { .. }).then_some(usual));
+        GearSpec {
+            motor: self.motor,
+            with: vec![self.drive, self.encoder],
+            body: self.body.clone(),
+            rated_nm: rated.unwrap_or(usual) * ratio,
+            breaking_nm: limits.breaking_torque_nm.unwrap_or(2.0 * stall_nm) * ratio,
+            full_speed: full_speed / self.control.gear_ratio,
+            life_h: limits.life_h.unwrap_or(life_h),
+            resistance_ohm,
+            phases,
+            continuous_a: continuous.map(|nm| (nm + friction) / torque_constant),
+        }
     }
 
     /// Armature, dry friction and damping that the motor adds to its joint.
@@ -193,7 +254,9 @@ impl Circuit {
             let (control, params) = (mount.control, mount.params);
             let speed = data.qvel()[dof] as f32;
             let counts = (data.qpos()[qpos] as f32 / mount.resolution_rad).round();
-            let on = self.state.powered[mount.drive] && self.state.powered[mount.encoder];
+            let on = self.state.powered[mount.drive]
+                && self.state.powered[mount.encoder]
+                && !self.health.out_of_order(mount.motor);
             let angle = counts * mount.resolution_rad;
             if on {
                 self.state
@@ -204,6 +267,9 @@ impl Circuit {
                     JointReading {
                         angle_rad: angle,
                         velocity_rad_s: speed,
+                        temperature_c: mount
+                            .thermometer
+                            .then(|| self.health.items[mount.drive].temperature_c),
                     },
                 );
             } else {
@@ -230,7 +296,11 @@ impl Circuit {
                 speed_rad_s: speed,
                 ..Default::default()
             };
-            let target = target.filter(|_| on && volts > 0.0);
+            let rests = self.health.limp(mount.motor) || self.health.shut_off(mount.drive);
+            let target = target.filter(|_| on && volts > 0.0 && !rests);
+            let (resistance, magnets) = self.health.warm_motor(mount.motor);
+            let resistance_ohm = params.resistance_ohm * resistance;
+            let torque_constant = params.torque_constant * magnets;
             let goal = target.filter(|_| control.by_speed).map(|target| {
                 let lag = mount.aim_rad.map_or(0.0, |aim| aim + target * dt - angle);
                 let most = limit / control.stiffness_nm_per_rad.max(1e-6);
@@ -242,21 +312,31 @@ impl Circuit {
                 let wanted = (control.stiffness_nm_per_rad * (aim - angle)
                     - control.damping_nm_s_per_rad * (speed - target_speed))
                     .clamp(-limit, limit);
-                let induced = params.induced * speed * control.gear_ratio;
+                let induced = params.induced * magnets * speed * control.gear_ratio;
                 let reach = volts * params.reach;
-                let current = (wanted / (control.gear_ratio * params.torque_constant))
+                let current = (wanted / (control.gear_ratio * torque_constant))
                     .clamp(-mount.peak_current_a, mount.peak_current_a)
                     .clamp(
-                        (-reach - induced) / params.resistance_ohm,
-                        (reach - induced) / params.resistance_ohm,
+                        (-reach - induced) / resistance_ohm,
+                        (reach - induced) / resistance_ohm,
                     );
-                motor.voltage_v = induced + current * params.resistance_ohm;
+                motor.voltage_v = induced + current * resistance_ohm;
                 motor.current_a = current;
                 motor.torque_nm =
-                    current * params.torque_constant * control.gear_ratio * control.gear_efficiency;
+                    current * torque_constant * control.gear_ratio * control.gear_efficiency;
                 motor.supply_current_a =
                     (params.phases * motor.voltage_v * current / volts).max(0.0);
             }
+            let gears =
+                motor.torque_nm.abs() / control.gear_efficiency * (1.0 - control.gear_efficiency);
+            let turning = params.drag * (speed * control.gear_ratio).powi(2)
+                + (gears + params.friction * control.gear_ratio) * speed.abs();
+            self.health.run_motor(
+                mount.motor,
+                params.phases * motor.current_a * motor.current_a * params.resistance_ohm,
+                turning,
+                dt,
+            );
             data.ctrl_mut()[actuator] = f64::from(motor.torque_nm);
             self.state.motors.insert(mount.motor, motor);
         }

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::camera::CameraSpec;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct MaterialSpec {
     pub id: String,
     pub density_kg_m3: f32,
@@ -21,8 +21,61 @@ pub struct MaterialSpec {
     /// fully matte. Its colour comes from the geom.
     #[serde(default)]
     pub roughness: Option<f32>,
+    /// `None` counts as a common plastic, see [`HeatSpec::default`].
+    #[serde(default)]
+    pub heat: Option<HeatSpec>,
+    /// `None` counts as a common plastic, see [`Strength::default`].
+    #[serde(default)]
+    pub strength: Option<Strength>,
     #[serde(default)]
     pub source: String,
+}
+
+/// How a material takes heat.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct HeatSpec {
+    pub specific_heat_j_per_kg_k: f32,
+    pub conductivity_w_per_m_k: f32,
+    /// Where a tenth of its strength at 23 °C is left, such as the heat deflection temperature of a plastic.
+    pub softens_c: f32,
+    /// What it withstands for 20 000 hours.
+    pub max_c: f32,
+}
+
+/// Like ABS, but a bit worse.
+impl Default for HeatSpec {
+    fn default() -> Self {
+        Self {
+            specific_heat_j_per_kg_k: 1400.0,
+            conductivity_w_per_m_k: 0.2,
+            softens_c: 80.0,
+            max_c: 60.0,
+        }
+    }
+}
+
+/// What breaks a material, at 23 °C.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct Strength {
+    pub tensile_mpa: f32,
+    /// Energy that a blow needs to break it, per area of the break (Charpy, without a notch).
+    pub impact_kj_m2: f32,
+    /// Share of its tensile strength that it withstands two million times.
+    pub endurance: f32,
+    /// How fast a higher load wears it out: the inverse slope `k` of its S-N curve.
+    pub fatigue_exponent: f32,
+}
+
+/// Like ABS, but a bit worse.
+impl Default for Strength {
+    fn default() -> Self {
+        Self {
+            tensile_mpa: 30.0,
+            impact_kj_m2: 20.0,
+            endurance: 0.15,
+            fatigue_exponent: 6.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -42,7 +95,29 @@ pub struct PartSpec {
     /// Voltage ranges the part needs on its supply pins, and what it draws there.
     #[serde(default)]
     pub power: Vec<PowerRequirement>,
+    #[serde(default)]
+    pub limits: Limits,
     pub model: Model,
+}
+
+/// What the part withstands. For what is `None`, [`crate::health`] assumes something by the kind of part.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Limits {
+    /// Withstood for 20 000 hours: by the winding of a motor, or else by all of the part.
+    pub max_c: Option<f32>,
+    /// Where it fails at once, measured as `max_c`.
+    pub fails_c: Option<f32>,
+    /// Where a servo lets go to protect itself.
+    pub shuts_off_c: Option<f32>,
+    /// A shock that it survives: peak (g) and length (ms) of a half sine.
+    pub shock: Option<(f32, f32)>,
+    /// Torque that a motor can give for long, at its shaft.
+    pub rated_torque_nm: Option<f32>,
+    /// Torque that breaks its gears.
+    pub breaking_torque_nm: Option<f32>,
+    /// Hours that a motor lasts at its rated torque and full speed.
+    pub life_h: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -235,6 +310,9 @@ pub enum Model {
         counts_per_rev: f32,
         /// Of the rotor, as felt through the gears.
         inertia_kg_m2: f32,
+        /// Tells its temperature over the bus.
+        #[serde(default)]
+        thermometer: bool,
     },
     /// Puts a computer on a servo bus.
     ServoAdapter {

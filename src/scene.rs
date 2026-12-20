@@ -264,6 +264,7 @@ pub(crate) fn matte(id: &str, friction: f32) -> MaterialSpec {
         restitution: 0.0,
         roughness: None,
         source: String::new(),
+        ..default()
     }
 }
 

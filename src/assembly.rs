@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::catalog::{Dir, Level, Model, PartCatalog, PartSpec, Pin, PowerSource, interpolate};
+use crate::catalog::{
+    Dir, HeatSpec, Level, Model, PartCatalog, PartSpec, Pin, PowerSource, interpolate,
+};
 
 /// Parts by instance name, and wires between `"instance.pin"` endpoints.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -102,6 +104,8 @@ pub struct DriveLink {
 #[derive(Clone, Debug)]
 pub struct Netlist {
     pub parts: Arc<Vec<(String, PartSpec)>>,
+    /// How the material of each part takes heat.
+    pub heat: Arc<Vec<HeatSpec>>,
     pub index: BTreeMap<String, usize>,
     /// Each powered input pin and the output pin feeding it.
     pub feeds: BTreeMap<PinId, PinId>,
@@ -140,6 +144,7 @@ impl Netlist {
     pub fn build(assembly: &Assembly, catalog: &PartCatalog) -> (Option<Netlist>, Report) {
         let mut report = Report::default();
         let mut parts = Vec::new();
+        let mut heat = Vec::new();
         let mut index = BTreeMap::new();
         for instance in &assembly.parts {
             match catalog.parts.get(&instance.part) {
@@ -148,6 +153,8 @@ impl Netlist {
                         report.error(format!("duplicate part name `{}`", instance.name));
                     }
                     parts.push((instance.name.clone(), spec.clone()));
+                    let material = catalog.materials.get(&spec.material);
+                    heat.push(material.and_then(|m| m.heat).unwrap_or_default());
                 }
                 None => report.error(format!(
                     "`{}` uses unknown part `{}`",
@@ -156,6 +163,7 @@ impl Netlist {
             }
         }
         let mut net = Netlist {
+            heat: Arc::new(heat),
             parts: Arc::new(parts),
             index,
             feeds: BTreeMap::new(),

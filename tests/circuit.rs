@@ -108,6 +108,7 @@ fn material(id: &str, density_kg_m3: f32, friction: f32) -> MaterialSpec {
         restitution: 0.0,
         roughness: None,
         source: String::new(),
+        ..default()
     }
 }
 

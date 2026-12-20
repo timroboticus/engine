@@ -208,6 +208,10 @@ impl Circuit {
                 .map(|(i, _)| data.contact_force(i)[0])
                 .sum();
             let closed = self.state.switches.entry(*part).or_insert(false);
+            if self.health.out_of_order(*part) {
+                *closed = false;
+                continue;
+            }
             let needed_n = if *closed {
                 releasing_force_n
             } else {

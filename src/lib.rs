@@ -8,6 +8,7 @@ pub mod camera;
 pub mod catalog;
 pub mod circuit;
 pub mod computer;
+pub mod health;
 pub mod light;
 pub mod mesh;
 mod mj;
@@ -27,13 +28,16 @@ pub mod prelude {
         CameraPlugin, CameraSpec, CameraState, DepthFormat, DepthPicture, DepthSpec, Picture,
         PictureFormat,
     };
-    pub use crate::catalog::{Level, MaterialSpec, Model, PartCatalog, PartSpec, Pin};
+    pub use crate::catalog::{
+        HeatSpec, Level, Limits, MaterialSpec, Model, PartCatalog, PartSpec, Pin, Strength,
+    };
     pub use crate::circuit::{
         AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading,
         JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio, Tag, TagFormat,
         TagPicture, TagSeen, encoder_counts_per_rad,
     };
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
+    pub use crate::health::{Cause, Damage, DamageEffects, Health, Wear, health_names};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
     pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
     pub use crate::panels::{Mark, Panel, Panels};
@@ -44,6 +48,6 @@ pub mod prelude {
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,
     };
-    pub use crate::visual::{CameraTarget, ChaseCamera, ShapeVisual, ViewerPlugin};
+    pub use crate::visual::{CameraTarget, ChaseCamera, HealthView, ShapeVisual, ViewerPlugin};
     pub use crate::weather::{Air, Weather};
 }

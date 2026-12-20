@@ -169,6 +169,9 @@ impl PowerNet {
 
     pub fn voltage(&self, state: &CircuitState, pin: usize) -> f32 {
         let pin = &self.pins[pin];
+        if state.broken.get(pin.part) == Some(&true) {
+            return 0.0;
+        }
         match &pin.kind {
             Kind::Input { feed, .. } => feed.map_or(0.0, |src| self.voltage(state, src)),
             Kind::Battery { .. } => state
@@ -256,6 +259,66 @@ impl PowerNet {
         }
     }
 
+    /// Watts that each part turns into heat, without those of motors and computers.
+    fn losses(&self, netlist: &Netlist, state: &CircuitState) -> Vec<f32> {
+        let mut losses = vec![0.0; netlist.parts.len()];
+        for (i, pin) in self.pins.iter().enumerate() {
+            let volts = self.voltage(state, i);
+            losses[pin.part] += match &pin.kind {
+                Kind::Input {
+                    regulators, lamp_a, ..
+                } => {
+                    let lit = state.lamps.get(&pin.part).copied().unwrap_or(0.0);
+                    let own_a = if state.powered[pin.part] {
+                        pin.own_a
+                    } else {
+                        0.0
+                    };
+                    let own_w = volts * (own_a + lamp_a * lit);
+                    let converting = regulators.iter().map(|&out| {
+                        let Kind::Regulated {
+                            quiescent_a,
+                            efficiency,
+                            ..
+                        } = self.pins[out].kind
+                        else {
+                            return 0.0;
+                        };
+                        let out_a = self.load(state, out);
+                        let out_w = out_a * self.voltage(state, out);
+                        let lost_w = match efficiency {
+                            Some(share) => out_w / share - out_w,
+                            None => out_a * volts - out_w,
+                        };
+                        volts * quiescent_a + lost_w.max(0.0)
+                    });
+                    own_w + converting.sum::<f32>()
+                }
+                Kind::Battery { .. } => {
+                    let Model::Battery {
+                        series,
+                        parallel,
+                        cell_internal_resistance_ohm,
+                        ..
+                    } = netlist.parts[pin.part].1.model
+                    else {
+                        continue;
+                    };
+                    let amps = state.battery_current_a.get(&pin.part).unwrap_or(&0.0);
+                    amps * amps * cell_internal_resistance_ohm * series as f32 / parallel as f32
+                }
+                // A chip that runs on its own regulator.
+                Kind::Regulated { .. } if state.powered[pin.part] => volts * pin.own_a,
+                _ => 0.0,
+            };
+        }
+        for (&motor, &(driver, _)) in &netlist.motor_channel {
+            let amps = state.motors.get(&motor).map_or(0.0, |m| m.current_a);
+            losses[driver] += amps * amps * switch_resistance(&netlist.parts[driver].1);
+        }
+        losses
+    }
+
     fn solve(&self, netlist: &Netlist, state: &mut CircuitState, dt: f32) {
         for &(part, _) in &self.batteries {
             let Model::Battery {
@@ -288,7 +351,8 @@ impl PowerNet {
                 v >= need.min_v && v <= need.max_v
             });
             let shut_down = state.computers.get(&part).is_some_and(|c| c.shut_down);
-            state.powered[part] = supplied && !shut_down;
+            let broken = state.broken.get(part) == Some(&true);
+            state.powered[part] = supplied && !shut_down && !broken;
         }
         for &(part, out) in &self.batteries {
             let Model::Battery {
@@ -314,6 +378,25 @@ fn requirements<'a>(
     pin: &'a str,
 ) -> impl Iterator<Item = &'a crate::catalog::PowerRequirement> {
     spec.power.iter().filter(move |r| r.pin == pin)
+}
+
+/// Of a driver's transistors, such that it gets as hot as it may with the current that it is rated for. Datasheets
+/// of joint drives only have the peak, of which a third is taken here.
+fn switch_resistance(spec: &PartSpec) -> f32 {
+    let (amps, phases, channels) = match &spec.model {
+        Model::MotorDriver {
+            continuous_current_a,
+            channels,
+            ..
+        } => (*continuous_current_a, 1.0, channels.len().max(1) as f32),
+        Model::JointDrive { peak_current_a, .. } => (peak_current_a / 3.0, 1.5, 1.0),
+        _ => return 0.0,
+    };
+    let (x, y, z) = spec.size_m;
+    let surface = 2.0 * (x * y + y * z + z * x);
+    let hotter = spec.limits.max_c.unwrap_or(85.0) - AmbientTemperature::default().0;
+    let watts = hotter * crate::health::to_air(surface, x.max(y).max(z), 0.0);
+    watts / (phases * channels * amps * amps)
 }
 
 fn own_current(spec: &PartSpec, pin: &str) -> f32 {
@@ -353,6 +436,15 @@ impl Circuit {
         self.power
             .id(pin)
             .map_or(0.0, |pin| self.power.voltage(&self.state, pin))
+    }
+
+    /// Lets heat flow for `dt`.
+    pub(crate) fn settle_heat(&mut self, ambient: AmbientTemperature, dt: f32) {
+        let losses = self.power.losses(&self.netlist, &self.state);
+        let computers = &self.state.computers;
+        let given = |part: usize| computers.get(&part).map(|c| c.temperature_c);
+        self.health
+            .settle(&losses, given, ambient.0, self.airflow_mps, dt);
     }
 
     pub(super) fn solve_power(&mut self, dt: f32) {

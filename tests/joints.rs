@@ -131,6 +131,7 @@ fn run(
         restitution: 0.0,
         roughness: None,
         source: String::new(),
+        ..default()
     };
     // Its weight doesn't count, since the arm's is given.
     arm.geoms
@@ -347,6 +348,7 @@ fn a_bolted_base_leaves_room_for_its_first_link() {
         restitution: 0.0,
         roughness: None,
         source: String::new(),
+        ..default()
     };
     let cube = |name: &str, x: f32| {
         let shape = Shape::Box(Vec3::splat(0.1));
@@ -439,6 +441,7 @@ fn a_computer_reads_the_sensors_on_its_own_pins() {
             restitution: 0.0,
             roughness: None,
             source: String::new(),
+            ..default()
         };
         let cube = |name: &str, mass_kg| {
             GeomDef::new(name, Shape::Box(Vec3::splat(0.1)), mass_kg, plastic.clone())

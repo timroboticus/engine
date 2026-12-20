@@ -171,9 +171,13 @@ balance, colour, tone curve).
   `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `OmniWheel`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
-- `MaterialSpec { id, density_kg_m3, friction, restitution, roughness }`. `roughness` makes a surface
+- `MaterialSpec { id, density_kg_m3, friction, restitution, roughness, heat, strength }`. `roughness` makes a surface
   reflect lamps and surroundings for cameras; matte without it. In a contact the higher of the two
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
+  `heat`: `(specific_heat_j_per_kg_k, conductivity_w_per_m_k, softens_c, max_c)`, where `softens_c` leaves a tenth of the
+  strength and `max_c` is withstood for 20 000 hours. `strength`: `(tensile_mpa, impact_kj_m2, endurance,
+  fatigue_exponent)`, where `endurance` is the share of the tensile strength that it withstands two million times.
+  Without them a material counts as a common plastic (`HeatSpec::default()`, `Strength::default()`).
 - Parts without electrical pins (casters, wheels) may omit `pins`.
 
 Fields of a part file. Units are in the names; `interface` lists the pins that must reach the
@@ -185,6 +189,7 @@ the value itself or `None`.
 | `pins` | `PowerIn`; `PowerOut(Battery)`; `PowerOut(Mains(output_v, max_current_a))`, a wall adapter, whose voltage stays the same at any load (more than `max_current_a` is a warning, but doesn't switch it off); `PowerOut(Regulated(from, output_v, dropout_v, max_current_a, quiescent_a, efficiency))`, efficiency 0..1 or `None` for a linear regulator; `Signal(dir, level, pwm)`, dir `In`, `Out` or `InOut`, pwm `false` if omitted; `I2c(address, level)`, address `None` on a controller; `Can`; `Usb`, on both ends; `Motor`; `Camera` |
 | `level` | `Fixed(high_v, max_in_v, min_high_v)`: what it drives, tolerates, and reads as high; `Rail("PIN")` |
 | `power` | a list of `(pin, min_v, max_v, current_a)`: allowed supply, and what it typically draws |
+| `limits` | what the part withstands, all optional: `max_c` (for 20 000 hours; of a motor's winding), `fails_c` (at once), `shuts_off_c` (a servo protects itself), `shock`: `(g, ms)` of a half sine, `rated_torque_nm`, `breaking_torque_nm` and `life_h` (hours at that torque and full speed) of a motor. See [health](#heat-and-damage-health) for what counts without them |
 | `Passive` | none: regulators, or parts that are only a mass |
 | `Battery` | `series`, `parallel`, `cell_capacity_ah`, `cell_internal_resistance_ohm`, `cell_cutoff_v`, `max_discharge_a`, `cell_ocv_curve`: resting voltage of one cell against charge, as `[(0.0, 3.0), ..., (1.0, 4.2)]` from empty to full |
 | `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
@@ -197,7 +202,7 @@ the value itself or `None`.
 | `BrushlessMotor` | three phases, without gears: `torque_constant_nm_per_a` (amplitude of the phase current), `kv_rpm_per_v`, `phase_resistance_ohm`, `no_load`: `(volts, amperes)` of the supply when it spins freely, `rotor_inertia_kg_m2` |
 | `JointDrive` | `motor_supply`, `motor`, `bus` and `encoder` (pins), `peak_current_a` (amplitude of the phase current) |
 | `CanAdapter` | `usb`, `can` (pins) |
-| `Servo` | motor, gears, encoder and drive in one, on a `ServoBus`: `supply` and `bus` (pins), `rated_v`, and at that voltage `free_speed_rpm`, `stall_torque_nm`, `stall_current_a`, `free_current_a`; `counts_per_rev`, `inertia_kg_m2` (of the rotor, felt at the shaft) |
+| `Servo` | motor, gears, encoder and drive in one, on a `ServoBus`: `supply` and `bus` (pins), `rated_v`, and at that voltage `free_speed_rpm`, `stall_torque_nm`, `stall_current_a`, `free_current_a`; `counts_per_rev`, `inertia_kg_m2` (of the rotor, felt at the shaft), `thermometer` (tells its temperature; false by default) |
 | `ServoAdapter` | `usb`, `bus` (pins) |
 | `UsbHub` | `upstream`: the pin of its plug; its other `Usb` pins are ports |
 | `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
@@ -250,10 +255,12 @@ the value itself or `None`.
   spring with a damper, within the torque limit, the drive's current and the battery's voltage. The encoder
   limits how finely it sees the angle. While `peak_channel` of the command is above 0, the limit is
   `peak_torque_nm`, for short efforts. `CircuitState.joints[drive]: JointReading { angle_rad,
-  velocity_rad_s }`. Not modelled: backlash, time on the bus, heat of the motor, and power fed back into
+  velocity_rad_s, temperature_c }`. Not modelled: backlash, time on the bus, and power fed back into
   the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
   of 1: its figures are for its shaft. With `by_speed: true`, like a servo in its wheel mode, the number in `channel` is a speed in
   rad/s, and the joint needs no limits.
+- `place(name, body)`: which body any other part sits on, whose shocks it feels and which it warms. Without it, motors
+  sit with their drives and encoders on what holds their joint, and the rest on the trunk.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.
@@ -293,12 +300,48 @@ robot: weight, current, heat and delay. Describe the work, and the rest follows:
 - `CircuitState.computers[part]: ComputerState`: temperature, fan, speed, latency, utilisation,
   `shut_down`, last command. Resource `AmbientTemperature(°C)`, default 25.
 
+### Heat and damage (`health`)
+Every part and every link of a robot has a temperature, and damage from 0 (new) to 1 (broken). Both are always worked
+out, but change what the robot does only with the resource `DamageEffects(true)`. They are **estimates**: good to compare
+designs and to teach a robot to be careful, not to promise hours.
+
+- `Circuit::health: Health`. `items: Vec<Item { name, temperature_c, winding_c, damage, load, harm }>`: the parts in the order of the
+  netlist, then the links as `link:NAME`. Wheels and balls without a motor count to the link that they hang on.
+  `item(name)`; `Item::total()`, `broken()`, `hottest_c()`. `load` is the highest share of what breaks or burns it since
+  `forget_loads()`, `harm` the damage since then. `health_names(&netlist, &body, &circuit.driven_bodies())` has the names before the robot is spawned.
+- `wear() -> Wear` and `set_wear(Wear)` save and restore the damage, also before the first update: for a robot that keeps
+  its wear, or starts with some.
+- **Heat** flows 60 times per second. It comes from motors (current in the winding, gears, friction), drivers, regulators,
+  batteries, lamps and what parts draw themselves, goes to the air (10 W/m²K, more in wind) and into the link that a part
+  sits on. How well a winding gets rid of it follows from the motor's rated torque. Computers keep their own model.
+- **Damage** by `Cause`:
+
+| `Cause` | What | How |
+| --- | --- | --- |
+| `Load` | links at their joints, gears | force and bending that MuJoCo finds at the joint, against a section of the nearest shape with the link's real mass, weaker when warm. Above its strength it breaks; repeated loads follow the material's S-N curve |
+| `Hit` | links | energy that goes into a contact, against the material's impact strength |
+| `Shock` | parts | sudden change of speed, against that of the part's `shock` |
+| `Wear` | gears, casters, rollers | (torque / rated)³ × turns / life |
+| `Heat` | all | life halves for every 10 K above `max_c`, and ends at `fails_c` |
+
+- With `DamageEffects(true)`: a warm motor has more resistance and weaker magnets. Worn gears rub more. A broken motor, or the
+  link that it turns, leaves the joint limp; other broken parts are dead, like without power. A broken link with casters or
+  rollers drags them. A servo above `shuts_off_c` lets go until it has cooled by 5 K.
+- Without `limits` a part counts as follows: motors withstand 120 °C at their winding, which burns at 200 °C;
+  batteries 60 °C, and fail at 130 °C; electronics 85 °C, and fail at 200 °C; anything else what its material does. Shocks: 150 g for 6 ms
+  for batteries (UN 38.3), 1500 g for 0.5 ms for the rest (MIL-STD-883). Motors are rated for a quarter of their stall torque, or the
+  drive's torque limit if they are brushless; their gears break at twice the stall or peak torque, and last 300 hours
+  (`DcMotor`), 500 (`Servo`) or 5000 (brushless).
+- Not modelled: limbs that come off, play in gears, worn tyres, fire, damage to what the robot hits, heat between links,
+  and printed layers that come apart more easily than they tear.
+
 ### Visuals (`visual`)
 - `ShapeVisual { shape: Shape, color }`: how an entity looks. Ignored when headless. Geoms
   get one automatically.
 - `ViewerPlugin`: needs `DefaultPlugins`. Meshes for `ShapeVisual`s, the light of the scene, chase camera,
   range-sensor rays, wind as drifting lines and dust as fog, the followed robot's camera picture, its distance and motion sensors drawn as
-  pictures, and a HUD with its circuit telemetry. `V` hides and shows the pictures.
+  pictures, and a HUD with its circuit telemetry. `V` hides and shows the pictures. `H` colours robots by temperature (blue
+  20 °C, red 100 °C), then by damage, then not (resource `HealthView`).
 - Resource `Panels(Vec<Panel { title, width, height, rgb, marks }>)`: your own pictures below the
   camera's, with `Mark { area, label, color }` around what a program found in them.
 - `CameraTarget`: marker; the viewer camera follows this entity. Add `ChaseCamera { distance_m,

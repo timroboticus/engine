@@ -12,6 +12,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::arena::Floor;
 use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
+use crate::health::DamageEffects;
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
 use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
@@ -48,6 +49,7 @@ impl Plugin for SimPlugin {
             .init_resource::<AmbientTemperature>()
             .init_resource::<Sky>()
             .init_resource::<Weather>()
+            .init_resource::<DamageEffects>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
@@ -110,6 +112,8 @@ pub struct Physics {
     sails: Option<Vec<Sail>>,
     /// Whether MuJoCo still has forces of the wind.
     blown: bool,
+    /// Of each degree of freedom, as compiled.
+    dry_friction: Vec<f64>,
 }
 
 impl Default for Physics {
@@ -126,6 +130,7 @@ impl Default for Physics {
             film: Film::default(),
             sails: None,
             blown: false,
+            dry_friction: Vec::new(),
         }
     }
 }
@@ -260,6 +265,28 @@ impl Physics {
             }
         }
         self.sails = Some(sails);
+    }
+
+    /// Adds dry friction to degrees of freedom, on top of what they were compiled with.
+    fn stiffen(&mut self, friction: &BTreeMap<usize, f32>) {
+        let (Some(model), Some(data)) = (&self.model, &mut self.data) else {
+            return;
+        };
+        let mut worn = MjModel::clone(model);
+        for (&dof, &more) in friction {
+            let total = self.dry_friction[dof] + f64::from(more);
+            // SAFETY: `dof` is one of the model's, and nobody else has this copy yet.
+            unsafe { *worn.ffi_mut().dof_frictionloss.add(dof) = total };
+        }
+        for (dof, &compiled) in self.dry_friction.iter().enumerate() {
+            if !friction.contains_key(&dof) {
+                // SAFETY: as above.
+                unsafe { *worn.ffi_mut().dof_frictionloss.add(dof) = compiled };
+            }
+        }
+        let worn = Arc::new(worn);
+        data.swap_model(worn.clone());
+        self.model = Some(worn);
     }
 
     /// Angle (rad, 0 in the pose in which the body is defined) and velocity (rad/s) of the hinge that the body named
@@ -491,6 +518,7 @@ fn compile(world: &mut World) {
     physics.compiled = current;
     physics.sails = None;
     physics.blown = false;
+    physics.dry_friction = model.dof_frictionloss().to_vec();
 
     let mut bodies = Vec::new();
     for (entity, def) in &trees {
@@ -507,7 +535,7 @@ fn compile(world: &mut World) {
         };
         if let Some(mut circuit) = world.get_mut::<Circuit>(*entity) {
             let own: HashSet<usize> = all_names(def).iter().filter_map(|n| ids.body(n)).collect();
-            circuit.link(&ids, own);
+            circuit.link(&ids, own, def);
         }
     }
     for (entity, geom, _) in &statics {
@@ -906,6 +934,7 @@ pub(crate) fn step(world: &mut World) {
     let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
     let ambient = *world.resource::<AmbientTemperature>();
     let weather = *world.resource::<Weather>();
+    let effects = *world.resource::<DamageEffects>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
         let physics = &mut *physics;
         physics.forget_touches();
@@ -923,6 +952,7 @@ pub(crate) fn step(world: &mut World) {
             let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
             for (_, mut circuit, _) in circuits.iter_mut(world) {
                 circuit.set_air(wind.length(), weather.haze_per_m());
+                circuit.set_damage_effects(effects.0);
             }
             for _ in 0..steps {
                 let Some(data) = physics.data.as_mut() else {
@@ -950,6 +980,12 @@ pub(crate) fn step(world: &mut World) {
                     );
                 }
                 physics.record_touches();
+            }
+            for (_, mut circuit, _) in circuits.iter_mut(world) {
+                circuit.settle_heat(ambient, fixed_dt as f32);
+                if let Some(friction) = circuit.health.new_friction() {
+                    physics.stiffen(friction);
+                }
             }
         });
     });

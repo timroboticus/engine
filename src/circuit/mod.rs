@@ -10,7 +10,7 @@ mod program;
 mod sensors;
 mod tags;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bevy::prelude::*;
 use mujoco_rs::prelude::*;
@@ -27,7 +27,9 @@ use crate::assembly::Netlist;
 use crate::camera::{CameraMount, CameraState};
 use crate::catalog::Model;
 use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
+use crate::health::{GearSpec, Health};
 use crate::mj::{quat_to_mj, vec_to_mj};
+use crate::scene::BodyDef;
 use crate::sim::{Data, JointExtras, ModelIds};
 use crate::weather::Weather;
 use joints::JointMount;
@@ -81,6 +83,8 @@ pub struct CircuitState {
     pub cameras: BTreeMap<usize, CameraState>,
     /// Brightness of the robot's lamps, 0..1.
     pub lamps: BTreeMap<usize, f32>,
+    /// Which parts no longer work. Empty without [`DamageEffects`](crate::health::DamageEffects).
+    pub broken: Vec<bool>,
 }
 
 struct MotorMount {
@@ -122,6 +126,10 @@ struct Links {
 pub struct Circuit {
     pub netlist: Netlist,
     pub state: CircuitState,
+    /// Heat and damage.
+    pub health: Health,
+    /// Bodies that parts sit on.
+    places: BTreeMap<usize, String>,
     /// Levels the controller writes to its pins (0..1).
     pub outputs: BTreeMap<String, f32>,
     controller: Box<dyn Controller>,
@@ -167,6 +175,8 @@ impl Circuit {
             }
         }
         Self {
+            health: Health::new(&netlist),
+            places: BTreeMap::new(),
             power: PowerNet::new(&netlist),
             netlist,
             state,
@@ -208,10 +218,8 @@ impl Circuit {
     /// parts that don't sense their surroundings or shine; motors and encoders have mounts of
     /// their own.
     pub fn mount(&mut self, name: &str, body: &str, center: Transform) -> Result<(), String> {
-        let (_, spec) = self
-            .netlist
-            .part(name)
-            .ok_or_else(|| format!("no part named `{name}`"))?;
+        self.place(name, body)?;
+        let (_, spec) = self.netlist.part(name).expect("just found");
         let front = center * Transform::from_xyz(0.0, 0.0, -spec.size_m.2 / 2.0);
         match spec.model {
             Model::RangeSensor { .. } => self.mount_range_sensor(name, body, front),
@@ -221,6 +229,15 @@ impl Circuit {
             Model::Lamp { .. } => self.mount_lamp(name, body, front),
             _ => Ok(()),
         }
+    }
+
+    /// Says which body a part sits on, whose shocks it feels and which it warms. Motors sit on what holds the joint
+    /// that they turn, with their drives and encoders. Parts that nobody places are on the trunk.
+    pub fn place(&mut self, name: &str, body: &str) -> Result<(), String> {
+        let found = self.netlist.part(name);
+        let (part, _) = found.ok_or_else(|| format!("no part named `{name}`"))?;
+        self.places.insert(part, body.into());
+        Ok(())
     }
 
     /// Places a range sensor on `body` at `local`; it looks along its local −Z.
@@ -362,7 +379,63 @@ impl Circuit {
         }
     }
 
-    pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>) {
+    /// Bodies whose hinges have a motor.
+    pub fn driven_bodies(&self) -> BTreeSet<String> {
+        let motors = self.motors.iter().map(|m| m.body.clone());
+        motors
+            .chain(self.joints.iter().map(|j| j.body.clone()))
+            .collect()
+    }
+
+    fn gears(&self) -> Vec<GearSpec> {
+        let motors = self.motors.iter().filter_map(|m| {
+            let spec = &self.netlist.parts[m.part].1;
+            let params = DcMotorParams::from_model(&spec.model)?;
+            let Model::DcMotor {
+                stall_torque_nm,
+                stall_current_a,
+                free_speed_rpm,
+                free_current_a,
+                ..
+            } = spec.model
+            else {
+                return None;
+            };
+            let encoders = self.encoders.iter();
+            let limits = &spec.limits;
+            let by_torque = |nm: f32| nm / params.torque_constant + free_current_a;
+            Some(GearSpec {
+                motor: m.part,
+                with: encoders
+                    .filter(|e| self.motors[e.motor].part == m.part)
+                    .map(|e| e.part)
+                    .collect(),
+                body: m.body.clone(),
+                // The common advice for motors with brushes: a quarter of the stall current for long.
+                rated_nm: limits.rated_torque_nm.unwrap_or(0.25 * stall_torque_nm),
+                breaking_nm: limits.breaking_torque_nm.unwrap_or(2.0 * stall_torque_nm),
+                full_speed: free_speed_rpm * std::f32::consts::TAU / 60.0,
+                life_h: limits.life_h.unwrap_or(300.0),
+                resistance_ohm: params.resistance_ohm,
+                phases: 1.0,
+                continuous_a: Some(
+                    limits
+                        .rated_torque_nm
+                        .map_or(0.25 * stall_current_a, by_torque),
+                ),
+            })
+        });
+        motors
+            .chain(self.joints.iter().map(|j| j.gear(&self.netlist)))
+            .collect()
+    }
+
+    pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>, root: &BodyDef) {
+        let accelerometer = |s: &MjtSensor| *s == MjtSensor::mjSENS_ACCELEROMETER;
+        let forces_known = ids.model.sensor_type().iter().any(accelerometer);
+        let gears = self.gears();
+        self.health
+            .link(ids, &self.netlist, root, &self.places, gears, forces_known);
         let model = ids.model;
         let actuated = |part: usize, body: &str| {
             let joint = ids.joint_of(body)?;
@@ -432,6 +505,17 @@ impl Circuit {
     /// [`Circuit::warm_up`] needs to know it earlier.
     pub fn expose(&mut self, weather: &Weather) {
         self.set_air(weather.wind_mps.length(), weather.haze_per_m());
+    }
+
+    /// Whether heat and damage change what the robot does.
+    pub(crate) fn set_damage_effects(&mut self, on: bool) {
+        self.health.set_effects(on);
+        self.state.broken.clear();
+        if on {
+            let parts = 0..self.netlist.parts.len();
+            let broken = parts.map(|i| self.health.out_of_order(i));
+            self.state.broken.extend(broken);
+        }
     }
 
     pub(crate) fn set_air(&mut self, airflow_mps: f32, haze_per_m: f32) {
@@ -507,10 +591,11 @@ impl Circuit {
     }
 
     /// Encoders, computers and the power net, after a physics step of `dt`.
-    pub(crate) fn after_step(&mut self, data: &Data, ambient: AmbientTemperature, dt: f32) {
+    pub(crate) fn after_step(&mut self, data: &mut Data, ambient: AmbientTemperature, dt: f32) {
         self.state.time_s += dt;
         self.count_encoders(data);
         self.run_computers(ambient.0, dt);
+        self.health.feel(data, dt);
         self.solve_power(dt);
     }
 }

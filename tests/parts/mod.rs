@@ -86,6 +86,7 @@ pub fn abs() -> MaterialSpec {
         restitution: 0.0,
         roughness: None,
         source: String::new(),
+        ..default()
     }
 }
 

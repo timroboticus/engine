@@ -11,6 +11,7 @@ fn concrete() -> MaterialSpec {
         restitution: 0.2,
         roughness: None,
         source: String::new(),
+        ..default()
     }
 }
 

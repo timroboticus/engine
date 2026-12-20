@@ -94,6 +94,7 @@ impl Drive {
 
 impl Circuit {
     pub(super) fn drive_motors(&mut self, data: &mut Data) {
+        let dt = data.model().ffi().opt.timestep as f32;
         for m in 0..self.motors.len() {
             let part = self.motors[m].part;
             let Some(Some((actuator, _, dof))) = self.links.motors.get(m).copied() else {
@@ -123,12 +124,21 @@ impl Circuit {
                 (true, true, true) => Some(0.0),
                 _ => None,
             };
+            let voltage = voltage.filter(|_| !self.health.limp(part));
+            let (resistance, magnets) = self.health.warm_motor(part);
             let current = voltage.map_or(0.0, |v| {
-                ((v - params.back_emf_constant * speed) / params.resistance_ohm)
+                ((v - params.back_emf_constant * magnets * speed)
+                    / (params.resistance_ohm * resistance))
                     .clamp(-peak_current_a, peak_current_a)
             });
             // Gearbox and brush friction is the joint's frictionloss (see `joint_extras`).
-            let torque = params.torque_constant * current;
+            let torque = params.torque_constant * magnets * current;
+            self.health.run_motor(
+                part,
+                current * current * params.resistance_ohm,
+                params.friction_torque_nm * speed.abs(),
+                dt,
+            );
             let supply_current = match voltage {
                 Some(v) if v != 0.0 => (duty * current * v.signum()).max(0.0),
                 _ => 0.0,
