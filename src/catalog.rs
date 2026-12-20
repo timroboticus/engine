@@ -264,6 +264,21 @@ pub enum Model {
         height_m: f32,
         ball_material: String,
     },
+    /// A wheel with free rollers around its rim, so that it also rolls along its axle (`material` is the hub's). Its
+    /// plates lie side by side on the axle, each turned against the one before to fill the gaps.
+    OmniWheel {
+        /// Over the rollers.
+        diameter_m: f32,
+        plates: u32,
+        /// Between the middles of two plates.
+        plate_spacing_m: f32,
+        rollers_per_plate: u32,
+        roller_length_m: f32,
+        /// In its middle, where it is thickest.
+        roller_diameter_m: f32,
+        roller_mass_kg: f32,
+        roller_material: String,
+    },
     Camera(Box<CameraSpec>),
     /// A lamp on a robot, such as a headlight.
     Lamp {

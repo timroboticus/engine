@@ -85,6 +85,8 @@ What is simulated, in the Bevy frame:
   simulated keep their motion.
 - `ball_caster(name, &PartSpec, &materials, spacer_m) -> Option<BodyDef>`: a `BallCaster` part as
   a housing welded below its mount (raised by `spacer_m` of standoffs) and a free-rolling ball.
+- `omni_wheel(name, &PartSpec, &materials) -> Option<(Vec<GeomDef>, Vec<BodyDef>)>`: an `OmniWheel` part as a hub, and a
+  body on a free hinge for each of its rollers, made of three spheres. For a body that turns about its local Y axis.
 
 ### Arena (`arena`)
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
@@ -166,13 +168,13 @@ balance, colour, tone curve).
   `I2c{address, level}`, `Can`, `Usb`, `Motor`, `Camera` (ribbon cable). `Level` is `Fixed{high_v, max_in_v, min_high_v}` or
   `Rail("PIN")` (follows that power pin).
 - `Model`: `Passive`, `Battery`, `Microcontroller`, `RangeSensor`, `Imu`, `Encoder`, `DcMotor`,
-  `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `Computer`,
+  `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `OmniWheel`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution, roughness }`. `roughness` makes a surface
   reflect lamps and surroundings for cameras; matte without it. In a contact the higher of the two
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
-- Parts without electrical pins (casters) may omit `pins`.
+- Parts without electrical pins (casters, wheels) may omit `pins`.
 
 Fields of a part file. Units are in the names; `interface` lists the pins that must reach the
 microcontroller, or for a `Usb` pin a computer, `supply` the power pin that the rest is drawn from. Write a value that may be absent as
@@ -199,6 +201,7 @@ the value itself or `None`.
 | `UsbHub` | `upstream`: the pin of its plug; its other `Usb` pins are ports |
 | `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
 | `BallCaster` | `ball_diameter_m`, `height_m` (mounting surface to ground), `ball_material` |
+| `OmniWheel` | `diameter_m` (over the rollers), `plates`, `plate_spacing_m`, `rollers_per_plate`, `roller_length_m`, `roller_diameter_m` (in the middle), `roller_mass_kg`, `roller_material`; `material` is the hub's |
 | `Computer` | `interface`, `supply`, `full_load_extra_a` (on top of its `power` entry), `gflops`, `inference_efficiency` (the part of it that a neural network reaches), `overhead_s` (per inference), `thermal` |
 | `thermal` | `resistance_k_per_w` (fan off), `heat_capacity_j_per_k`, `fan`: `(on_c, off_c, resistance_k_per_w)` or omitted, `throttle_start_c`, `throttle_full_c`, `throttled_speed` (0..1), `shutdown_c` |
 | `Lamp` | `supply`, `control` (pin, or `None` for always on), `active_low`, `lumens`, `color_temperature_k`, `beam_deg`, `radius_m`, `full_current_a` |
@@ -214,7 +217,7 @@ the value itself or `None`.
   inputs not driven or driven by an input-only pin, PWM on non-PWM pins or too many PWM channels, motors without a driver,
   cameras without a computer, joint drives without a motor, an encoder or a CAN bus that reaches a
   computer, or with the number of another on their bus, USB plugs without a port. A robot without a
-  microcontroller is fine if nothing needs one.
+  microcontroller is fine if nothing needs one; its computer's `interface` then stays free.
   Warnings: brown-out on a low battery, regulator/battery current at peak, motors above rated
   voltage, stall current above the driver rating, weak logic highs.
 - `Netlist`: `parts` (name and spec by part index), `part(name) -> (index, spec)`, `name(index)`,
@@ -248,7 +251,8 @@ the value itself or `None`.
   `peak_torque_nm`, for short efforts. `CircuitState.joints[drive]: JointReading { angle_rad,
   velocity_rad_s }`. Not modelled: backlash, time on the bus, heat of the motor, and power fed back into
   the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
-  of 1: its figures are for its shaft.
+  of 1: its figures are for its shaft. With `by_speed: true`, like a servo in its wheel mode, the number in `channel` is a speed in
+  rad/s, and the joint needs no limits.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
   `rate_hz()`, `tick(&mut self, &ProgramIo) -> PolicyCommand`, optional `reset()`. It ticks within the
   physics steps, so at any rate up to theirs, and what it returns counts once the inference would be done.

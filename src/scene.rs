@@ -331,3 +331,66 @@ pub fn ball_caster(
     body.children.push(ball_body);
     Some(body)
 }
+
+/// Spheres that make up one roller. Between them, a wheel of 10 cm is up to 0.2 mm lower.
+const SPHERES: i32 = 3;
+
+/// Geoms and rollers of a [`Model::OmniWheel`] part, for the body of a wheel that turns about its local Y axis.
+pub fn omni_wheel(
+    name: &str,
+    spec: &PartSpec,
+    materials: &BTreeMap<String, MaterialSpec>,
+) -> Option<(Vec<GeomDef>, Vec<BodyDef>)> {
+    let Model::OmniWheel {
+        diameter_m,
+        plates,
+        plate_spacing_m,
+        rollers_per_plate,
+        roller_length_m,
+        roller_diameter_m,
+        roller_mass_kg,
+        roller_material,
+    } = &spec.model
+    else {
+        return None;
+    };
+    let hub = materials.get(&spec.material)?.clone();
+    let rubber = materials.get(roller_material)?.clone();
+    let (outer, thick) = (diameter_m / 2.0, roller_diameter_m / 2.0);
+    let axle = outer - thick;
+    let count = plates * rollers_per_plate;
+    let rollers = (0..count).map(|i| {
+        let (plate, place) = (i / rollers_per_plate, i % rollers_per_plate);
+        let step = 2.0 * PI / *rollers_per_plate as f32;
+        let turn = step * (place as f32 + plate as f32 / *plates as f32);
+        let side = (plate as f32 - (plates - 1) as f32 / 2.0) * plate_spacing_m;
+        let pose = Transform::from_rotation(Quat::from_rotation_y(turn));
+        let pose = pose * Transform::from_xyz(axle, side, 0.0);
+        let mut roller =
+            BodyDef::new(format!("{name} roller {i}"), JointDef::hinge(Vec3::Z)).at(pose);
+        roller.geoms.extend((0..SPHERES).map(|ball| {
+            // Each touches the wheel's outline from inside. The last ones end where the roller does.
+            let share = ball as f32 / (SPHERES - 1) as f32 * 2.0 - 1.0;
+            let end = roller_length_m / 2.0;
+            let last = end - (outer - (axle * axle + end * end).sqrt());
+            let along = share * last;
+            let radius = outer - (axle * axle + along * along).sqrt();
+            let mass = roller_mass_kg / SPHERES as f32;
+            let ball = format!("{name} roller {i} {ball}");
+            GeomDef::new(ball, Shape::Sphere(radius), mass, rubber.clone())
+                .at(Transform::from_xyz(0.0, 0.0, along))
+                .colored(Color::srgb(0.45, 0.46, 0.48))
+        }));
+        roller
+    });
+    let shape = Shape::Cylinder {
+        radius: axle,
+        length: *plates as f32 * plate_spacing_m,
+    };
+    let mass = (spec.mass_kg - count as f32 * roller_mass_kg).max(0.0);
+    let hub = GeomDef::new(format!("{name} hub"), shape, mass, hub);
+    Some((
+        vec![hub.colored(Color::srgb(0.1, 0.1, 0.1))],
+        rollers.collect(),
+    ))
+}
