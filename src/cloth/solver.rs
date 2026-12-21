@@ -12,15 +12,15 @@ use crate::weather::AIR_KG_M3;
 
 /// Constraint passes per step. Contacts come after them.
 const ITERATIONS: usize = 4;
+const FEATURE_SAMPLE_M: f32 = 0.01;
+const PINCH_STEPS: u32 = 96;
+
 /// A flat plate across the flow (Hoerner).
 const CD_PLATE: f32 = 1.17;
 /// Between the points where fingers sample the cloth.
 const SAMPLE_M: f32 = 0.015;
-/// Slower than this everywhere for [`SLEEP_S`], cloth sleeps.
-const STILL_MPS: f32 = 0.01;
+const STILL_M: f32 = 0.002;
 const SLEEP_S: f32 = 0.5;
-/// Cloth that moves at least this fast pushes things that may sleep.
-const MOVING_MPS: f32 = 0.02;
 
 struct Edge {
     a: u32,
@@ -77,6 +77,8 @@ pub(crate) struct ClothSim {
     pub radius: f32,
     pub asleep: bool,
     still_s: f32,
+    /// Where the points were when they last moved.
+    rest: Vec<Vec3>,
     pub max_speed: f32,
     pub low: Vec3,
     pub high: Vec3,
@@ -89,6 +91,10 @@ pub(crate) struct ClothSim {
     anchors: Vec<Anchor>,
     shift: Vec<Vec3>,
     shifts: Vec<u32>,
+    /// Per point: the largest push, whether pushes came from opposite sides, and whether they are averaged.
+    largest: Vec<(Vec3, bool, bool)>,
+    /// Fingers (colliders) that pinch the cloth, and for how many more steps.
+    pinch: Vec<(usize, u32)>,
     lambda: Vec<f32>,
 }
 
@@ -210,6 +216,7 @@ impl ClothSim {
             samples,
             asleep: false,
             still_s: 0.0,
+            rest: vec![Vec3::ZERO; n],
             max_speed: 0.0,
             low: Vec3::ZERO,
             high: Vec3::ZERO,
@@ -221,6 +228,8 @@ impl ClothSim {
             anchors: Vec::new(),
             shift: vec![Vec3::ZERO; n],
             shifts: vec![0; n],
+            largest: vec![(Vec3::ZERO, false, false); n],
+            pinch: Vec::new(),
         };
         sim.bounds();
         sim
@@ -370,33 +379,49 @@ impl ClothSim {
         }
     }
 
-    fn spread(&mut self, on: On, by: Vec3) {
+    fn spread(&mut self, on: On, by: Vec3, average: bool) {
         match on {
-            On::Point(i) => {
-                self.shift[i as usize] += by;
-                self.shifts[i as usize] += 1;
-            }
+            On::Point(i) => self.add_shift(i as usize, by, average),
             On::Sample(tri, b) => {
                 let t = self.triangles[tri as usize];
                 let weight: f32 = (0..3).map(|k| b[k] * b[k] * self.w[t[k] as usize]).sum();
                 if weight > 0.0 {
                     for k in 0..3 {
                         let i = t[k] as usize;
-                        self.shift[i] += b[k] * self.w[i] / weight * by;
-                        self.shifts[i] += 1;
+                        self.add_shift(i, b[k] * self.w[i] / weight * by, average);
                     }
                 }
             }
         }
     }
 
+    fn add_shift(&mut self, i: usize, by: Vec3, average: bool) {
+        let (best, opposed, _) = self.largest[i];
+        self.largest[i].1 = opposed || by.dot(best) < 0.0;
+        self.largest[i].2 |= average;
+        if by.length_squared() > best.length_squared() {
+            self.largest[i].0 = by;
+        }
+        self.shift[i] += by;
+        self.shifts[i] += 1;
+    }
+
+    /// Pushes from two sides (a pinch) and of fingers meet in the middle; pushes from one side (a rug on a
+    /// floor) don't weaken each other: the largest counts.
     fn apply_shifts(&mut self) {
-        for ((p, s), n) in self.p.iter_mut().zip(&mut self.shift).zip(&mut self.shifts) {
-            if *n > 0 {
-                *p += *s / *n as f32;
+        for i in 0..self.p.len() {
+            let n = self.shifts[i];
+            if n > 0 {
+                let (best, opposed, average) = self.largest[i];
+                self.p[i] += if opposed || average {
+                    self.shift[i] / n as f32
+                } else {
+                    best
+                };
             }
-            *s = Vec3::ZERO;
-            *n = 0;
+            self.shift[i] = Vec3::ZERO;
+            self.shifts[i] = 0;
+            self.largest[i] = (Vec3::ZERO, false, false);
         }
     }
 
@@ -405,7 +430,7 @@ impl ClothSim {
         let h = env.h;
         let r = self.radius;
         self.contacts.clear();
-        for &k in &self.near {
+        for k in self.near.clone() {
             let placed = &env.placed[k];
             let c = &env.colliders[placed.collider];
             let reach = c.rbound + r;
@@ -450,13 +475,18 @@ impl ClothSim {
                 }
                 continue;
             }
+            if !plane {
+                self.features_against_triangles(k, placed, &c.form, h);
+            }
             for i in 0..self.p.len() {
                 let point = self.p[i];
                 if !plane && point.distance(placed.pos) > reach {
                     continue;
                 }
                 let q = placed.rot.transpose() * (point - placed.pos);
-                let (d, n) = c.form.distance(q);
+                let was = self.x[i] + placed.surface_velocity(self.x[i]) * h;
+                let before = placed.rot.transpose() * (was - placed.pos);
+                let (d, n) = c.form.distance_from(q, before);
                 if d < r {
                     self.contacts.push(Contact {
                         placed: k,
@@ -481,13 +511,57 @@ impl ClothSim {
             let give = c.depth * weight / (weight + compliance);
             let shift = give.max(c.depth - solid);
             let (on, by) = (c.on, c.normal * shift);
-            self.spread(on, by);
+            let grips = env.colliders[env.placed[self.contacts[k].placed].collider].grips;
+            self.spread(on, by, grips);
         }
         let before: Vec<Vec3> = self.contacts.iter().map(|c| self.point(c.on)).collect();
+        // Several contacts that move one point share what moving it took.
+        let shares: Vec<f32> = self
+            .contacts
+            .iter()
+            .map(|c| match c.on {
+                On::Point(i) => 1.0 / self.shifts[i as usize].max(1) as f32,
+                On::Sample(tri, b) => {
+                    let t = self.triangles[tri as usize];
+                    (0..3)
+                        .map(|k| b[k] / self.shifts[t[k] as usize].max(1) as f32)
+                        .sum()
+                }
+            })
+            .collect();
+        // Fingers squeeze the cloth only when they hold it between them: two of them push it from opposite sides.
+        let mut pushing: Vec<(usize, Vec3)> = Vec::new();
+        for c in &self.contacts {
+            if env.colliders[env.placed[c.placed].collider].grips {
+                match pushing.iter_mut().find(|(k, _)| *k == c.placed) {
+                    Some((_, n)) => *n += c.normal,
+                    None => pushing.push((c.placed, c.normal)),
+                }
+            }
+        }
+        // A pinch lasts a little while after one finger last touched, as the fingers' contacts flicker.
+        for p in &mut self.pinch {
+            p.1 = p.1.saturating_sub(1);
+        }
+        self.pinch.retain(|p| p.1 > 0);
+        for (k, n) in &pushing {
+            let opposed = pushing
+                .iter()
+                .any(|(_, m)| n.normalize_or_zero().dot(m.normalize_or_zero()) < -0.5);
+            if opposed {
+                let collider = env.placed[*k].collider;
+                match self.pinch.iter_mut().find(|p| p.0 == collider) {
+                    Some(p) => p.1 = PINCH_STEPS,
+                    None => self.pinch.push((collider, PINCH_STEPS)),
+                }
+            }
+        }
+        let pinching: Vec<usize> = (0..env.placed.len())
+            .filter(|&k| self.pinch.iter().any(|p| p.0 == env.placed[k].collider))
+            .collect();
         self.apply_shifts();
         self.pushes.clear();
         self.touched.clear();
-        let push_resting = self.max_speed > MOVING_MPS;
         let mut anchors = Vec::new();
         for k in 0..self.contacts.len() {
             let (on, normal, depth, area) = {
@@ -499,12 +573,12 @@ impl ClothSim {
             // Fingers hold a place on the cloth until it slips (static friction); elsewhere friction only
             // resists the slip of this step.
             let anchor = match on {
-                On::Sample(tri, _) => self
+                On::Sample(tri, _) if collider.grips => self
                     .anchors
                     .iter()
                     .find(|a| a.tri == tri && a.geom == collider.geom)
                     .map(|a| placed.pos + placed.rot * a.local),
-                On::Point(_) => None,
+                _ => None,
             };
             let (now, start, weight) = match on {
                 On::Point(i) => (self.p[i as usize], self.x[i as usize], self.w[i as usize]),
@@ -513,16 +587,18 @@ impl ClothSim {
             if weight == 0.0 {
                 continue;
             }
-            // Samples share their triangle's points: the push that moved one moved only its share of
-            // the cloth, while slipping it drags the points.
             let mass = 1.0 / weight;
-            let share = match on {
-                On::Point(_) => mass,
-                On::Sample(..) => area * self.fabric.g_per_m2 / 1000.0,
-            };
             let moved = (now - before[k]).dot(normal).max(0.0);
-            let squeezed = self.stiffness(area) * (depth - moved).max(0.0);
-            let normal_n = (share * moved / (h * h)).max(squeezed);
+            // What the push gave the cloth. A finger's samples share their triangle's points: the push that moved
+            // one moved only its patch of cloth. Fingers that pinch the cloth also squeeze it where it doesn't move.
+            let mut normal_n = if collider.grips {
+                area * self.fabric.g_per_m2 / 1000.0 * moved / (h * h)
+            } else {
+                shares[k] * mass * moved / (h * h)
+            };
+            if collider.grips && pinching.contains(&self.contacts[k].placed) {
+                normal_n = normal_n.max(self.stiffness(area) * (depth - moved).max(0.0));
+            }
             let mu = if collider.first {
                 collider.friction
             } else {
@@ -537,13 +613,15 @@ impl ClothSim {
             let len = slip.length();
             let removed = if len <= cap { slip } else { slip * (cap / len) };
             self.move_by(on, -removed);
-            if let On::Sample(tri, _) = on {
+            if let On::Sample(tri, _) = on
+                && collider.grips
+            {
                 anchors.push((tri, collider.geom, k, cap));
             }
             if !self.touched.contains(&collider.body) {
                 self.touched.push(collider.body);
             }
-            if placed.awake && (!collider.may_sleep || push_resting) {
+            if placed.awake {
                 self.pushes.push(Push {
                     body: collider.body,
                     at: now,
@@ -573,6 +651,108 @@ impl ClothSim {
             .collect();
     }
 
+    /// The edges of boxes, the axes of capsules and cylinders and the middles of spheres against the cloth's
+    /// triangles, which its points alone would let pass between them: a rail, a chair's back, a table's edge, a
+    /// finger. Each sample stays on the side of a triangle where it was at the start of the step.
+    fn features_against_triangles(&mut self, k: usize, placed: &Placed, form: &Form, h: f32) {
+        let r = self.radius;
+        let (segments, radius): (Vec<(Vec3, Vec3)>, f32) = match *form {
+            Form::Box(half) => {
+                let corner = |i: usize| {
+                    Vec3::new(
+                        if i & 1 == 0 { -half.x } else { half.x },
+                        if i & 2 == 0 { -half.y } else { half.y },
+                        if i & 4 == 0 { -half.z } else { half.z },
+                    )
+                };
+                let edges = (0..8)
+                    .flat_map(|i| [1, 2, 4].map(|axis| (i, axis)))
+                    .filter(|&(i, axis)| i & axis == 0)
+                    .map(|(i, axis)| (corner(i), corner(i | axis)))
+                    .collect();
+                (edges, 0.0)
+            }
+            Form::Capsule { radius, half } | Form::Cylinder { radius, half } => {
+                (vec![(Vec3::Z * -half, Vec3::Z * half)], radius)
+            }
+            Form::Sphere(radius) => (vec![(Vec3::ZERO, Vec3::ZERO)], radius),
+            Form::Plane | Form::Hull(_) => return,
+        };
+        let reach = r + radius;
+        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for p in &self.p {
+            low = low.min(*p);
+            high = high.max(*p);
+        }
+        let (low, high) = (low - reach, high + reach);
+        let mut samples = Vec::new();
+        let (mut s_low, mut s_high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let count = segments.len();
+        for (index, (a, b)) in segments.into_iter().enumerate() {
+            let (a, b) = (placed.pos + placed.rot * a, placed.pos + placed.rot * b);
+            let n = (a.distance(b) / FEATURE_SAMPLE_M).ceil().max(1.0) as usize;
+            for j in 0..=n {
+                let point = a.lerp(b, j as f32 / n as f32);
+                if point.cmplt(low).any() || point.cmpgt(high).any() {
+                    continue;
+                }
+                s_low = s_low.min(point);
+                s_high = s_high.max(point);
+                samples.push((index, point, point - placed.surface_velocity(point) * h));
+            }
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let (s_low, s_high) = (s_low - reach, s_high + reach);
+        for (tri, t) in self.triangles.iter().enumerate() {
+            let [a, b, c] = t.map(|i| self.p[i as usize]);
+            if a.min(b).min(c).cmpgt(s_high).any() || a.max(b).max(c).cmplt(s_low).any() {
+                continue;
+            }
+            let cross = (b - a).cross(c - a);
+            let area2 = cross.length();
+            if area2 < 1e-10 {
+                continue;
+            }
+            let n = cross / area2;
+            let [a0, b0, c0] = t.map(|i| self.x[i as usize]);
+            let n0 = (b0 - a0).cross(c0 - a0).normalize_or(n);
+            // The deepest place of each edge in the triangle.
+            let mut deepest: Vec<Option<(f32, [f32; 3], Vec3)>> = vec![None; count];
+            for &(index, point, before) in &samples {
+                let d = (point - a).dot(n);
+                let side = match (before - a0).dot(n0) {
+                    x if x.abs() > 1e-7 => x.signum(),
+                    _ => d.signum(),
+                };
+                let depth = reach - side * d;
+                if depth <= 0.0 || depth > reach + FEATURE_SAMPLE_M {
+                    continue;
+                }
+                let on = point - d * n;
+                let bu = (c - b).cross(on - b).dot(n) / area2;
+                let bv = (a - c).cross(on - c).dot(n) / area2;
+                let bw = 1.0 - bu - bv;
+                if bu < 0.0 || bv < 0.0 || bw < 0.0 {
+                    continue;
+                }
+                if deepest[index].is_none_or(|(most, ..)| depth > most) {
+                    deepest[index] = Some((depth, [bu, bv, bw], -side * n));
+                }
+            }
+            for (depth, b, normal) in deepest.into_iter().flatten() {
+                self.contacts.push(Contact {
+                    placed: k,
+                    on: On::Sample(tri as u32, b),
+                    normal,
+                    depth,
+                    area: self.tri_area(tri) / 3.0,
+                });
+            }
+        }
+    }
+
     /// Of a patch of cloth pressed against a surface (N/m): it gives on its own side, half its thickness.
     fn stiffness(&self, area: f32) -> f32 {
         2.0 * self.fabric.compression_pa_per_m() * area
@@ -590,38 +770,42 @@ impl ClothSim {
         (b - a).cross(c - a).length() / 2.0
     }
 
-    /// New velocities, and sleep.
+    /// New velocities, and sleep: when no point has gone further than [`STILL_M`] from where it was
+    /// [`SLEEP_S`] ago, as a heap of cloth whose points only tremble.
     pub fn finish(&mut self, h: f32) {
         let mut fastest: f32 = 0.0;
-        for ((v, p), x) in self.v.iter_mut().zip(&self.p).zip(&mut self.x) {
+        let mut strayed = false;
+        for (((v, p), x), rest) in self
+            .v
+            .iter_mut()
+            .zip(&self.p)
+            .zip(&mut self.x)
+            .zip(&self.rest)
+        {
             *v = (*p - *x) / h;
             *x = *p;
             fastest = fastest.max(v.length_squared());
+            strayed |= x.distance_squared(*rest) > STILL_M * STILL_M;
         }
         if let Some((i, _)) = self.pin {
             self.w[i as usize] = 1.0 / self.mass[i as usize];
         }
         self.max_speed = fastest.sqrt();
-        if self.max_speed < STILL_MPS && self.pin.is_none() {
+        if strayed || self.pin.is_some() {
+            self.rest.clone_from(&self.x);
+            self.still_s = 0.0;
+        } else {
             self.still_s += h;
             if self.still_s > SLEEP_S {
                 self.asleep = true;
                 self.v.fill(Vec3::ZERO);
                 self.pushes.clear();
             }
-        } else {
-            self.still_s = 0.0;
         }
     }
 
-    /// Points that cloth-to-cloth contacts move, before [`Self::settle_shifts`].
-    pub fn shift_point(&mut self, i: usize, by: Vec3) {
-        self.shift[i] += by;
-        self.shifts[i] += 1;
-    }
-
-    pub fn settle_shifts(&mut self) {
-        self.apply_shifts();
+    pub fn nudge(&mut self, i: usize, by: Vec3) {
+        self.p[i] += by;
     }
 }
 

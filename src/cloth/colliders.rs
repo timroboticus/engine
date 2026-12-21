@@ -36,8 +36,6 @@ pub(crate) struct Collider {
     pub grips: bool,
     /// Fixed to the world.
     pub fixed: bool,
-    /// Its tree may sleep, so cloth that rests doesn't push it.
-    pub may_sleep: bool,
 }
 
 /// A collider where it is in this step.
@@ -93,22 +91,9 @@ pub(crate) fn colliders(model: &MjModel) -> Vec<Collider> {
             first: model.geom_priority()[g] > 0,
             grips: model.geom_condim()[g] == 4,
             fixed: model.body_weldid()[body] == 0,
-            may_sleep: may_sleep(model, body),
         });
     }
     out
-}
-
-fn may_sleep(model: &MjModel, mut body: usize) -> bool {
-    while body > 0 {
-        let dofs = model.body_dofnum()[body];
-        if dofs > 0 {
-            let tree = model.dof_treeid()[model.body_dofadr()[body] as usize] as usize;
-            return model.tree_sleep_policy()[tree] != MjtSleepPolicy::mjSLEEP_NEVER;
-        }
-        body = model.body_parentid()[body] as usize;
-    }
-    true
 }
 
 /// The faces of the convex hull that MuJoCo computed for collisions, merged where they lie in one plane.
@@ -155,8 +140,84 @@ fn hull(model: &MjModel, mesh: usize) -> Form {
     Form::Hull(planes)
 }
 
+/// The face of a box through which the way from `from` to `to` enters it, if it does.
+fn entered(half: Vec3, from: Vec3, to: Vec3) -> Option<Vec3> {
+    let way = to - from;
+    let (mut near, mut far, mut face) = (0.0f32, 1.0f32, None);
+    for axis in 0..3 {
+        if way[axis].abs() < 1e-12 {
+            if from[axis].abs() > half[axis] {
+                return None;
+            }
+            continue;
+        }
+        let a = (-half[axis] - from[axis]) / way[axis];
+        let b = (half[axis] - from[axis]) / way[axis];
+        let (t0, t1) = (a.min(b), a.max(b));
+        if t0 > near {
+            near = t0;
+            let mut n = Vec3::ZERO;
+            n[axis] = -way[axis].signum();
+            face = Some(n);
+        }
+        far = far.min(t1);
+        if near > far {
+            return None;
+        }
+    }
+    face
+}
+
 impl Form {
     /// Signed distance of a point in the shape's frame and the direction out of it.
+    /// As [`Self::distance`], but a point that came in from outside during the step goes back out where it came
+    /// in, not through the nearest face: a fast point can pass the middle of a thin box.
+    pub fn distance_from(&self, q: Vec3, before: Vec3) -> (f32, Vec3) {
+        let (d, n) = self.distance(q);
+        if d >= 0.0 {
+            // A point fast enough may have gone through a thin box within the step.
+            if let Form::Box(half) = self
+                && q.distance(before) > d
+                && let Some(normal) = entered(*half, before, q)
+            {
+                let axis = normal.abs().max_position();
+                return (q[axis] * normal[axis] - half[axis], normal);
+            }
+            return (d, n);
+        }
+        match self {
+            Form::Box(half) => {
+                let out = (before.abs() - *half) / *half;
+                if out.max_element() <= 0.0 {
+                    return (d, n);
+                }
+                let axis = if out.x >= out.y && out.x >= out.z {
+                    0
+                } else if out.y >= out.z {
+                    1
+                } else {
+                    2
+                };
+                let mut normal = Vec3::ZERO;
+                normal[axis] = before[axis].signum();
+                (q[axis] * normal[axis] - half[axis], normal)
+            }
+            Form::Hull(planes) => {
+                let entered = planes
+                    .iter()
+                    .map(|p| (p.truncate().dot(before) - p.w, p))
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                match entered {
+                    Some((outside, p)) if outside > 0.0 => {
+                        (p.truncate().dot(q) - p.w, p.truncate())
+                    }
+                    _ => (d, n),
+                }
+            }
+            _ => (d, n),
+        }
+    }
+
     pub fn distance(&self, q: Vec3) -> (f32, Vec3) {
         match self {
             Form::Plane => (q.z, Vec3::Z),
