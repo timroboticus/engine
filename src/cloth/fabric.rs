@@ -40,20 +40,20 @@ impl Fabric {
         bending_n_m: 3.0e-5,
         friction: 0.7,
     };
-    /// Polyester fleece, as in throws.
+    /// Heavy polyester fleece, as in throws (0.8 kg for 1.3 × 1.5 m).
     pub const FLEECE: Fabric = Fabric {
         name: "polyester fleece",
-        g_per_m2: 250.0,
+        g_per_m2: 410.0,
         thickness_m: 0.003,
         pressed_thickness_m: 0.0018,
         stretch_n_per_m: 1000.0,
         bending_n_m: 1.5e-5,
         friction: 0.6,
     };
-    /// 12 oz denim (1 oz/yd² = 33.9 g/m²), as in jeans.
+    /// 13 oz denim (1 oz/yd² = 33.9 g/m²), as in jeans.
     pub const DENIM: Fabric = Fabric {
         name: "denim",
-        g_per_m2: 407.0,
+        g_per_m2: 441.0,
         thickness_m: 0.0009,
         pressed_thickness_m: 0.0007,
         stretch_n_per_m: 20000.0,
@@ -83,12 +83,32 @@ impl Fabric {
     /// Cotton waffle or plain weave, as in dish towels.
     pub const DISH_TOWEL: Fabric = Fabric {
         name: "cotton dish towel",
-        g_per_m2: 220.0,
+        g_per_m2: 250.0,
         thickness_m: 0.0012,
         pressed_thickness_m: 0.0008,
         stretch_n_per_m: 8000.0,
         bending_n_m: 1.0e-5,
         friction: 0.6,
+    };
+    /// A padded jacket: nylon shell, polyester fill and lining as one layer (0.8 kg for a jacket).
+    pub const PADDED: Fabric = Fabric {
+        name: "padded nylon",
+        g_per_m2: 730.0,
+        thickness_m: 0.008,
+        pressed_thickness_m: 0.003,
+        stretch_n_per_m: 10000.0,
+        bending_n_m: 2.0e-4,
+        friction: 0.4,
+    };
+    /// Wool knit, as in scarves.
+    pub const WOOL_KNIT: Fabric = Fabric {
+        name: "wool knit",
+        g_per_m2: 375.0,
+        thickness_m: 0.003,
+        pressed_thickness_m: 0.0018,
+        stretch_n_per_m: 600.0,
+        bending_n_m: 1.0e-5,
+        friction: 0.7,
     };
 
     /// Pressure per thinning (Pa/m), between KES-FB3's two points.
