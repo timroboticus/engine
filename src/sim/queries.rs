@@ -42,7 +42,7 @@ impl Physics {
     }
 
     /// Sum of the pushes (N, along each contact's normal) of everything that touches this body now.
-    pub(crate) fn push_on(&self, body: Entity) -> f32 {
+    pub fn push_on(&self, body: Entity) -> f32 {
         let Some(data) = &self.data else { return 0.0 };
         let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
             return 0.0;

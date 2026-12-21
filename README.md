@@ -27,7 +27,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
   of one tree's own bodies that touched, `bodies_touching(root) -> (body, entity)` pairs of one of its bodies and the static geom
-  or other tree that it touches now, `hinge(root, body_name) -> (angle, velocity)` in rad and
+  or other tree that it touches now, `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
@@ -107,7 +107,7 @@ Many small specks, each an entity (`Speck { kind, at, velocity, on }`), not a Mu
 them and cost nothing until a tool comes near, which finds them in a grid of 10 cm cells. They never push on bodies, so the
 bodies of a world move exactly as without dirt.
 - `DirtPlugin` (after `SimPlugin`) inserts `Dirt`. `Dirt::kind(name)`, `scatter(kind, count, low_xz, high_xz)` (dropped onto
-  what is below at the next update), `count()`, `count_in(low_xz, high_xz)`. `DirtKind::presets()`: `sand`, `crumb`, `dust`,
+  what is below at the next update, from `drop_from_m`, 3 m; lower it under a ceiling), `count()`, `count_in(low_xz, high_xz)`. `DirtKind::presets()`: `sand`, `crumb`, `dust`,
   `hair`, `fluff`, with size, mass, fall speed, the air speed that lifts it, the wind that blows it, and the share a nozzle or
   a cloth takes per pass.
 - Tools are components on a body entity, each a rectangle at `at` in the body's frame, facing its local −Y:
