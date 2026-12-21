@@ -600,7 +600,15 @@ fn compile(world: &mut World) {
         .flat_map(|(e, geom, _)| std::iter::repeat_n(*e, pieces(geom)))
         .collect();
     for (entity, def) in &trees {
-        geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def)));
+        let horns = world.get::<Circuit>(*entity).map_or(0, |c| {
+            let extras = c.joint_extras();
+            let names = all_names(def);
+            names
+                .iter()
+                .filter(|n| extras.get(*n).is_some_and(|e| e.clutch_nm.is_some()))
+                .count()
+        });
+        geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def) + horns));
     }
     assert_eq!(geom_owner.len(), model.ffi().ngeom as usize);
     let film = film_scene(world, &trees, &statics, &lamp_entities);
@@ -848,15 +856,23 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
     }
     if let Some((extra, axis)) = horn_of {
         let horn = format!("{prefix}{}", horn(&def.name));
-        // The horn's own mass is in the body it turns; MuJoCo wants some.
-        parent
+        let horn_body = parent
             .add_body()
             .with_name(&horn)
             .with_pos(vec_to_mj(def.pose.translation))
-            .with_quat(quat_to_mj(def.pose.rotation))
+            .with_quat(quat_to_mj(def.pose.rotation));
+        // The horn's own mass is in the body it turns; MuJoCo wants some. A shape that touches nothing carries it,
+        // because MuJoCo leaves an explicit inertial out of the XML of a body without shapes.
+        horn_body
+            .add_geom()
+            .with_name(&format!("{horn}/mass"))
+            .with_type(MjtGeomBase::mjGEOM_SPHERE)
+            .with_size([0.005, 0.0, 0.0])
             .with_mass(1e-4)
-            .with_fullinertia([1e-9, 1e-9, 1e-9, 0.0, 0.0, 0.0])
-            .with_explicitinertial(true)
+            .with_contype(0)
+            .with_conaffinity(0)
+            .with_group(3);
+        horn_body
             .add_joint()
             .with_name(&horn)
             .with_type(MjtJoint::mjJNT_HINGE)
