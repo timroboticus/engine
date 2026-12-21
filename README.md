@@ -83,7 +83,9 @@ What is simulated, in the Bevy frame:
 - `GeomDef.pad: Some(Pad { patch_radius_m })`: a finger pad. It grips as `grips` does, but its own friction counts alone (give its
   material the friction of the pad against what it holds), it resists twisting as a flat patch of that radius (2/3 · friction ·
   radius · push), and its world uses MuJoCo's no-slip solver, so a held thing doesn't creep (0.01 mm in 10 s at half of its hold,
-  against about 1 mm with `grips` alone). Worlds without pads are as before.
+  against about 1 mm with `grips` alone). A thing that slips on a pad stops within two steps once friction can hold it, as
+  on a real pad, so a shaken hand doesn't let it slide on (a walking humanoid's mug: 1.2 mm in 10 s, not 26). For a round
+  thing that lies along a pad, `patch_radius_m` about 3/8 of the length it touches. Worlds without pads are as before.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already

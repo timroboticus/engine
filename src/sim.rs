@@ -919,7 +919,7 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
                 g.with_contype(0).with_conaffinity(0);
             }
             if geom.grips || geom.pad.is_some() {
-                grip(g);
+                grip(g, geom.pad.is_some());
             }
         }
         return;
@@ -953,16 +953,24 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
         g.with_contype(0).with_conaffinity(0);
     }
     if geom.grips || geom.pad.is_some() {
-        grip(g);
+        grip(g, geom.pad.is_some());
     }
 }
 
-fn grip(geom: &mut MjsGeom) {
+fn grip(geom: &mut MjsGeom, pad: bool) {
     // Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
     // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches.
     geom.with_condim(4)
         .with_solimp([0.998, 0.998, 0.001, 0.5, 2.0])
         .with_solmix(1e3);
+    if pad {
+        // Friction is a damper toward no slip, which acts within the time constant. With the default 20 ms, a
+        // thing that slipped for a moment, as in a shaken hand, goes on sliding for 10 ms, and a walking hand
+        // lets a mug slide down 2.5 mm/s. Two steps stop it as a real pad does. The damping ratio keeps the
+        // push as soft as before: its stiffness goes with 1 / (time constant · damping ratio)².
+        let time_s = 2.0 / PHYSICS_HZ;
+        geom.with_solref([time_s, 0.02 / time_s]);
+    }
 }
 
 /// Puts hinges and slides where they start.
