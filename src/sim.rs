@@ -21,8 +21,8 @@ use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
 use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
-    BodyDef, BodyTree, CARPET_ROLLING_M, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom,
-    TreeBodies,
+    BodyDef, BodyTree, CARPET_ROLLING_M, Catch, Catches, GeomDef, JointDef, Shape, SimBody,
+    SpawnOrder, StaticGeom, TreeBodies,
 };
 use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
@@ -316,6 +316,29 @@ impl Physics {
         let angle = data.qpos()[model.jnt_qposadr()[joint] as usize];
         let velocity = data.qvel()[model.jnt_dofadr()[joint] as usize];
         Some((angle as f32, velocity as f32))
+    }
+
+    /// Each catch with the joint's place in `qpos` and its degree of freedom.
+    fn catches(&self, world: &mut World) -> Vec<(usize, usize, Catch)> {
+        let Some(model) = self.model.as_deref() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        let mut trees = world.query::<(Entity, &Catches)>();
+        for (tree, catches) in trees.iter(world) {
+            let ids = ModelIds {
+                model,
+                prefix: prefix(tree),
+            };
+            for catch in &catches.0 {
+                if let Some(joint) = ids.joint_of(&catch.body) {
+                    let qpos = model.jnt_qposadr()[joint] as usize;
+                    let dof = model.jnt_dofadr()[joint] as usize;
+                    found.push((qpos, dof, catch.clone()));
+                }
+            }
+        }
+        found
     }
 
     /// Place (m) and speed (m/s) of a body on a [`JointDef::Slide`], 0 in the pose in which it is defined.
@@ -1038,6 +1061,23 @@ fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut
     }
 }
 
+/// Adds the catches' forces to what else is applied (cloth's pushes, if any this step).
+fn hold(data: &mut Data, catches: &[(usize, usize, Catch)], added: bool) {
+    let at: Vec<f32> = catches
+        .iter()
+        .map(|(qpos, ..)| data.qpos()[*qpos] as f32)
+        .collect();
+    let applied = data.qfrc_applied_mut();
+    if !added {
+        for (_, dof, _) in catches {
+            applied[*dof] = 0.0;
+        }
+    }
+    for ((_, dof, catch), at) in catches.iter().zip(at) {
+        applied[*dof] += f64::from(catch.force(at));
+    }
+}
+
 pub(crate) fn step(world: &mut World) {
     let fixed_dt = world.resource::<Time<Fixed>>().timestep().as_secs_f64();
     let ambient = *world.resource::<AmbientTemperature>();
@@ -1060,6 +1100,7 @@ pub(crate) fn step(world: &mut World) {
         if let (Some(model), Some(data)) = (&physics.model, &physics.data) {
             cloth.adopt(world, model, data, dt as f32);
         }
+        let catches = physics.catches(world);
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
             let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
             for (_, mut circuit, _) in circuits.iter_mut(world) {
@@ -1080,6 +1121,9 @@ pub(crate) fn step(world: &mut World) {
                 }
                 if cloth.active() {
                     cloth.push(data);
+                }
+                if !catches.is_empty() {
+                    hold(data, &catches, cloth.active());
                 }
                 data.step();
                 if cloth.active() {

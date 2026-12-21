@@ -99,6 +99,50 @@ fn a_drawer_runs_on_its_slide_to_its_stop() {
 }
 
 #[test]
+fn a_catch_holds_a_drawer_shut_until_pulled_harder() {
+    // A 1 kg drawer hangs on a slide that opens downwards: gravity pulls it open with 9.8 N.
+    let run = |holds: f32| {
+        let mut app = headless_app(0);
+        let mut cabinet =
+            BodyDef::new("cabinet", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
+        let drawer = JointDef::Slide {
+            axis: Vec3::Y,
+            damping: 0.0,
+            frictionloss: 0.0,
+            spring_n_per_m: 0.0,
+            limits_m: Some((-0.3, 0.0)),
+            start_m: 0.0,
+        };
+        let mut drawer = BodyDef::new("drawer", drawer);
+        drawer.geoms.push(GeomDef::new(
+            "box",
+            Shape::Box(Vec3::splat(0.1)),
+            1.0,
+            material(0.5),
+        ));
+        cabinet.children.push(drawer);
+        let catch = Catch {
+            body: "drawer".into(),
+            holds,
+            within: -0.005,
+        };
+        let cabinet = app
+            .world_mut()
+            .spawn((BodyTree(cabinet), Catches(vec![catch])))
+            .id();
+        app.finish();
+        app.cleanup();
+        for _ in 0..60 {
+            app.update();
+        }
+        let physics = app.world().resource::<Physics>();
+        physics.slide(cabinet, "drawer").unwrap().0
+    };
+    assert!(run(15.0).abs() < 0.005, "held");
+    assert!((run(5.0) + 0.3).abs() < 0.002, "pulled open");
+}
+
+#[test]
 fn a_thing_that_slides_on_a_pad_stops_as_friction_stops_it() {
     // Shoved at 1 cm/s across a pad of friction 0.6, Coulomb stops it after v² / 2μg = 8.5 µm.
     let mut app = headless_app(0);

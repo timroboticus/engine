@@ -66,6 +66,9 @@ What is simulated, in the Bevy frame:
   `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`, `Slide { axis, damping, frictionloss,
   spring_n_per_m, limits_m, start_m }` (a drawer on its runners; `Physics::slide(root, body_name) -> (place_m, speed_mps)`). Contacts between a body and its parent are ignored, also if
   the parent is fixed in the world.
+- `Catches(Vec<Catch { body, holds, within }>)` beside a `BodyTree`: a magnet catch or a seal that holds a body's
+  hinge or slide at 0 with `holds` (N or N·m), less as it opens, nothing past `within` (m or rad; its sign is the
+  way the joint opens). A pull above `holds` opens it. `Catch::force(at)`.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
   `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's

@@ -274,6 +274,36 @@ impl BodyDef {
 #[require(SpawnOrder, Transform, Visibility)]
 pub struct BodyTree(pub BodyDef);
 
+/// Catches, magnets and seals that hold a tree's doors and drawers shut: next to the tree's
+/// [`BodyTree`].
+#[derive(Component, Clone, Debug, Default)]
+pub struct Catches(pub Vec<Catch>);
+
+/// A force that holds the body named `body` at 0 on its hinge or slide, as a magnet holds a door
+/// shut: `holds` (N on a slide, N·m on a hinge) at 0, less as it opens, nothing once it is
+/// `within` (m or rad) open. The sign of `within` is the way the joint opens. Pulling harder than
+/// `holds` opens it, and it then comes free at once, as a real catch does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Catch {
+    pub body: String,
+    pub holds: f32,
+    pub within: f32,
+}
+
+impl Catch {
+    /// The force (or torque) on the joint at `at`.
+    pub fn force(&self, at: f32) -> f32 {
+        let open = at / self.within;
+        if (0.0..1.0).contains(&open) {
+            -self.holds * (1.0 - open) * self.within.signum()
+        } else if open < 0.0 {
+            -self.holds * self.within.signum()
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Entities of a tree's bodies by name, the root included. Every body entity carries a
 /// `Transform` that follows the simulation and child entities that show its geoms.
 #[derive(Component, Clone, Debug, Default)]
