@@ -63,7 +63,8 @@ What is simulated, in the Bevy frame:
   center, inertia_kg_m2 })` gives its mass properties, such as from CAD, instead of those of its geoms.
 - `JointDef`: `Fixed` (welded to the parent), `Free` (roots), `Hinge { axis, armature, damping,
   frictionloss, limits_rad, start_rad }` (`JointDef::hinge(axis)` turns freely; loads below
-  `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`. Contacts between a body and its parent are ignored, also if
+  `frictionloss` are held; it spawns at `start_rad`), `Ball { damping }`, `Slide { axis, damping, frictionloss,
+  spring_n_per_m, limits_m, start_m }` (a drawer on its runners; `Physics::slide(root, body_name) -> (place_m, speed_mps)`). Contacts between a body and its parent are ignored, also if
   the parent is fixed in the world.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
@@ -79,6 +80,10 @@ What is simulated, in the Bevy frame:
   cameras and the viewer then keep one copy. No glass or metal.
 - `GeomDef.grips`: for fingers. What they touch also resists twisting, and hardly creeps out of a grasp. It makes friction in
   the whole world stiffer, so leave it off elsewhere.
+- `GeomDef.pad: Some(Pad { patch_radius_m })`: a finger pad. It grips as `grips` does, but its own friction counts alone (give its
+  material the friction of the pad against what it holds), it resists twisting as a flat patch of that radius (2/3 · friction ·
+  radius · push), and its world uses MuJoCo's no-slip solver, so a held thing doesn't creep (0.01 mm in 10 s at half of its hold,
+  against about 1 mm with `grips` alone). Worlds without pads are as before.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already
@@ -87,6 +92,26 @@ What is simulated, in the Bevy frame:
   a housing welded below its mount (raised by `spacer_m` of standoffs) and a free-rolling ball.
 - `omni_wheel(name, &PartSpec, &materials) -> Option<(Vec<GeomDef>, Vec<BodyDef>)>`: an `OmniWheel` part as a hub, and a
   body on a free hinge for each of its rollers, made of three spheres. For a body that turns about its local Y axis.
+
+### Dirt (`dirt`)
+Many small specks, each an entity (`Speck { kind, at, velocity, on }`), not a MuJoCo body. They rest on whatever is below
+them and cost nothing until a tool comes near, which finds them in a grid of 10 cm cells. They never push on bodies, so the
+bodies of a world move exactly as without dirt.
+- `DirtPlugin` (after `SimPlugin`) inserts `Dirt`. `Dirt::kind(name)`, `scatter(kind, count, low_xz, high_xz)` (dropped onto
+  what is below at the next update), `count()`, `count_in(low_xz, high_xz)`. `DirtKind::presets()`: `sand`, `crumb`, `dust`,
+  `hair`, `fluff`, with size, mass, fall speed, the air speed that lifts it, the wind that blows it, and the share a nozzle or
+  a cloth takes per pass.
+- Tools are components on a body entity, each a rectangle at `at` in the body's frame, facing its local −Y:
+  `Nozzle { at, airflow_m3_s, width_m, depth_m, collected_kg }` lifts what the air in the gap under its lips (airflow over
+  the gap's area) can lift, and takes a share per pass; `Wiper::new(at, width_m, length_m, capacity_kg)` on a body of its own
+  takes a share per pass that grows with the push on that body over its area and shrinks as it fills (`held_kg`), and pushes
+  the rest ahead; `Plough::new(at, half_size)` (a foot, a wheel) pushes what it meets. What one edge pushes is limited to a
+  pile of 0.1 kg per metre; the rest passes under it.
+- `Carpet` on a `StaticGeom`: nozzles take 13 % per pass from it (EU 666/2013), cloths little.
+- In `Weather::visibility_m`, dust from the air settles on the `Floor` and what stands on it, at its fall speed.
+- Wind blows away the kinds it can lift, which then fly and land again.
+- About 39 ms of processor time per simulated second for 10⁶ specks on 16 m² with three tools working in them, 3 ms for 10⁵
+  (`cargo run --release --example dirt_cost`). Cameras don't see specks yet.
 
 ### Arena (`arena`)
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,

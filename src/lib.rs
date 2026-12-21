@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod circuit;
 pub mod cloth;
 pub mod computer;
+pub mod dirt;
 pub mod health;
 pub mod light;
 pub mod mesh;
@@ -39,13 +40,14 @@ pub mod prelude {
     };
     pub use crate::cloth::{ClothShape, Fabric, Garment, GarmentKind, Lay};
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
+    pub use crate::dirt::{Carpet, Dirt, DirtKind, DirtPlugin, Nozzle, Plough, Speck, Wiper};
     pub use crate::health::{Cause, Damage, DamageEffects, Health, Wear, health_names};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
     pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
     pub use crate::panels::{Mark, Panel, Panels};
     pub use crate::scene::{
-        BodyDef, BodyTree, GeomDef, Inertial, JointDef, Shape, SimBody, StaticGeom, TreeBodies,
-        ball_caster, omni_wheel,
+        BodyDef, BodyTree, GeomDef, Inertial, JointDef, Pad, Shape, SimBody, StaticGeom,
+        TreeBodies, ball_caster, omni_wheel,
     };
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,

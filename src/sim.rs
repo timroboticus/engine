@@ -1,3 +1,5 @@
+pub(crate) mod queries;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +31,10 @@ pub const TIMESTEP_HZ: f64 = 60.0;
 /// Default physics rate: 16 steps per fixed update. About 1 kHz keeps stiff contacts and light
 /// parts (wheels, feet) stable.
 pub const PHYSICS_HZ: f64 = 960.0;
+
+/// In worlds with a `Pad`: a held ball creeps 0.012 mm in 10 s at half of what friction holds, against 1.2 mm
+/// without (docs/physics/cleaning-audit.md in the project root).
+const NOSLIP_ITERATIONS: i32 = 5;
 
 /// Seed for everything random in a simulation run (arena generation, sensor noise).
 #[derive(Resource, Clone, Copy, Debug)]
@@ -305,6 +311,19 @@ impl Physics {
         Some((angle as f32, velocity as f32))
     }
 
+    /// Place (m) and speed (m/s) of a body on a [`JointDef::Slide`], 0 in the pose in which it is defined.
+    pub fn slide(&self, tree: Entity, body: &str) -> Option<(f32, f32)> {
+        let (model, data) = (self.model.as_deref()?, self.data.as_ref()?);
+        let prefix = prefix(tree);
+        let joint = ModelIds { model, prefix }.joint_of(body)?;
+        if model.jnt_type()[joint] != MjtJoint::mjJNT_SLIDE {
+            return None;
+        }
+        let place = data.qpos()[model.jnt_qposadr()[joint] as usize];
+        let speed = data.qvel()[model.jnt_dofadr()[joint] as usize];
+        Some((place as f32, speed as f32))
+    }
+
     /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
     pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
         let data = self.data.as_ref()?;
@@ -426,6 +445,13 @@ fn describe(
         // Friction stiffer than the push of a contact, so that a held thing doesn't creep.
         if trees.iter().any(|(_, def)| grips(def)) {
             opt.impratio = 10.0;
+        }
+        let pad = |g: &GeomDef| g.pad.is_some();
+        if trees.iter().any(|(_, def)| has(def, &pad)) || statics.iter().any(|(_, g, _)| pad(g)) {
+            opt.impratio = 10.0;
+            // Soft friction lets a held thing creep at a tenth of a millimetre per second; this
+            // projection after each step removes nearly all of it.
+            opt.noslip_iterations = NOSLIP_ITERATIONS;
         }
     }
     spec.compiler_mut().set_degree(false);
@@ -741,6 +767,30 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
                 .with_type(MjtJoint::mjJNT_BALL)
                 .with_damping([*damping as f64, 0.0, 0.0]);
         }
+        JointDef::Slide {
+            axis,
+            damping,
+            frictionloss,
+            spring_n_per_m,
+            limits_m,
+            start_m: _,
+        } => {
+            let joint = body
+                .add_joint()
+                .with_name(&name)
+                .with_type(MjtJoint::mjJNT_SLIDE)
+                .with_axis(vec_to_mj(*axis))
+                .with_damping([*damping as f64, 0.0, 0.0])
+                .with_stiffness([*spring_n_per_m as f64, 0.0, 0.0])
+                .with_frictionloss(*frictionloss as f64)
+                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+            if let Some((low, high)) = *limits_m {
+                joint
+                    .with_limited(MjtLimited::mjLIMITED_TRUE)
+                    .with_range([low as f64, high as f64]);
+            }
+        }
     }
     for geom in &def.geoms {
         add_geom(body, &format!("{name}/{}", geom.name), geom, 0);
@@ -751,7 +801,11 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
 }
 
 fn grips(def: &BodyDef) -> bool {
-    def.geoms.iter().any(|g| g.grips) || def.children.iter().any(grips)
+    has(def, &|g: &GeomDef| g.grips)
+}
+
+fn has(def: &BodyDef, test: &impl Fn(&GeomDef) -> bool) -> bool {
+    def.geoms.iter().any(test) || def.children.iter().any(|c| has(c, test))
 }
 
 /// Bodies next to each other don't collide, except in MuJoCo if the first is welded to the world.
@@ -819,7 +873,17 @@ fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
     }
 }
 
+/// Sliding, twisting (m) and rolling (m) friction. A pad's counts alone and twists as its patch does.
+fn friction(geom: &GeomDef, priority: i32) -> ([f64; 3], i32) {
+    let mu = geom.material.friction as f64;
+    match geom.pad {
+        Some(pad) => ([mu, 2.0 / 3.0 * mu * pad.patch_radius_m as f64, 0.0001], 2),
+        None => ([mu, 0.005, 0.0001], priority),
+    }
+}
+
 fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
+    let (friction, priority) = friction(geom, priority);
     if let Shape::Mesh(mesh) = &geom.shape {
         // Each piece weighs in proportion to the box around it.
         let sizes: Vec<f32> = mesh
@@ -841,12 +905,12 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
                 .with_pos(vec_to_mj(geom.pose.translation))
                 .with_quat(quat_to_mj(geom.pose.rotation))
                 .with_mass((geom.mass_kg * size / total) as f64)
-                .with_friction([geom.material.friction as f64, 0.005, 0.0001])
+                .with_friction(friction)
                 .with_priority(priority);
             if !geom.collides {
                 g.with_contype(0).with_conaffinity(0);
             }
-            if geom.grips {
+            if geom.grips || geom.pad.is_some() {
                 grip(g);
             }
         }
@@ -874,13 +938,13 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
         .with_pos(vec_to_mj(geom.pose.translation))
         .with_quat(quat_to_mj(geom.pose.rotation))
         .with_mass(geom.mass_kg as f64)
-        .with_friction([geom.material.friction as f64, 0.005, 0.0001])
+        .with_friction(friction)
         .with_priority(priority)
         .with_rgba([c.red, c.green, c.blue, 1.0]);
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
     }
-    if geom.grips {
+    if geom.grips || geom.pad.is_some() {
         grip(g);
     }
 }
@@ -893,12 +957,17 @@ fn grip(geom: &mut MjsGeom) {
         .with_solmix(1e3);
 }
 
-/// Puts hinges at the angle they start with.
+/// Puts hinges and slides where they start.
 fn bend_joints(ids: &ModelIds, def: &BodyDef, data: &mut Data) {
-    if let JointDef::Hinge { start_rad, .. } = def.joint
+    let start = match def.joint {
+        JointDef::Hinge { start_rad, .. } => Some(start_rad),
+        JointDef::Slide { start_m, .. } => Some(start_m),
+        _ => None,
+    };
+    if let Some(start) = start
         && let Some(joint) = ids.joint_of(&def.name)
     {
-        data.qpos_mut()[ids.model.jnt_qposadr()[joint] as usize] = f64::from(start_rad);
+        data.qpos_mut()[ids.model.jnt_qposadr()[joint] as usize] = f64::from(start);
     }
     for child in &def.children {
         bend_joints(ids, child, data);
