@@ -55,6 +55,9 @@ struct Texel { picture: u32, prim: u32, face: u32, index: u32 }
 @group(0) @binding(11) var<storage, read> looks: array<Look>;
 @group(0) @binding(12) var textures: texture_2d_array<f32>;
 @group(0) @binding(13) var repeating: sampler;
+// Garments of the pictures of this batch, where they are now: kind 4 of prim.
+@group(0) @binding(14) var<storage, read> cloth_nodes: array<Node>;
+@group(0) @binding(15) var<storage, read> cloth_triangles: array<Triangle>;
 
 // Whether rays first look at the box around a thing. Good for pictures, but slows the bake down.
 override BOXES: bool = true;
@@ -179,6 +182,54 @@ fn hit_mesh(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> 
   }
   return found;
 }
+// Like `hit_mesh`, for garments.
+fn hit_cloth(root: u32, o: vec3f, d: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
+  let iv = 1.0 / select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
+  if (enters(cloth_nodes[root].low, cloth_nodes[root].high, o, iv, (*h).t) > FAR) { return false; }
+  var depth = 0u;
+  var at = root;
+  var found = false;
+  loop {
+    let node = cloth_nodes[at];
+    if (node.count > 0u) {
+      for (var i = node.first; i < node.first + node.count; i++) {
+        let a = cloth_triangles[i].a.xyz;
+        let e1 = cloth_triangles[i].b.xyz - a;
+        let e2 = cloth_triangles[i].c.xyz - a;
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        if (abs(det) < 1e-14) { continue; }
+        let s = (o - a) / det;
+        let u = dot(s, p);
+        if (u < 0.0 || u > 1.0) { continue; }
+        let q = cross(s, e1);
+        let v = dot(d, q);
+        if (v < 0.0 || u + v > 1.0) { continue; }
+        let t = dot(e2, q);
+        if (t <= 1e-4 || t >= (*h).t) { continue; }
+        (*h).t = t;
+        (*h).part = i;
+        (*h).uv = vec2f(u, v);
+        (*h).back = det < 0.0;
+        found = true;
+        if (any) { return true; }
+      }
+    } else {
+      let l = enters(cloth_nodes[node.first].low, cloth_nodes[node.first].high, o, iv, (*h).t);
+      let r = enters(cloth_nodes[node.first + 1u].low, cloth_nodes[node.first + 1u].high, o, iv, (*h).t);
+      let near = node.first + u32(r < l);
+      if (min(l, r) < FAR) {
+        if (max(l, r) < FAR) { stack[depth] = node.first + u32(r >= l); depth++; }
+        at = near;
+        continue;
+      }
+    }
+    if (depth == 0u) { break; }
+    depth--;
+    at = stack[depth];
+  }
+  return found;
+}
 struct Placed { pos: vec4f, rot: vec4f, half: vec4f }
 fn hit_prim(k: u32, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> bool {
   let p = Placed(prims[k].pos, prims[k].rot, prims[k].half);
@@ -230,10 +281,14 @@ fn hit_prim(k: u32, o0: vec3f, d0: vec3f, h: ptr<function, Hit>, any: bool) -> b
     (*h).t = best; (*h).n = rot(p.rot, n); (*h).local = o + d * best;
     return true;
   }
-  if (p.pos.w == 3.0) {
-    if (!hit_mesh(prims[k].cache.x, o, d, h, any)) { return false; }
+  if (p.pos.w >= 3.0) {
+    let cloth = p.pos.w == 4.0;
+    if (cloth) {
+      if (!hit_cloth(prims[k].cache.x, o, d, h, any)) { return false; }
+    } else if (!hit_mesh(prims[k].cache.x, o, d, h, any)) { return false; }
     if (any) { return true; }
-    let t = triangles[(*h).part];
+    var t: Triangle;
+    if (cloth) { t = cloth_triangles[(*h).part]; } else { t = triangles[(*h).part]; }
     let side = select(1.0, -1.0, (*h).back);
     let flat_n = side * normalize(cross(t.b.xyz - t.a.xyz, t.c.xyz - t.a.xyz));
     let uv = (*h).uv;
@@ -273,7 +328,7 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
       if (BOXES && !moves && enters(prims[k].low.xyz, prims[k].high.xyz, o, iv, h.t) > FAR) { continue; }
       if (hit_prim(k, oo, dd, &h, any)) {
         h.prim = i32(k);
-        if (prims[k].pos.w != 3.0) {
+        if (prims[k].pos.w < 3.0) {
           h.flat_n = h.n;
           h.back = dot(h.n, dd) > 0.0;
         }
@@ -290,6 +345,7 @@ fn trace(range: vec2u, start: f32, o: vec3f, d: vec3f, tmax: f32, time: f32, any
 // Reflectance where a ray hit, averaged over `width` meters. w: roughness.
 fn look_at(h: Hit, width: f32) -> vec4f {
   let p = prims[h.prim];
+  if (p.pos.w == 4.0) { return p.albedo; }
   if (p.pos.w == 3.0) {
     let t = triangles[h.part];
     let look = looks[t.look];

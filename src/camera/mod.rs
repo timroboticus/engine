@@ -99,6 +99,7 @@ pub struct Shot {
     max_exposure_s: f32,
     haze_per_m: f32,
     seed: u32,
+    cloth: Option<Arc<Vec<crate::cloth::ClothLook>>>,
 }
 
 impl Shot {
@@ -260,6 +261,7 @@ impl CameraMount {
             max_exposure_s,
             haze_per_m: film.haze_per_m,
             seed: rng.random(),
+            cloth: film.cloth.clone(),
         });
     }
 

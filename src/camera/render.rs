@@ -9,13 +9,14 @@ use bevy::math::{Mat3, Quat, Vec3};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::assets::Assets;
+use super::assets::{Assets, GpuNode, GpuTriangle, append};
 use super::control::{CameraSettings, ZONES, settle};
 use super::scene::{GRID_M, KEYS, Prim, Scene};
 use super::{Photo, Picture, Shot};
 use crate::catalog::interpolate;
+use crate::cloth::ClothLook;
 use crate::light::{Lamp, blackbody_rgb};
-use crate::mesh::Bounds;
+use crate::mesh::{Bounds, Triangle, Vertex, build_tree};
 use crate::scene::Shape;
 
 /// Side of a texel of stored light, and the most of them along one side.
@@ -174,6 +175,10 @@ struct Batch {
     prims: Vec<GpuPrim>,
     lamps: Vec<GpuLamp>,
     texels: Vec<GpuTexel>,
+    cloth_nodes: Vec<GpuNode>,
+    cloth_triangles: Vec<GpuTriangle>,
+    /// Roots and bounds of the garments of each world in the batch, by where its garments are kept.
+    cloth_roots: HashMap<usize, Vec<(u32, Bounds)>>,
 }
 
 impl Renderer {
@@ -279,6 +284,16 @@ impl Gpu {
             13,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         ));
+        for binding in [14, 15] {
+            entries.push(visible(
+                binding,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ));
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &entries,
@@ -435,6 +450,12 @@ impl Gpu {
         let prims = upload(bytemuck::cast_slice(&batch.prims));
         let lamps = upload(bytemuck::cast_slice(&batch.lamps));
         let texels = upload(bytemuck::cast_slice(&batch.texels));
+        if batch.cloth_nodes.is_empty() {
+            batch.cloth_nodes.push(GpuNode::zeroed());
+            batch.cloth_triangles.push(GpuTriangle::zeroed());
+        }
+        let cloth_nodes = upload(bytemuck::cast_slice(&batch.cloth_nodes));
+        let cloth_triangles = upload(bytemuck::cast_slice(&batch.cloth_triangles));
         let light = storage(
             device,
             (n * (pixels + ZONE_COUNT) * 16) as u64,
@@ -478,6 +499,12 @@ impl Gpu {
             binding: 13,
             resource: wgpu::BindingResource::Sampler(&stored.assets.sampler),
         });
+        for (binding, buffer) in [(14, &cloth_nodes), (15, &cloth_triangles)] {
+            entries.push(wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            });
+        }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
@@ -770,6 +797,10 @@ impl Batch {
             });
         }
 
+        if let Some(cloth) = &shot.cloth {
+            self.add_cloth(cloth);
+        }
+
         let sky = &scene.sky;
         let sun = blackbody_rgb(sky.sun_temperature_k) * sky.sun_lux;
         let sky_light = blackbody_rgb(sky.sky_temperature_k) * sky.sky_lux / PI;
@@ -871,6 +902,75 @@ impl Batch {
             grid_low: v4(grid_low, 0.0),
             grid: [grid[0], grid[1], grid[2], slot + texel],
             grid_step: v4(GRID_M, shot.haze_per_m),
+        });
+    }
+}
+
+impl Batch {
+    /// Garments as a last body that doesn't move, after the robots' so that their numbers stay. Their trees
+    /// are built once per batch and world.
+    fn add_cloth(&mut self, cloth: &Arc<Vec<ClothLook>>) {
+        let key = Arc::as_ptr(cloth) as usize;
+        if !self.cloth_roots.contains_key(&key) {
+            let mut roots = Vec::new();
+            for look in cloth.iter() {
+                let mut normals = vec![Vec3::ZERO; look.points.len()];
+                for t in look.triangles.iter() {
+                    let [a, b, c] = t.map(|i| look.points[i as usize]);
+                    let n = (b - a).cross(c - a);
+                    for &i in t {
+                        normals[i as usize] += n;
+                    }
+                }
+                let vertices: Vec<Vertex> = look
+                    .points
+                    .iter()
+                    .zip(&normals)
+                    .map(|(&position, n)| Vertex {
+                        position,
+                        normal: n.normalize_or(Vec3::Y),
+                        uv: Default::default(),
+                    })
+                    .collect();
+                let mut triangles: Vec<Triangle> = look
+                    .triangles
+                    .iter()
+                    .map(|&vertices| Triangle {
+                        vertices,
+                        surface: 0,
+                    })
+                    .collect();
+                let tree = build_tree(&vertices, &mut triangles);
+                let bounds = Bounds(tree[0].low, tree[0].high);
+                let root = append(
+                    &tree,
+                    &vertices,
+                    &triangles,
+                    0,
+                    &mut self.cloth_nodes,
+                    &mut self.cloth_triangles,
+                );
+                roots.push((root, bounds));
+            }
+            self.cloth_roots.insert(key, roots);
+        }
+        let start = self.prims.len() as u32;
+        for (look, &(root, bounds)) in cloth.iter().zip(&self.cloth_roots[&key]) {
+            let Bounds(low, high) = bounds.padded(MARGIN_M);
+            self.prims.push(GpuPrim {
+                pos: v4(Vec3::ZERO, 4.0),
+                rot: Quat::IDENTITY.into(),
+                half: [0.0; 4],
+                albedo: v4(look.albedo, 0.0),
+                cache: [root, 0, 0, 0],
+                tiles: [0; 4],
+                low: v4(low, 0.0),
+                high: v4(high, 0.0),
+            });
+        }
+        self.bodies.push(GpuBody {
+            prims: [start, self.prims.len() as u32, 0, 0],
+            ..GpuBody::zeroed()
         });
     }
 }

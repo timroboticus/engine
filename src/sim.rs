@@ -1057,6 +1057,9 @@ pub(crate) fn step(world: &mut World) {
                     circuit.after_step(data, ambient, dt as f32);
                 }
                 if physics.film.scene.is_some() {
+                    if cloth.active() && physics.film.wants(data.ffi().time) {
+                        physics.film.cloth = Some(cloth.picture());
+                    }
                     film(
                         &mut physics.film,
                         data,

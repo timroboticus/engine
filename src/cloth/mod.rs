@@ -141,6 +141,18 @@ pub(crate) struct ClothWorld {
     starts: Vec<usize>,
     sorted: Vec<u32>,
     hits: Vec<(usize, usize, Vec3)>,
+    colors: Vec<Vec3>,
+    /// What cameras see, until a garment moves.
+    picture: Option<Arc<Vec<ClothLook>>>,
+}
+
+/// A garment as robot cameras see it: where its points are (Bevy frame), its triangles and its linear
+/// sRGB reflectance.
+#[derive(Clone, Debug)]
+pub(crate) struct ClothLook {
+    pub points: Vec<Vec3>,
+    pub triangles: Arc<Vec<[u32; 3]>>,
+    pub albedo: Vec3,
 }
 
 /// A triangle for cloth-to-cloth contacts in this step.
@@ -180,7 +192,13 @@ impl ClothWorld {
             self.model = key;
             self.colliders = colliders::colliders(model);
         }
+        let before = self.sims.len();
+        let mut kept = self.sims.iter().map(|(e, _)| world.get_entity(*e).is_ok());
+        self.colors.retain(|_| kept.next().unwrap_or(false));
         self.sims.retain(|(e, _)| world.get_entity(*e).is_ok());
+        if self.sims.len() != before {
+            self.picture = None;
+        }
         let mut new: Vec<(SpawnOrder, Entity, Garment, Transform)> = world
             .query_filtered::<(&SpawnOrder, Entity, &Garment, &Transform), Without<ClothShape>>()
             .iter(world)
@@ -207,7 +225,31 @@ impl ClothWorld {
                 .entity_mut(entity)
                 .insert((shape, Transform::IDENTITY));
             self.sims.push((entity, sim));
+            let c = garment.color.to_linear();
+            self.colors.push(Vec3::new(c.red, c.green, c.blue));
         }
+        self.picture = None;
+    }
+
+    /// The garments as they are now, for robot cameras.
+    pub fn picture(&mut self) -> Arc<Vec<ClothLook>> {
+        if self.sims.iter().any(|(_, s)| !s.asleep) {
+            self.picture = None;
+        }
+        self.picture
+            .get_or_insert_with(|| {
+                let looks = self.sims.iter().zip(&self.colors);
+                Arc::new(
+                    looks
+                        .map(|((_, sim), color)| ClothLook {
+                            points: sim.x.iter().map(|p| point_from_mj(*p)).collect(),
+                            triangles: sim.triangles.clone(),
+                            albedo: *color,
+                        })
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     fn lay_down(&mut self, garments: &[(Garment, Transform)], data: &Data, h: f32) -> Settled {

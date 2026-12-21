@@ -8,12 +8,12 @@ use wgpu::util::DeviceExt;
 
 use super::render::{V4, v4};
 use super::scene::{Prim, Scene};
-use crate::mesh::{MeshAsset, Texture};
+use crate::mesh::{MeshAsset, Node, Texture, Triangle, Vertex};
 use crate::scene::{Shape, Tiles};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuNode {
+pub(super) struct GpuNode {
     low: [f32; 3],
     first: u32,
     high: [f32; 3],
@@ -22,7 +22,7 @@ struct GpuNode {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuTriangle {
+pub(super) struct GpuTriangle {
     a: V4,
     b: V4,
     c: V4,
@@ -216,16 +216,38 @@ impl Assets {
                 texture: [layer, holes, 0, 0],
             });
         }
-        let root = self.nodes.len() as u32;
-        let first_triangle = self.triangles.len() as u32;
-        self.nodes.extend(mesh.nodes.iter().map(|n| GpuNode {
+        let root = append(
+            &mesh.nodes,
+            &mesh.vertices,
+            &mesh.triangles,
+            first_look,
+            &mut self.nodes,
+            &mut self.triangles,
+        );
+        self.roots.insert(mesh.id, root);
+    }
+}
+
+/// Adds a tree of triangles to the buffers and returns its root.
+pub(super) fn append(
+    tree: &[Node],
+    vertices: &[Vertex],
+    triangles: &[Triangle],
+    first_look: u32,
+    nodes: &mut Vec<GpuNode>,
+    gpu_triangles: &mut Vec<GpuTriangle>,
+) -> u32 {
+    {
+        let root = nodes.len() as u32;
+        let first_triangle = gpu_triangles.len() as u32;
+        nodes.extend(tree.iter().map(|n| GpuNode {
             low: n.low.into(),
             high: n.high.into(),
             first: n.first + if n.count > 0 { first_triangle } else { root },
             count: n.count,
         }));
-        self.triangles.extend(mesh.triangles.iter().map(|t| {
-            let [a, b, c] = t.vertices.map(|v| mesh.vertices[v as usize]);
+        gpu_triangles.extend(triangles.iter().map(|t| {
+            let [a, b, c] = t.vertices.map(|v| vertices[v as usize]);
             let area = (b.position - a.position)
                 .cross(c.position - a.position)
                 .length();
@@ -240,7 +262,7 @@ impl Assets {
                 look: first_look + t.surface,
             }
         }));
-        self.roots.insert(mesh.id, root);
+        root
     }
 }
 
