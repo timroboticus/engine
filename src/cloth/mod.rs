@@ -473,7 +473,7 @@ impl ClothWorld {
         let moving: Vec<(Vec3, Vec3)> = self
             .sims
             .iter()
-            .filter(|(_, s)| !s.asleep && s.max_speed > 0.02)
+            .filter(|(_, s)| !s.asleep && s.strayed())
             .map(|(_, s)| s.region(0.01))
             .collect();
         for (_, sim) in &mut self.sims {

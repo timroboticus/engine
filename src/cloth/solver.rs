@@ -245,6 +245,12 @@ impl ClothSim {
         (self.low - margin, self.high + margin)
     }
 
+    /// Whether a point went further than 2 mm from where it rested, this step. A garment that only trembles
+    /// in place doesn't wake its neighbours.
+    pub fn strayed(&self) -> bool {
+        self.still_s == 0.0
+    }
+
     pub fn wake(&mut self) {
         self.asleep = false;
         self.still_s = 0.0;

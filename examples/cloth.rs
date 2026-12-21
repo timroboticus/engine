@@ -217,9 +217,10 @@ fn main() {
                     .map(|t| format!("[{},{},{}]", t[0], t[1], t[2]))
                     .collect();
                 out += &format!(
-                    "{{\"points\":[{}],\"triangles\":[{}]}}\n",
+                    "{{\"points\":[{}],\"triangles\":[{}],\"asleep\":{}}}\n",
                     points.join(","),
-                    tris.join(",")
+                    tris.join(","),
+                    shape.asleep
                 );
             }
             std::fs::write(path, out).unwrap();
