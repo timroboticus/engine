@@ -83,8 +83,9 @@ fn hand(at: Vec3) -> BodyDef {
     let mut z = BodyDef::new("hand", slide(Vec3::Z, SLIDE_DAMPING, None));
     z.geoms.push(weight("palm", 0.2));
     for (name, side) in [("left", -1.0), ("right", 1.0)] {
-        // The pads can close until they touch.
-        let reach = JAW_OPEN_M - FINGER_M / 2.0 - PAD_M;
+        // Each jaw stops 0.5 mm before the middle, so that the pads never press on each other through the
+        // cloth.
+        let reach = JAW_OPEN_M - FINGER_M / 2.0 - PAD_M - 0.0005;
         let limits = if side < 0.0 {
             (-JAW_OPENS_M, reach)
         } else {
