@@ -203,6 +203,52 @@ impl Physics {
         pairs.collect()
     }
 
+    /// Solid shapes of different trees, or of a tree and a static geom, that are inside each other by more
+    /// than `depth_m`, whatever MuJoCo's contact filters say: (geom, geom, depth), deepest first. Things may
+    /// never pass through each other, so a test can ask this of any world. The last field says whether MuJoCo
+    /// has a contact between them: if not, a filter lets them through; if so, the contact is too soft.
+    pub fn overlaps(&mut self, depth_m: f64) -> Vec<(String, String, f64, bool)> {
+        let Some(data) = &mut self.data else {
+            return Vec::new();
+        };
+        let model = data.model().clone();
+        let solid: Vec<usize> = (0..model.ffi().ngeom as usize)
+            .filter(|&g| model.geom_contype()[g] | model.geom_conaffinity()[g] != 0)
+            .collect();
+        let fixed = |g: usize| model.body_weldid()[model.geom_bodyid()[g] as usize] == 0;
+        let mut found = Vec::new();
+        for (i, &a) in solid.iter().enumerate() {
+            for &b in &solid[i + 1..] {
+                if self.geom_owner[a] == self.geom_owner[b] || fixed(a) && fixed(b) {
+                    continue;
+                }
+                let [pa, pb] = [a, b].map(|g| data.geom_xpos()[g]);
+                let apart = (0..3).map(|k| (pa[k] - pb[k]).powi(2)).sum::<f64>().sqrt();
+                let planes = [a, b].map(|g| model.geom_type()[g] == MjtGeomBase::mjGEOM_PLANE);
+                if !planes.contains(&true)
+                    && apart > model.geom_rbound()[a] + model.geom_rbound()[b]
+                {
+                    continue;
+                }
+                let distance = data.geom_distance(a, b, 0.0, None);
+                if distance < -depth_m {
+                    let name = |g| {
+                        model
+                            .id_to_name(MjtObjBase::mjOBJ_GEOM, g)
+                            .map_or_else(|| format!("geom {g}"), str::to_owned)
+                    };
+                    let touching = data.contact().iter().any(|c| {
+                        let [x, y] = c.geom.map(|g| g as usize);
+                        (x, y) == (a, b) || (y, x) == (a, b)
+                    });
+                    found.push((name(a), name(b), -distance, touching));
+                }
+            }
+        }
+        found.sort_by(|x, y| y.2.total_cmp(&x.2));
+        found
+    }
+
     /// Whether a body is at rest and skipped until something wakes it.
     pub fn asleep(&self, body: Entity) -> bool {
         let Some(data) = &self.data else { return false };
@@ -489,6 +535,8 @@ fn describe(
             .any(|(e, _)| world.get::<Circuit>(*e).is_none())
         {
             opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
+            // MuJoCo's 1 mm/s put a ball let go on a 1.5 % slope to sleep before it reached that speed.
+            opt.sleep_tolerance = 1e-4;
         }
         // Friction stiffer than the push of a contact, so that a held thing doesn't creep.
         if trees.iter().any(|(_, def)| grips(def)) {
@@ -1054,8 +1102,9 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
             if !geom.collides {
                 g.with_contype(0).with_conaffinity(0);
             }
+            hard(g);
             if geom.grips || geom.pad.is_some() {
-                grip(g, geom.pad.is_some());
+                grip(g);
             }
         }
         return;
@@ -1088,8 +1137,9 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
     }
+    hard(g);
     if geom.grips || geom.pad.is_some() {
-        grip(g, geom.pad.is_some());
+        grip(g);
     }
     if geom.rolling_m > 0.0 {
         // Its contacts resist twisting and rolling too; MuJoCo takes the larger of two geoms' condim.
@@ -1098,20 +1148,25 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     }
 }
 
-fn grip(geom: &mut MjsGeom, pad: bool) {
+const HARD_S: f64 = 4.0 / PHYSICS_HZ;
+
+/// MuJoCo's default contact gives with the lighter body's mass: a leg or a door leaf pushed hard went 2–3 cm
+/// into furniture, a dropped baseball 3 cm into the floor. Solid things must not pass through each other: a
+/// time constant of four steps and nearly full impedance keep it under a millimetre. Two steps, MuJoCo's
+/// least, threw a tumbling box up into the air.
+fn hard(geom: &mut MjsGeom) {
+    geom.with_solref([HARD_S, 1.0])
+        .with_solimp([0.95, 0.99, 0.001, 0.5, 2.0]);
+}
+
+fn grip(geom: &mut MjsGeom) {
     // Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
-    // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches.
+    // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches. Friction is a
+    // damper toward no slip that acts within the time constant of `hard`: two steps stop a slide, as a real
+    // pad does (with the default 20 ms a walking hand let a mug slide down 2.5 mm/s).
     geom.with_condim(4)
         .with_solimp([0.998, 0.998, 0.001, 0.5, 2.0])
         .with_solmix(1e3);
-    if pad {
-        // Friction is a damper toward no slip, which acts within the time constant. With the default 20 ms, a
-        // thing that slipped for a moment, as in a shaken hand, goes on sliding for 10 ms, and a walking hand
-        // lets a mug slide down 2.5 mm/s. Two steps stop it as a real pad does. The damping ratio keeps the
-        // push as soft as before: its stiffness goes with 1 / (time constant · damping ratio)².
-        let time_s = 2.0 / PHYSICS_HZ;
-        geom.with_solref([time_s, 0.02 / time_s]);
-    }
 }
 
 /// Puts hinges and slides where they start.

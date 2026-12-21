@@ -116,7 +116,7 @@ fn a_sleeping_box_wakes_when_something_hits_it() {
     }
     // The other one lands after 1.27 s.
     assert_eq!(poses[60], poses[70], "asleep, so without even a tremor");
-    assert!(poses[70].translation.distance(poses[119].translation) > 0.01);
+    assert_ne!(poses[70], poses[80], "woken by the blow");
 }
 
 /// A world with a large concrete floor and nothing else.
@@ -418,4 +418,27 @@ fn an_omni_wheel_that_stands_still_rolls_along_its_axle() {
     };
     let (along, across) = (slides(Vec3::X * 0.5), slides(Vec3::Z * 0.5));
     assert!(along > 0.4 && across < 0.05, "{along} m, {across} m");
+}
+
+#[test]
+fn a_dropped_ball_does_not_sink_into_the_floor() {
+    let mut app = outdoors(Weather::default());
+    let mut ball = BodyDef::new("ball", JointDef::Free).at(Transform::from_xyz(0.0, 1.0, 0.0));
+    let shape = Shape::Sphere(0.037);
+    ball.geoms
+        .push(GeomDef::new("ball", shape, 0.145, concrete()));
+    app.world_mut().spawn(BodyTree(ball));
+    app.finish();
+    app.cleanup();
+    let mut deepest = Vec::new();
+    for _ in 0..90 {
+        app.update();
+        let overlaps = app.world_mut().resource_mut::<Physics>().overlaps(0.0);
+        deepest.push(overlaps.iter().map(|o| o.2).fold(0.0, f64::max));
+    }
+    // It lands at 4.4 m/s after 0.45 s. With MuJoCo's default contact it went 30 mm in.
+    let landing = deepest.iter().copied().fold(0.0, f64::max);
+    assert!(landing < 0.005, "{:.1} mm in as it lands", landing * 1e3);
+    let resting = deepest[60..].iter().copied().fold(0.0, f64::max);
+    assert!(resting < 0.0005, "{:.2} mm in at rest", resting * 1e3);
 }

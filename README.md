@@ -22,12 +22,17 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   gravity −9.81 Y) at `PHYSICS_HZ` (960 Hz), advanced 16 steps per fixed 60 Hz update
   (`TIMESTEP_HZ`). Circuits run inside each physics step. Things at rest sleep until something touches
   them, so a full room costs little; robots, meaning trees with a `Circuit`, never do
-  (`Physics::asleep(body)`). Inserts `SimSeed` and `Physics`.
+  (`Physics::asleep(body)`). Contacts are hard: a time constant of 4 steps and impedance 0.95–0.99, so
+  that a light link pushed hard stays within a millimetre of what it touches (MuJoCo's default let a leg
+  go 2–3 cm into furniture). Inserts `SimSeed` and `Physics`.
 - `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
   of one tree's own bodies that touched, `bodies_touching(root) -> (body, entity)` pairs of one of its bodies and the static geom
-  or other tree that it touches now, `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
+  or other tree that it touches now, `overlaps(depth_m) -> (geom, geom, depth_m, contact)` solid shapes of
+  different trees, or of a tree and a static geom, inside each other by more than `depth_m` whatever the contact
+  filters say, deepest first, and whether MuJoCo has a contact between them (things must never pass through each
+  other: a test can ask this of any world), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
