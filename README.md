@@ -90,7 +90,8 @@ What is simulated, in the Bevy frame:
   on a real pad, so a shaken hand doesn't let it slide on (a walking humanoid's mug: 1.2 mm in 10 s, not 26). For a round
   thing that lies along a pad, `patch_radius_m` about 3/8 of the length it touches. Worlds without pads are as before.
 - `GeomDef.touches_parent`: geoms of a body and of its parent that both have it touch each other, which bodies next to
-  each other never do otherwise; such as a finger whose tip stops on a fixed one. Worlds without it are as before.
+  each other never do otherwise; such as a finger whose tip stops on a fixed one. They touch nearly hard (within
+  about 0.3 mm at 1 kN on a light finger), unlike MuJoCo's default. Worlds without it are as before.
 - `GeomDef.carried`: a part that the body carries, such as a bearing or a motor. It weighs and collides, but health
   judges the body by its other solid shapes (their section and material), unless it has no others.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
