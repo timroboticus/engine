@@ -86,6 +86,8 @@ What is simulated, in the Bevy frame:
   against about 1 mm with `grips` alone). A thing that slips on a pad stops within two steps once friction can hold it, as
   on a real pad, so a shaken hand doesn't let it slide on (a walking humanoid's mug: 1.2 mm in 10 s, not 26). For a round
   thing that lies along a pad, `patch_radius_m` about 3/8 of the length it touches. Worlds without pads are as before.
+- `GeomDef.touches_parent`: geoms of a body and of its parent that both have it touch each other, which bodies next to
+  each other never do otherwise; such as a finger whose tip stops on a fixed one. Worlds without it are as before.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already
