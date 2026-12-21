@@ -378,6 +378,31 @@ fn a_crumpled_garment_rests_and_sleeps_where_it_was_put() {
 }
 
 #[test]
+fn crumpled_garments_land_where_they_were_put() {
+    let mut worst: f32 = 0.0;
+    for kind in [
+        GarmentKind::TShirt,
+        GarmentKind::BathTowel,
+        GarmentKind::Blanket,
+    ] {
+        for seed in 1..=3 {
+            let at = Vec3::new(-1.0, 0.0, 0.5);
+            let (mut app, g) = laid_seeded(
+                kind,
+                Lay::Crumpled,
+                Transform::from_translation(at),
+                &[],
+                seed,
+            );
+            let off = shape(&mut app, g).center_of_mass().xz().distance(at.xz());
+            worst = worst.max(off);
+        }
+    }
+    eprintln!("crumpled: lands at most {worst} m from where it was put");
+    assert!(worst < 0.15, "{worst} m");
+}
+
+#[test]
 fn wind_blows_a_hanging_towel_aside() {
     let rail = Vec3::new(-0.5, 1.0, 0.0);
     let middle = |wind: f32| {

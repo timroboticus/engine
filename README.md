@@ -121,7 +121,7 @@ other. Fingers hold it by friction.
 - Spawn `(Garment::new(kind), Transform)` with `SimPlugin`. The pose is the middle of the garment laid out flat, its top (collar,
   waist, open end) towards the pose's −Z and its front up. `.laid(Lay)`, `.colored(Color)`, `.seeded(u64)`; `fabric` can be
   changed. Lays: `Flat` (dropped from 2 cm: a bed, a table, the floor), `Crumpled` (held by one point, lowered in circles and let
-  go; the seed decides how), `Folded(n)` (in half n times, then put down: a drawer, a shelf), `Hung` (falls over what is below the
+  go; the seed decides how; the heap ends with its middle where the pose is), `Folded(n)` (in half n times, then put down: a drawer, a shelf), `Hung` (falls over what is below the
   pose: a chair's back, a rail; put the pose at its top).
 - At the first update after spawning, the engine lays the garment down: it simulates the lay for a few seconds against what is
   around it (about 1 s of processor time per garment), then up to 3 s more until it lies still; a garment still moving then (on a

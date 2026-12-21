@@ -810,6 +810,14 @@ impl ClothSim {
         }
     }
 
+    pub fn shift(&mut self, by: Vec3) {
+        for (x, p) in self.x.iter_mut().zip(&mut self.p) {
+            *x += by;
+            *p += by;
+        }
+        self.wake();
+    }
+
     pub fn nudge(&mut self, i: usize, by: Vec3) {
         self.p[i] += by;
     }

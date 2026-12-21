@@ -393,6 +393,20 @@ impl ClothWorld {
             }
             self.advance(h, Vec3::ZERO);
         }
+        // A heap that swung out while it was lowered goes where it was put, as a whole.
+        for ((_, sim), script) in self.sims.iter_mut().zip(&scripts) {
+            if let Script::Lowered { to, .. } = script {
+                let total: f32 = sim.mass.iter().sum();
+                let middle: Vec3 = sim
+                    .x
+                    .iter()
+                    .zip(&sim.mass)
+                    .map(|(x, m)| *x * *m)
+                    .sum::<Vec3>()
+                    / total;
+                sim.shift(Vec3::new(to.x - middle.x, to.y - middle.y, 0.0));
+            }
+        }
         // Until everything lies still, or for a while longer: the rest moves on in the world.
         for _ in 0..(SETTLE_MORE_S / h) as usize {
             if self.sims.iter().all(|(_, s)| s.asleep) {
