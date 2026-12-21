@@ -911,7 +911,11 @@ fn touch_parents(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
                     .with_geomname1(&format!("{prefix}{}/{}", child.name, own.name))
                     .with_geomname2(&format!("{prefix}{}/{}", def.name, other.name))
                     .with_condim(3)
-                    .with_friction([friction, friction, 0.005, 0.0001, 0.0001]);
+                    .with_friction([friction, friction, 0.005, 0.0001, 0.0001])
+                    // MuJoCo's default softness scales with the light child's mass: a jaw that a fallen robot lies
+                    // on went 2 cm into its stop. Nearly hard, as the engine's dry friction, it gives about 0.3 mm at 1 kN.
+                    .with_solref([2.0 / PHYSICS_HZ, 1.0])
+                    .with_solimp([0.9999, 0.9999, 0.001, 0.5, 2.0]);
             }
         }
         touch_parents(spec, child, prefix);
