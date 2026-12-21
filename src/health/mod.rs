@@ -10,9 +10,10 @@ use bevy::prelude::*;
 
 use crate::assembly::Netlist;
 use crate::catalog::{HeatSpec, Limits, Model, PartSpec, Strength};
+use crate::circuit::Clutch;
 use crate::scene::{BodyDef, JointDef, Shape};
-use crate::sim::{Data, ModelIds};
-use damage::{Peaks, Section, bounds, fatigue, shock_mps, shocked, solid};
+use crate::sim::{Data, ModelIds, clutch_name, horn};
+use damage::{Peaks, Section, bounds, fatigue, shock_mps, shocked, solid, structure};
 pub(crate) use heat::to_air;
 use heat::{COPPER_PER_K, Lump, MAGNET_PER_K, ROOM_C, ageing, softened, surface};
 
@@ -199,6 +200,16 @@ pub(crate) struct GearSpec {
     pub phases: f32,
     /// What the winding withstands for long.
     pub continuous_a: Option<f32>,
+    pub clutch: Option<Clutch>,
+}
+
+/// A clutch between gears and joint, as the model has it.
+struct GearClutch {
+    slip_nm: f32,
+    life_turns: f32,
+    tendon: usize,
+    /// Of the joint; the gear's own is the horn's.
+    joint_dof: usize,
 }
 
 struct Gear {
@@ -212,6 +223,7 @@ struct Gear {
     full_speed: f32,
     life_s: f64,
     teeth: Peaks,
+    clutch: Option<GearClutch>,
 }
 
 #[derive(Default)]
@@ -314,10 +326,12 @@ impl Link {
                 .filter(solid)
                 .filter_map(|g| Some((g, bounds(g)?.1)))
         };
-        let largest = boxes().max_by(|a, b| {
-            let volume = |size: Vec3| size.element_product();
-            volume(a.1).total_cmp(&volume(b.1))
-        });
+        let largest = structure(def)
+            .filter_map(|g| Some((g, bounds(g)?.1)))
+            .max_by(|a, b| {
+                let volume = |size: Vec3| size.element_product();
+                volume(a.1).total_cmp(&volume(b.1))
+            });
         let body = Section::near(
             def,
             largest.map_or(Vec3::ZERO, |l| l.0.pose.translation),
@@ -603,7 +617,19 @@ impl Health {
             .into_iter()
             .filter_map(|gear| {
                 let body = ids.body(&gear.body)?;
-                let joint = ids.joint_of(&gear.body)?;
+                let clutch = match gear.clutch {
+                    Some(c) => Some(GearClutch {
+                        slip_nm: c.slip_nm,
+                        life_turns: c.life_turns,
+                        tendon: ids.tendon(&clutch_name(&gear.body))?,
+                        joint_dof: model.jnt_dofadr()[ids.joint_of(&gear.body)?] as usize,
+                    }),
+                    None => None,
+                };
+                let joint = match clutch {
+                    Some(_) => ids.joint_of(&horn(&gear.body))?,
+                    None => ids.joint_of(&gear.body)?,
+                };
                 self.wind(&gear, &netlist.parts[gear.motor].1);
                 let range = model.jnt_range()[joint];
                 let limited = range[0] < range[1];
@@ -618,6 +644,7 @@ impl Health {
                     full_speed: gear.full_speed,
                     life_s: f64::from(gear.life_h) * 3600.0,
                     teeth: Peaks::default(),
+                    clutch,
                 })
             })
             .collect();
@@ -738,14 +765,37 @@ impl Health {
             fatigue_exponent: 8.0,
             ..default()
         };
+        // SAFETY: the rows of the last step.
+        let (efc_force, tendon_efc) = unsafe { (data.efc_force(), data.tendon_efcadr()) };
         for gear in &mut self.gears {
-            let angle = data.qpos()[gear.qpos] as f32;
-            let free = gear.limits.is_none_or(|(l, h)| angle > l && angle < h);
-            let link = &self.links[gear.link];
-            let Some(joint) = link.hinge.filter(|_| free) else {
-                continue;
+            let torque = match &gear.clutch {
+                // The gears take what the clutch passes on; what it slips warms the motor and wears the clutch.
+                Some(clutch) => {
+                    let row = tendon_efc[clutch.tendon];
+                    let passed = if row < 0 {
+                        0.0
+                    } else {
+                        efc_force[row as usize].abs() as f32
+                    };
+                    let slip = (data.qvel()[clutch.joint_dof] - data.qvel()[gear.dof]).abs() as f32;
+                    if passed >= 0.9 * clutch.slip_nm {
+                        self.parts[gear.motor].heat_j += passed * slip * dt;
+                        let turns = f64::from(slip * dt) / std::f64::consts::TAU;
+                        self.items[gear.motor]
+                            .hurt(Cause::Wear, turns / f64::from(clutch.life_turns));
+                    }
+                    passed
+                }
+                None => {
+                    let angle = data.qpos()[gear.qpos] as f32;
+                    let free = gear.limits.is_none_or(|(l, h)| angle > l && angle < h);
+                    let link = &self.links[gear.link];
+                    let Some(joint) = link.hinge.filter(|_| free) else {
+                        continue;
+                    };
+                    link.moment.dot(vec(&data.xaxis()[joint])).abs()
+                }
             };
-            let torque = link.moment.dot(vec(&data.xaxis()[joint])).abs();
             let turned = f64::from(data.qvel()[gear.dof].abs() as f32 / gear.full_speed * dt);
             let item = &mut self.items[gear.motor];
             let load = torque / gear.breaking_nm;

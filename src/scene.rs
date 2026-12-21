@@ -89,6 +89,9 @@ pub struct GeomDef {
     /// rolling resistance coefficient of `rolling_m / r`. 0 (the default) for hard floors. Carpet sets
     /// [`CARPET_ROLLING_M`] on its geoms.
     pub rolling_m: f32,
+    /// A part that the body carries, such as a bearing or a motor: it weighs and collides, but it is not the
+    /// structure whose sections [`crate::health`] judges, unless the body has nothing else.
+    pub carried: bool,
 }
 
 /// Rolling resistance of a pile carpet, as a length (est.): a baseball (r 3.7 cm) rolls on it with a
@@ -118,6 +121,7 @@ impl GeomDef {
             touches_parent: false,
             hidden: false,
             rolling_m: 0.0,
+            carried: false,
         }
     }
 

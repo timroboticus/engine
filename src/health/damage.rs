@@ -76,14 +76,21 @@ pub(crate) fn solid(geom: &&GeomDef) -> bool {
     geom.collides || geom.mass_kg > 0.0
 }
 
+/// The shapes that hold a body together: the solid ones, without the parts that it carries unless it has
+/// nothing else. A bearing on a hinge carries the load into the link; it is not a beam of steel.
+pub(crate) fn structure(body: &BodyDef) -> impl Iterator<Item = &GeomDef> {
+    let only_parts = body.geoms.iter().filter(solid).all(|g| g.carried);
+    body.geoms
+        .iter()
+        .filter(solid)
+        .filter(move |g| only_parts || !g.carried)
+}
+
 impl Section {
     /// Of the piece of `body` that is nearest to `point`: across its longest side, through as much material as
     /// its weight tells. `own_kg` is what the body weighs without the parts in it.
     pub fn near(body: &BodyDef, point: Vec3, own_kg: f32) -> Option<Self> {
-        let boxes: Vec<_> = body
-            .geoms
-            .iter()
-            .filter(solid)
+        let boxes: Vec<_> = structure(body)
             .filter_map(|g| Some((g, bounds(g)?)))
             .collect();
         let away = |&(middle, size): &(Vec3, Vec3)| {
@@ -150,5 +157,29 @@ mod tests {
     #[test]
     fn electronics_survive_a_fall_from_their_test() {
         assert!((shock_mps((1500.0, 0.5)) - 4.68).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_bearing_at_the_hinge_is_not_the_links_section() {
+        use crate::scene::{JointDef, Shape};
+        let made_of = |id: &str| MaterialSpec {
+            id: id.into(),
+            density_kg_m3: 1000.0,
+            ..default()
+        };
+        let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
+        let bar = Shape::Box(Vec3::new(0.01, 0.01, 0.1));
+        let bar = GeomDef::new("bar", bar, 0.01, made_of("pla"));
+        arm.geoms.push(bar.at(Transform::from_xyz(0.0, 0.0, -0.05)));
+        let mut bearing = GeomDef::new(
+            "bearing",
+            Shape::Box(Vec3::splat(0.019)),
+            0.009,
+            made_of("steel"),
+        );
+        bearing.carried = true;
+        arm.geoms.push(bearing);
+        let section = Section::near(&arm, Vec3::ZERO, 0.019).unwrap();
+        assert_eq!(section.material.id, "pla");
     }
 }

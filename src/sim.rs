@@ -385,6 +385,11 @@ impl ModelIds<'_> {
             .name_to_id(MjtObjBase::mjOBJ_JOINT, &format!("{}{body}", self.prefix))
     }
 
+    pub fn tendon(&self, name: &str) -> Option<usize> {
+        self.model
+            .name_to_id(MjtObjBase::mjOBJ_TENDON, &format!("{}{name}", self.prefix))
+    }
+
     pub fn actuator(&self, name: &str) -> Option<usize> {
         self.model.name_to_id(
             MjtObjBase::mjOBJ_ACTUATOR,
@@ -729,7 +734,26 @@ fn register_bodies(
 }
 
 /// Extra armature, dry friction and damping per hinge body name, from motors coupled to it.
-pub(crate) type JointExtras = BTreeMap<String, (f32, f32, f32)>;
+/// What a motor adds to the joint that it turns.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct JointExtra {
+    pub armature: f32,
+    pub friction: f32,
+    pub damping: f32,
+    /// A clutch between the motor and the joint, slipping at this torque: the motor then turns a horn of its own.
+    pub clutch_nm: Option<f32>,
+}
+
+pub(crate) type JointExtras = BTreeMap<String, JointExtra>;
+
+/// The body and joint of a clutch's gear side, beside the body that it turns.
+pub(crate) fn horn(body: &str) -> String {
+    format!("{body} horn")
+}
+
+pub(crate) fn clutch_name(body: &str) -> String {
+    format!("{body} clutch")
+}
 
 fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExtras) {
     let name = format!("{prefix}{}", def.name);
@@ -744,6 +768,7 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
             .with_fullinertia(inertia_to_mj(inertial.inertia_kg_m2))
             .with_explicitinertial(true);
     }
+    let mut horn_of = None;
     match &def.joint {
         JointDef::Fixed => {}
         JointDef::Free => {
@@ -759,16 +784,20 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
             limits_rad,
             start_rad: _,
         } => {
-            let (extra_armature, extra_friction, extra_damping) =
-                extras.get(&def.name).copied().unwrap_or_default();
+            let extra = extras.get(&def.name).copied().unwrap_or_default();
+            // With a clutch, the motor's share goes to a horn of its own on the same axis.
+            let (on_joint, on_horn) = match extra.clutch_nm {
+                Some(_) => (JointExtra::default(), Some(extra)),
+                None => (extra, None),
+            };
             let joint = body
                 .add_joint()
                 .with_name(&name)
                 .with_type(MjtJoint::mjJNT_HINGE)
                 .with_axis(vec_to_mj(*axis))
-                .with_armature((armature + extra_armature) as f64)
-                .with_damping([(damping + extra_damping) as f64, 0.0, 0.0])
-                .with_frictionloss((frictionloss + extra_friction) as f64)
+                .with_armature((armature + on_joint.armature) as f64)
+                .with_damping([(damping + on_joint.damping) as f64, 0.0, 0.0])
+                .with_frictionloss((frictionloss + on_joint.friction) as f64)
                 // MuJoCo's dry friction is a soft constraint that creeps under load. As stiff as it
                 // gets, it creeps about 9000 times slower than with the defaults.
                 .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
@@ -778,6 +807,7 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
                     .with_limited(MjtLimited::mjLIMITED_TRUE)
                     .with_range([low as f64, high as f64]);
             }
+            horn_of = on_horn.map(|extra| (extra, *axis));
         }
         JointDef::Ball { damping } => {
             body.add_joint()
@@ -815,6 +845,27 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
     }
     for child in &def.children {
         add_body(body, child, prefix, extras);
+    }
+    if let Some((extra, axis)) = horn_of {
+        let horn = format!("{prefix}{}", horn(&def.name));
+        // The horn's own mass is in the body it turns; MuJoCo wants some.
+        parent
+            .add_body()
+            .with_name(&horn)
+            .with_pos(vec_to_mj(def.pose.translation))
+            .with_quat(quat_to_mj(def.pose.rotation))
+            .with_mass(1e-4)
+            .with_fullinertia([1e-9, 1e-9, 1e-9, 0.0, 0.0, 0.0])
+            .with_explicitinertial(true)
+            .add_joint()
+            .with_name(&horn)
+            .with_type(MjtJoint::mjJNT_HINGE)
+            .with_axis(vec_to_mj(axis))
+            .with_armature(extra.armature as f64)
+            .with_damping([extra.damping as f64, 0.0, 0.0])
+            .with_frictionloss(extra.friction as f64)
+            .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
+            .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
     }
 }
 
@@ -1020,10 +1071,12 @@ fn bend_joints(ids: &ModelIds, def: &BodyDef, data: &mut Data) {
         JointDef::Slide { start_m, .. } => Some(start_m),
         _ => None,
     };
-    if let Some(start) = start
-        && let Some(joint) = ids.joint_of(&def.name)
-    {
-        data.qpos_mut()[ids.model.jnt_qposadr()[joint] as usize] = f64::from(start);
+    if let Some(start) = start {
+        for name in [def.name.clone(), horn(&def.name)] {
+            if let Some(joint) = ids.joint_of(&name) {
+                data.qpos_mut()[ids.model.jnt_qposadr()[joint] as usize] = f64::from(start);
+            }
+        }
     }
     for child in &def.children {
         bend_joints(ids, child, data);

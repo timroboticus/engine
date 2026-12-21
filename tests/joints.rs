@@ -150,6 +150,7 @@ fn run(
         peak_channel: Some(4),
         channel: 3,
         by_speed: false,
+        clutch: None,
     };
     circuit.mount_joint("drive", "arm", control).unwrap();
     let on_its_side = Transform::from_rotation(Quat::from_rotation_z(0.5));
@@ -284,7 +285,7 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let servo = net.part("servo").unwrap().0;
 
-    let hold = |mass_kg: f32, target: f32, by_speed: bool| {
+    let hold_clutched = |mass_kg: f32, target: f32, by_speed: bool, clutch: Option<Clutch>| {
         let up = Transform::from_xyz(0.0, 1.0, 0.0);
         let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
         let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
@@ -305,6 +306,7 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
             peak_channel: None,
             channel: 3,
             by_speed,
+            clutch,
         };
         circuit.mount_joint("servo", "arm", control).unwrap();
         let program = Hold {
@@ -320,8 +322,25 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
         for _ in 0..180 {
             app.update();
         }
-        let state = &app.world().get::<Circuit>(robot).unwrap().state;
-        (state.joints[&servo].angle_rad, state.motors[&servo])
+        let circuit = app.world().get::<Circuit>(robot).unwrap();
+        let arm = app
+            .world()
+            .resource::<Physics>()
+            .hinge(robot, "arm")
+            .unwrap()
+            .0;
+        let item = circuit.health.item("servo").unwrap().clone();
+        let state = &circuit.state;
+        (
+            state.joints[&servo].angle_rad,
+            state.motors[&servo],
+            arm,
+            item,
+        )
+    };
+    let hold = |mass_kg: f32, target: f32, by_speed: bool| {
+        let (angle, motor, ..) = hold_clutched(mass_kg, target, by_speed, None);
+        (angle, motor)
     };
     let (sag, motor) = hold(0.5, 0.0, false);
     assert!((-0.07..-0.02).contains(&sag), "{sag} rad");
@@ -334,6 +353,28 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
         "{} rad/s, {angle} rad",
         motor.speed_rad_s
     );
+
+    // 0.49 N·m on the joint: a clutch of 1 N·m holds it as the gears would, one of 0.2 N·m lets it fall while the
+    // servo holds its horn, and its gears take no more than the clutch passes on.
+    let clutch = |slip_nm| {
+        Some(Clutch {
+            slip_nm,
+            life_turns: 1e4,
+        })
+    };
+    let (angle, _, arm, servo_item) = hold_clutched(0.5, 0.0, false, clutch(1.0));
+    assert!(
+        (-0.07..-0.02).contains(&angle) && (arm - angle).abs() < 0.01,
+        "{angle}, {arm} rad"
+    );
+    assert!(servo_item.damage[Cause::Wear as usize] < 1e-7);
+    let (angle, _, arm, servo_item) = hold_clutched(0.5, 0.0, false, clutch(0.2));
+    assert!(
+        angle.abs() < 0.05 && arm < -1.0,
+        "servo at {angle} rad, arm at {arm} rad"
+    );
+    assert!(servo_item.load < 0.2 / 3.0 * 1.1, "{}", servo_item.load);
+    assert!(servo_item.damage[Cause::Wear as usize] > 1e-5);
 }
 
 #[test]

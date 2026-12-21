@@ -16,7 +16,7 @@ use bevy::prelude::*;
 use mujoco_rs::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
-pub use joints::{JointControl, JointReading};
+pub use joints::{Clutch, JointControl, JointReading};
 pub use mcu::{Controller, McuIo, Radio};
 pub use motors::DcMotorParams;
 pub use program::{Program, ProgramIo};
@@ -30,7 +30,7 @@ use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
 use crate::health::{GearSpec, Health};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::scene::BodyDef;
-use crate::sim::{Data, JointExtras, ModelIds};
+use crate::sim::{Data, JointExtra, JointExtras, ModelIds, PHYSICS_HZ, clutch_name, horn};
 use crate::weather::Weather;
 use joints::JointMount;
 use motors::Drive;
@@ -336,12 +336,23 @@ impl Circuit {
             .iter()
             .filter_map(|m| {
                 let p = DcMotorParams::from_model(&self.netlist.parts[m.part].1.model)?;
-                Some((
-                    m.body.clone(),
-                    (p.reflected_inertia_kg_m2, p.friction_torque_nm, 0.0),
-                ))
+                let extras = JointExtra {
+                    armature: p.reflected_inertia_kg_m2,
+                    friction: p.friction_torque_nm,
+                    ..default()
+                };
+                Some((m.body.clone(), extras))
             })
-            .chain(self.joints.iter().map(|j| (j.body.clone(), j.extras())))
+            .chain(self.joints.iter().map(|j| {
+                let (armature, friction, damping) = j.extras();
+                let extras = JointExtra {
+                    armature,
+                    friction,
+                    damping,
+                    clutch_nm: j.clutch().map(|c| c.slip_nm),
+                };
+                (j.body.clone(), extras)
+            }))
             .collect()
     }
 
@@ -350,12 +361,30 @@ impl Circuit {
     }
 
     pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
-        let motors = self.motors.iter().map(|m| (m.part, &m.body));
-        for (part, body) in motors.chain(self.joints.iter().map(|j| (j.motor, &j.body))) {
+        let motors = self.motors.iter().map(|m| (m.part, m.body.clone()));
+        let joints = self.joints.iter().map(|j| match j.clutch() {
+            Some(_) => (j.motor, horn(&j.body)),
+            None => (j.motor, j.body.clone()),
+        });
+        for (part, body) in motors.chain(joints) {
             spec.add_actuator()
                 .with_name(&format!("{prefix}{}", self.name(part)))
                 .with_trntype(MjtTrn::mjTRN_JOINT)
                 .with_target(&format!("{prefix}{body}"));
+        }
+        for mount in &self.joints {
+            let Some(clutch) = mount.clutch() else {
+                continue;
+            };
+            // Its plates hold as dry friction on the turn of the joint against the gears' side.
+            let tendon = spec
+                .add_tendon()
+                .with_name(&format!("{prefix}{}", clutch_name(&mount.body)))
+                .with_frictionloss(f64::from(clutch.slip_nm))
+                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+            tendon.wrap_joint(&format!("{prefix}{}", mount.body), 1.0);
+            tendon.wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
         }
         for imu in &self.imu_mounts {
             let site = format!("{prefix}{}", self.name(imu.part));
@@ -423,6 +452,7 @@ impl Circuit {
                         .rated_torque_nm
                         .map_or(0.25 * stall_current_a, by_torque),
                 ),
+                clutch: None,
             })
         });
         motors
@@ -453,7 +483,10 @@ impl Circuit {
         let joints = self
             .joints
             .iter()
-            .map(|j| actuated(j.motor, &j.body))
+            .map(|j| match j.clutch() {
+                Some(_) => actuated(j.motor, &horn(&j.body)),
+                None => actuated(j.motor, &j.body),
+            })
             .collect();
         for (m, link) in self.motors.iter().zip(&motors) {
             if link.is_none() {
