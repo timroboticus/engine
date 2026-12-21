@@ -368,6 +368,16 @@ impl ModelIds<'_> {
             .name_to_id(MjtObjBase::mjOBJ_BODY, &format!("{}{name}", self.prefix))
     }
 
+    /// Of a shape of a body: one geom, or one per convex piece of a mesh.
+    pub fn geoms(&self, body: &str, geom: &str) -> Vec<usize> {
+        let name = format!("{}{body}/{geom}", self.prefix);
+        let id = |n: &str| self.model.name_to_id(MjtObjBase::mjOBJ_GEOM, n);
+        if let Some(g) = id(&name) {
+            return vec![g];
+        }
+        (0..).map_while(|i| id(&format!("{name}/{i}"))).collect()
+    }
+
     pub fn joint_of(&self, body: &str) -> Option<usize> {
         self.model
             .name_to_id(MjtObjBase::mjOBJ_JOINT, &format!("{}{body}", self.prefix))

@@ -43,7 +43,23 @@ const MATERIALS: &str = r#"[
     (id: "steel", density_kg_m3: 7850.0, friction: 0.6,
      heat: Some((specific_heat_j_per_kg_k: 490.0, conductivity_w_per_m_k: 50.0, softens_c: 800.0, max_c: 400.0)),
      strength: Some((tensile_mpa: 400.0, impact_kj_m2: 300.0, endurance: 0.4, fatigue_exponent: 10.0))),
+    (id: "tpu", density_kg_m3: 1210.0, friction: 0.6,
+     strength: Some((tensile_mpa: 25.0, impact_kj_m2: 100.0, endurance: 0.2, fatigue_exponent: 5.0))),
+    (id: "oak", density_kg_m3: 700.0, friction: 0.5),
 ]"#;
+
+fn catalog() -> PartCatalog {
+    let mut catalog = PartCatalog::default();
+    for text in [PACK, MCU, TOF, DRIVER, MOTOR] {
+        catalog.add_part_ron("part", text).unwrap();
+    }
+    catalog.add_materials_ron("materials", MATERIALS).unwrap();
+    catalog
+}
+
+fn material(id: &str) -> MaterialSpec {
+    catalog().materials[id].clone()
+}
 
 struct Full;
 
@@ -62,12 +78,21 @@ impl Rig {
     /// A trunk at `height_m` that can fall if `free`, with a motor that presses an arm of `length_m` and
     /// `arm_kg` against its stop.
     fn new(height_m: f32, free: bool, arm_kg: f32, length_m: f32, made_of: &str) -> Self {
-        let mut catalog = PartCatalog::default();
-        for text in [PACK, MCU, TOF, DRIVER, MOTOR] {
-            catalog.add_part_ron("part", text).unwrap();
-        }
-        catalog.add_materials_ron("materials", MATERIALS).unwrap();
-        let material = |id: &str| catalog.materials[id].clone();
+        let joint = if free {
+            JointDef::Free
+        } else {
+            JointDef::Fixed
+        };
+        let mut trunk = BodyDef::new("trunk", joint).at(Transform::from_xyz(0.0, height_m, 0.0));
+        let block = Shape::Box(Vec3::new(0.1, 0.02, 0.1));
+        trunk
+            .geoms
+            .push(GeomDef::solid("block", block, material("steel")));
+        Self::with_trunk(trunk, arm_kg, length_m, made_of)
+    }
+
+    fn with_trunk(mut trunk: BodyDef, arm_kg: f32, length_m: f32, made_of: &str) -> Self {
+        let catalog = catalog();
         let part = |name: &str| PartInstance {
             name: name.into(),
             part: name.into(),
@@ -91,16 +116,6 @@ impl Rig {
         let (netlist, report) = Netlist::build(&assembly, &catalog);
         let netlist = netlist.unwrap_or_else(|| panic!("{report}"));
 
-        let joint = if free {
-            JointDef::Free
-        } else {
-            JointDef::Fixed
-        };
-        let mut trunk = BodyDef::new("trunk", joint).at(Transform::from_xyz(0.0, height_m, 0.0));
-        let block = Shape::Box(Vec3::new(0.1, 0.02, 0.1));
-        trunk
-            .geoms
-            .push(GeomDef::solid("block", block, material("steel")));
         let mut hinge = JointDef::hinge(Vec3::X);
         if let JointDef::Hinge { limits_rad, .. } = &mut hinge {
             *limits_rad = Some((-0.01, 0.01));
@@ -125,7 +140,7 @@ impl Rig {
                 "floor",
                 Shape::Box(Vec3::new(4.0, 0.1, 4.0)),
                 0.0,
-                material("steel"),
+                material(if trunk.name == "knee" { "oak" } else { "steel" }),
             )),
             Transform::from_xyz(0.0, -0.05, 0.0),
         ));
@@ -291,4 +306,31 @@ fn casters_wear_with_load_and_distance() {
     let expected = lost_mm3 / f64::from(RADIUS_M * 1000.0).powi(2);
     let ratio = (after - before) / expected;
     assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
+}
+
+#[test]
+fn a_padded_knee_takes_its_blows_on_the_pad() {
+    // A shin of PLA kneels onto oak at 0.2 m/s, bare or with 5 mm of TPU below it.
+    let blow = |pad: bool| {
+        let below = if pad { 0.025 } else { 0.02 };
+        let fall = 0.2f32.powi(2) / (2.0 * 9.81);
+        let mut knee =
+            BodyDef::new("knee", JointDef::Free).at(Transform::from_xyz(0.0, below + fall, 0.0));
+        let shin = Shape::Box(Vec3::new(0.08, 0.04, 0.15));
+        knee.geoms
+            .push(GeomDef::solid("shin", shin, material("pla")));
+        if pad {
+            let sheet = Shape::Box(Vec3::new(0.06, 0.005, 0.06));
+            let at = Transform::from_xyz(0.0, -0.0225, 0.0);
+            knee.geoms
+                .push(GeomDef::solid("pad", sheet, material("tpu")).at(at));
+        }
+        let mut rig = Rig::with_trunk(knee, 0.01, 0.05, "steel");
+        rig.run(0.5).health.item("link:knee").unwrap().clone()
+    };
+    let (bare, padded) = (blow(false), blow(true));
+    let hit = |item: &engine::health::Item| item.damage[Cause::Hit as usize];
+    assert!(bare.load > 0.0, "{bare:?}");
+    assert!(padded.load < 0.5 * bare.load, "{padded:?} {bare:?}");
+    assert!(hit(&padded) < 0.01 * hit(&bare), "{padded:?} {bare:?}");
 }

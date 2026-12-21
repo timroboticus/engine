@@ -151,6 +151,8 @@ struct Link {
     hit_j: f32,
     hit_peak_j: f32,
     hit_over_s: f32,
+    /// Shapes of another material than the link's, such as a pad, that take the blows that strike them.
+    cushions: Vec<Cushion>,
     /// Parts that sit on it.
     carries: Vec<usize>,
     usual_speed: Option<Vec3>,
@@ -159,6 +161,19 @@ struct Link {
     area_m2: f32,
     length_m: f32,
     rollers: Vec<Roller>,
+}
+
+/// A shape of a softer and tougher material than its link, such as a pad of TPU on a printed shin. It takes
+/// the blows that strike it on its whole face, where the link itself would take them on a dent.
+struct Cushion {
+    name: String,
+    /// Its geoms in the model, once known.
+    geoms: Vec<usize>,
+    face_m2: f32,
+    strength: Strength,
+    hit_j: f32,
+    hit_peak_j: f32,
+    hit_over_s: f32,
 }
 
 /// A wheel or ball without a motor.
@@ -317,6 +332,29 @@ impl Link {
         let size = largest.map_or(Vec3::splat(0.01), |l| l.1);
         let material = largest.map(|l| &l.0.material);
         let heat = material.and_then(|m| m.heat).unwrap_or_default();
+        let strength = material.and_then(|m| m.strength).unwrap_or_default();
+        let cushions = def
+            .geoms
+            .iter()
+            .filter(|g| g.collides)
+            .filter_map(|g| {
+                let own = g.material.strength?;
+                let softer = own.tensile_mpa < strength.tensile_mpa;
+                (softer && own.impact_kj_m2 > strength.impact_kj_m2).then_some(())?;
+                let (_, size) = bounds(g)?;
+                let mut sides = size.to_array();
+                sides.sort_by(f32::total_cmp);
+                Some(Cushion {
+                    geoms: Vec::new(),
+                    name: g.name.clone(),
+                    face_m2: sides[1] * sides[2],
+                    strength: own,
+                    hit_j: 0.0,
+                    hit_peak_j: 0.0,
+                    hit_over_s: 0.0,
+                })
+            })
+            .collect();
         Self {
             body: 0,
             parent: parent.map(|p| p.0),
@@ -326,11 +364,12 @@ impl Link {
             moment: Vec3::ZERO,
             strain: Peaks::default(),
             hit_area_m2,
-            strength: material.and_then(|m| m.strength).unwrap_or_default(),
+            strength,
             heat,
             hit_j: 0.0,
             hit_peak_j: 0.0,
             hit_over_s: 0.0,
+            cushions,
             carries: Vec::new(),
             usual_speed: None,
             shock: Peaks::default(),
@@ -526,6 +565,9 @@ impl Health {
             let parent = parent.map(|p| (p, defs[p], own_kg(defs[p])));
             let mut link = Link::new(def, parent, own_kg(def));
             link.body = body;
+            for cushion in &mut link.cushions {
+                cushion.geoms = ids.geoms(&def.name, &cushion.name);
+            }
             if matches!(def.joint, JointDef::Hinge { .. }) {
                 link.hinge = ids.joint_of(&def.name);
             }
@@ -736,8 +778,16 @@ impl Health {
             }
             let force = data.contact_force(i)[0] as f32;
             let closing = -speeds[contact.efc_address as usize] as f32;
-            for (link, body) in links.into_iter().zip(touched) {
+            for ((link, body), geom) in links.into_iter().zip(touched).zip(contact.geom) {
                 let Some(link) = link else { continue };
+                let cushions = &mut self.links[link].cushions;
+                if let Some(c) = cushions
+                    .iter_mut()
+                    .find(|c| c.geoms.contains(&(geom as usize)))
+                {
+                    c.hit_j += 0.5 * force * closing * dt;
+                    continue;
+                }
                 took[link] += 0.5 * force * closing * dt;
                 let rollers = &mut self.links[link].rollers;
                 if let Some(roller) = rollers.iter_mut().find(|r| r.body == body) {
@@ -747,6 +797,25 @@ impl Health {
         }
         for (i, (link, took)) in self.links.iter_mut().zip(took).enumerate() {
             let item = &mut self.items[self.parts.len() + i];
+            for c in &mut link.cushions {
+                if c.hit_j == 0.0 && c.hit_peak_j == 0.0 {
+                    continue;
+                }
+                c.hit_j = c.hit_j.max(0.0);
+                if c.hit_j > c.hit_peak_j {
+                    c.hit_peak_j = c.hit_j;
+                    c.hit_over_s = 0.0;
+                    continue;
+                }
+                c.hit_over_s += dt;
+                if c.hit_over_s < HIT_ENDS_S {
+                    continue;
+                }
+                let load = (c.hit_peak_j / (c.strength.impact_kj_m2 * 1000.0 * c.face_m2)).sqrt();
+                item.feel(load);
+                item.hurt(Cause::Hit, fatigue(load, &c.strength));
+                (c.hit_j, c.hit_peak_j, c.hit_over_s) = (0.0, 0.0, 0.0);
+            }
             for roller in &link.rollers {
                 let spin = data.qvel()[roller.dofs.clone()].iter().map(|v| v * v);
                 let rolled = spin.sum::<f64>().sqrt() * f64::from(roller.radius_m * dt);
