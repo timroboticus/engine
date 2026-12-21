@@ -171,6 +171,8 @@ impl Plough {
 #[derive(Resource)]
 pub struct Dirt {
     pub kinds: Vec<DirtKind>,
+    /// Where scattered specks fall from: below the ceiling of a room.
+    pub drop_from_m: f32,
     grid: HashMap<IVec2, Vec<Entity>>,
     riding: Vec<Entity>,
     flying: Vec<Entity>,
@@ -184,6 +186,7 @@ impl Dirt {
     pub fn new(seed: u64) -> Self {
         Self {
             kinds: DirtKind::presets(),
+            drop_from_m: TOP_M,
             grid: HashMap::new(),
             riding: Vec::new(),
             flying: Vec::new(),
@@ -577,7 +580,7 @@ fn update(
 }
 
 fn spawn(commands: &mut Commands, dirt: &mut Dirt, physics: &mut Physics, kind: u16, xz: Vec2) {
-    let Some((at, on, local)) = land(physics, xz, TOP_M) else {
+    let Some((at, on, local)) = land(physics, xz, dirt.drop_from_m) else {
         return;
     };
     let speck = Speck {
