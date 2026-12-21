@@ -8,6 +8,8 @@ mod colliders;
 mod fabric;
 mod pattern;
 mod solver;
+#[cfg(test)]
+mod tests;
 pub(crate) mod view;
 
 use std::collections::HashMap;
@@ -28,7 +30,8 @@ use crate::sim::Data;
 use colliders::{Collider, Placed, place};
 use solver::{ClothSim, Env};
 
-thread_local! { static PROF: std::cell::RefCell<[f64; 5]> = const { std::cell::RefCell::new([0.0; 5]) }; }
+/// How many steps the forces on bodies take to follow the cloth.
+const FORCE_LAG_STEPS: f32 = 4.0;
 const GRAVITY: Vec3 = Vec3::new(0.0, 0.0, -9.81);
 
 /// How a garment is put down at its pose.
@@ -103,13 +106,22 @@ pub struct ClothShape {
 impl ClothShape {
     pub fn center_of_mass(&self) -> Vec3 {
         let total: f32 = self.mass_kg.iter().sum();
-        let sum: Vec3 = self.points.iter().zip(self.mass_kg.iter()).map(|(p, m)| *p * *m).sum();
+        let sum: Vec3 = self
+            .points
+            .iter()
+            .zip(self.mass_kg.iter())
+            .map(|(p, m)| *p * *m)
+            .sum();
         sum / total
     }
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
         let low = self.points.iter().copied().fold(Vec3::INFINITY, Vec3::min);
-        let high = self.points.iter().copied().fold(Vec3::NEG_INFINITY, Vec3::max);
+        let high = self
+            .points
+            .iter()
+            .copied()
+            .fold(Vec3::NEG_INFINITY, Vec3::max);
         (low, high)
     }
 }
@@ -122,7 +134,8 @@ pub(crate) struct ClothWorld {
     model: usize,
     placed: Vec<Placed>,
     qfrc: Vec<f64>,
-    pushed: bool,
+    /// Forces and torques on bodies (about their centre of mass), as MuJoCo gets them.
+    forces: Vec<(usize, Vec3, Vec3)>,
     faces: Vec<Face>,
     cells: Vec<(u64, u32)>,
     starts: Vec<usize>,
@@ -190,7 +203,9 @@ impl ClothWorld {
                 asleep: true,
                 touching: Vec::new(),
             };
-            world.entity_mut(entity).insert((shape, Transform::IDENTITY));
+            world
+                .entity_mut(entity)
+                .insert((shape, Transform::IDENTITY));
             self.sims.push((entity, sim));
         }
     }
@@ -216,7 +231,12 @@ impl ClothWorld {
         let mut hasher = DefaultHasher::new();
         for ((garment, pose), _) in garments.iter().zip(&sims) {
             (garment.kind, garment.fabric.name, garment.lay, garment.seed).hash(&mut hasher);
-            for x in pose.translation.to_array().iter().chain(&pose.rotation.to_array()) {
+            for x in pose
+                .translation
+                .to_array()
+                .iter()
+                .chain(&pose.rotation.to_array())
+            {
                 x.to_bits().hash(&mut hasher);
             }
         }
@@ -251,31 +271,47 @@ impl ClothWorld {
         done
     }
 
-    /// Adds the forces of cloth on bodies to MuJoCo's applied forces, before a step.
+    /// Adds the forces of cloth on bodies to MuJoCo's applied forces, before a step. Pressed cloth is as stiff
+    /// as a solid, which a force applied from outside MuJoCo can't follow from step to step; the forces
+    /// follow what the cloth gives over [`FORCE_LAG_STEPS`] steps.
     pub fn push(&mut self, data: &mut Data) {
-        let any = self.sims.iter().any(|(_, s)| !s.pushes.is_empty());
-        if !any && !self.pushed {
-            return;
-        }
-        self.pushed = any;
-        let nv = data.model().ffi().nv as usize;
-        self.qfrc.clear();
-        self.qfrc.resize(nv, 0.0);
-        let mut bodies: Vec<(usize, Vec3, Vec3)> = Vec::new();
+        let mut target: Vec<(usize, Vec3, Vec3)> = Vec::new();
         for (_, sim) in &self.sims {
             for push in &sim.pushes {
                 let center = Vec3::from_array(data.xipos()[push.body].map(|x| x as f32));
                 let torque = (push.at - center).cross(push.force);
-                match bodies.iter_mut().find(|b| b.0 == push.body) {
+                match target.iter_mut().find(|b| b.0 == push.body) {
                     Some(b) => {
                         b.1 += push.force;
                         b.2 += torque;
                     }
-                    None => bodies.push((push.body, push.force, torque)),
+                    None => target.push((push.body, push.force, torque)),
                 }
             }
         }
-        for (body, force, torque) in bodies {
+        if target.is_empty() && self.forces.is_empty() {
+            return;
+        }
+        for &(body, ..) in &target {
+            if !self.forces.iter().any(|f| f.0 == body) {
+                self.forces.push((body, Vec3::ZERO, Vec3::ZERO));
+            }
+        }
+        let share = 1.0 / FORCE_LAG_STEPS;
+        for (body, force, torque) in &mut self.forces {
+            let (f, t) = target
+                .iter()
+                .find(|b| b.0 == *body)
+                .map_or((Vec3::ZERO, Vec3::ZERO), |b| (b.1, b.2));
+            *force += (f - *force) * share;
+            *torque += (t - *torque) * share;
+        }
+        self.forces
+            .retain(|(_, f, t)| f.length() > 1e-4 || t.length() > 1e-6);
+        let nv = data.model().ffi().nv as usize;
+        self.qfrc.clear();
+        self.qfrc.resize(nv, 0.0);
+        for &(body, force, torque) in &self.forces {
             let center = data.xipos()[body];
             let f = force.to_array().map(f64::from);
             let t = torque.to_array().map(f64::from);
@@ -323,18 +359,13 @@ impl ClothWorld {
             colliders: &self.colliders,
             placed: &self.placed,
         };
-        let t0 = std::time::Instant::now();
         for (_, sim) in self.sims.iter_mut().filter(|(_, s)| !s.asleep) {
             sim.predict(&env);
         }
-        let t1 = std::time::Instant::now();
         for (_, sim) in self.sims.iter_mut().filter(|(_, s)| !s.asleep) {
-            sim.solve();
+            sim.solve(&env);
         }
-        let t2 = std::time::Instant::now();
-        self.cloth_contacts();
-        let t3 = std::time::Instant::now();
-        PROF.with(|p| { let mut p = p.borrow_mut(); p[0] += (t1-t0).as_secs_f64(); p[1] += (t2-t1).as_secs_f64(); p[2] += (t3-t2).as_secs_f64(); });
+        self.cloth_contacts(h);
         let env = Env {
             h,
             gravity: GRAVITY,
@@ -351,11 +382,10 @@ impl ClothWorld {
             sim.collide(&env);
             sim.finish(h);
         }
-        PROF.with(|p| { let mut p = p.borrow_mut(); p[3] += t3.elapsed().as_secs_f64(); p[4] += 1.0; if p[4] as usize % 3000 == 0 && std::env::var("CLOTH_PROFILE").is_ok() { eprintln!("prof {:?}", p.map(|x| x / p[4] * 1e6)); } });
     }
 
     /// Points against triangles, of the same garment and of others, on the side where they were.
-    fn cloth_contacts(&mut self) {
+    fn cloth_contacts(&mut self, h: f32) {
         let awake: Vec<usize> = (0..self.sims.len())
             .filter(|&s| !self.sims[s].1.asleep)
             .collect();
@@ -409,7 +439,10 @@ impl ClothWorld {
                 };
                 let id = self.faces.len() as u32;
                 self.faces.push(face);
-                let (lo, hi) = ((low / CELL_M).floor().as_ivec3(), (high / CELL_M).floor().as_ivec3());
+                let (lo, hi) = (
+                    (low / CELL_M).floor().as_ivec3(),
+                    (high / CELL_M).floor().as_ivec3(),
+                );
                 for i in lo.x..=hi.x {
                     for j in lo.y..=hi.y {
                         for k in lo.z..=hi.z {
@@ -487,14 +520,23 @@ impl ClothWorld {
                         }
                     });
                     let total = sim.w[i] + (0..3).map(|k| bary[k] * bary[k] * ws[k]).sum::<f32>();
-                    let along = side * n * short / total;
+                    // Both layers give, one after the other.
+                    let pa_per_m = sim
+                        .fabric
+                        .compression_pa_per_m()
+                        .min(other.fabric.compression_pa_per_m());
+                    let compliance = 1.0 / (pa_per_m * sim.area[i] * h * h);
+                    let solid = gap
+                        - (sim.fabric.solid_thickness_m() + other.fabric.solid_thickness_m()) / 2.0;
+                    let give = (short * total / (total + compliance)).max(short - solid);
+                    let along = side * n * give / total;
                     // Friction between the layers, as much as the push allows.
                     let moved_tri: Vec3 = (0..3)
                         .map(|k| bary[k] * (other.p[tri[k] as usize] - other.x[tri[k] as usize]))
                         .sum();
                     let slip = (q - sim.x[i]) - moved_tri;
                     let slip = slip - slip.dot(n) * n;
-                    let cap = sim.fabric.friction.max(other.fabric.friction) * short;
+                    let cap = sim.fabric.friction.max(other.fabric.friction) * give;
                     let len = slip.length();
                     let stop = if len <= cap { slip } else { slip * cap / len } / total;
                     self.hits.push((s, i, sim.w[i] * (along - stop)));
@@ -539,8 +581,16 @@ impl ClothWorld {
 
 /// How a garment is held while it is laid down.
 enum Script {
-    Free { seconds: f32 },
-    Lowered { point: u32, from: Vec3, to: Vec3, circle_m: f32, phase: f32 },
+    Free {
+        seconds: f32,
+    },
+    Lowered {
+        point: u32,
+        from: Vec3,
+        to: Vec3,
+        circle_m: f32,
+        phase: f32,
+    },
 }
 
 const HANG_S: f32 = 0.8;
@@ -608,9 +658,11 @@ fn start(garment: &Garment, pose: Transform, pattern: &pattern::Pattern) -> (Vec
             for fold in 0..times {
                 let axis = usize::from(fold % 2 == 1);
                 let mid = {
-                    let (lo, hi) = uv.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
-                        (lo.min(p[axis]), hi.max(p[axis]))
-                    });
+                    let (lo, hi) = uv
+                        .iter()
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                            (lo.min(p[axis]), hi.max(p[axis]))
+                        });
                     (lo + hi) / 2.0
                 };
                 for (p, l) in uv.iter_mut().zip(&mut level) {
@@ -627,7 +679,13 @@ fn start(garment: &Garment, pose: Transform, pattern: &pattern::Pattern) -> (Vec
             let points = uv
                 .iter()
                 .zip(&level)
-                .map(|(f, &l)| world(Vec3::new(f.x - mid.x, 0.002 + (l as f32 + 0.5) * t, mid.y - f.y)))
+                .map(|(f, &l)| {
+                    world(Vec3::new(
+                        f.x - mid.x,
+                        0.002 + (l as f32 + 0.5) * t,
+                        mid.y - f.y,
+                    ))
+                })
                 .collect();
             (points, Script::Free { seconds: 0.5 })
         }
@@ -645,7 +703,9 @@ fn start(garment: &Garment, pose: Transform, pattern: &pattern::Pattern) -> (Vec
             let pinned = pattern.flat[point as usize];
             let points: Vec<Vec3> = flat(lifted)
                 .into_iter()
-                .map(|p| p - (world(Vec3::new(pinned.x, lifted, -pinned.y)) - hold - Vec3::Z * lifted))
+                .map(|p| {
+                    p - (world(Vec3::new(pinned.x, lifted, -pinned.y)) - hold - Vec3::Z * lifted)
+                })
                 .collect();
             let script = Script::Lowered {
                 point,

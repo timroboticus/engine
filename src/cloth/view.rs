@@ -46,9 +46,10 @@ pub(crate) fn show_cloth(
             cull_mode: None,
             ..default()
         };
-        commands
-            .entity(entity)
-            .insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(materials.add(look))));
+        commands.entity(entity).insert((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(materials.add(look)),
+        ));
     }
     for (shape, mesh) in &moved {
         if let Some(mut mesh) = meshes.get_mut(&mesh.0) {

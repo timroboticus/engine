@@ -113,6 +113,51 @@ bodies of a world move exactly as without dirt.
 - About 39 ms of processor time per simulated second for 10⁶ specks on 16 m² with three tools working in them, 3 ms for 10⁵
   (`cargo run --release --example dirt_cost`). Cameras don't see specks yet.
 
+### Cloth (`cloth`)
+Clothes, towels and blankets as real cloth: a few hundred points each, simulated with XPBD (stretch and bending) at MuJoCo's
+960 Hz, beside MuJoCo rather than in it ([ADR 0030](https://github.com/timroboticus/robots/blob/main/docs/decisions/0030-cloth.md)).
+Cloth lies on, hangs over and is pushed by MuJoCo's geoms, and pushes back on their bodies with real forces; garments lie on each
+other. Fingers hold it by friction.
+- Spawn `(Garment::new(kind), Transform)` with `SimPlugin`. The pose is the middle of the garment laid out flat, its top (collar,
+  waist, open end) towards the pose's −Z and its front up. `.laid(Lay)`, `.colored(Color)`, `.seeded(u64)`; `fabric` can be
+  changed. Lays: `Flat` (dropped from 2 cm: a bed, a table, the floor), `Crumpled` (held by one point, lowered in circles and let
+  go; the seed decides how), `Folded(n)` (in half n times, then put down: a drawer, a shelf), `Hung` (falls over what is below the
+  pose: a chair's back, a rail; put the pose at its top).
+- At the first update after spawning, the engine lays the garment down: it simulates the lay for a few seconds against what is
+  around it (about 1 s of processor time per garment), then the world starts. The result is kept per process (garment, pose, seed and the geoms around it), so a world that
+  starts again with the same seed costs nothing. Same seed, same heap.
+- The engine then adds `ClothShape { points, triangles, mass_kg, asleep, touching }` (Bevy frame) and sets the garment's
+  `Transform` to identity. `center_of_mass()`, `bounds()`. `touching`: bodies of trees it touched in the last update.
+- `GarmentKind` (`ALL`, `fabric()`), sizes of an adult's, laid flat:
+
+| Kind | Size | Fabric | Points | Mass |
+| --- | --- | --- | --- | --- |
+| `TShirt` | 0.54 × 0.72 m, two layers, open at hem, neck, sleeves | cotton jersey | 268 | 0.15 kg |
+| `Trousers` | 0.42 × 1.02 m, two layers, two legs | denim | 226 | 0.31 kg |
+| `Sock` | 0.09 × 0.24 m tube | sock knit | 52 | 0.02 kg |
+| `BathTowel` | 0.7 × 1.4 m | terry | 231 | 0.49 kg |
+| `HandTowel` | 0.5 × 0.9 m | terry | 209 | 0.23 kg |
+| `DishTowel` | 0.45 × 0.7 m | dish towel | 150 | 0.07 kg |
+| `Blanket` | 1.3 × 1.5 m throw | fleece | 224 | 0.49 kg |
+| `Pillowcase` | 0.5 × 0.6 m, open at one end | percale | 251 | 0.07 kg |
+
+- `Fabric { name, g_per_m2, thickness_m, pressed_thickness_m, stretch_n_per_m, bending_n_m, friction }`, as KES-FB measures
+  them: thickness at 50 Pa and at 5 kPa (KES-FB3), bending rigidity B per unit width (KES-FB2), stretch stiffness per unit width
+  in the small-strain range (KES-FB1), friction against itself. Presets `COTTON_JERSEY`, `TERRY`, `FLEECE`, `DENIM`, `PERCALE`,
+  `SOCK_KNIT`, `DISH_TOWEL`; the sources and which values are estimates are in ADR 0030. Cloth is pressed in linearly between
+  the two thicknesses, and no further than a third of its thickness.
+- Contacts: points against planes, boxes, spheres, capsules, cylinders, ellipsoids (as boxes) and convex meshes. Geoms with
+  `condim` 4 (grips, pads) touch the triangles, not only the points, and hold the place they touch until friction gives.
+  Garments touch themselves and each other.
+- Wind (`Weather::wind_mps`) and still air drag every triangle (flat plate, Cd 1.17).
+- A garment at rest for 0.5 s sleeps and costs nothing; it wakes when a body or another garment moves near it, or in wind.
+- `ViewerPlugin` draws garments. Robot cameras (`camera`) don't see them yet.
+- Costs, processor time per simulated second (`cargo run --release --example cloth -- --garments N --headless 10 [--wind 3]`):
+  asleep garments cost nothing measurable (10 garments: 2 ms, as without any); an awake T-shirt about 0.35 s, five awake
+  garments about 1.1 s. Garments are simulated one after the other on one thread.
+- Not modelled: tearing, wetness, stretch that differs along warp and weft, cloth on cloth friction that differs from the
+  fabric's own, and seams that are stiffer than the fabric.
+
 ### Arena (`arena`)
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
   optional `floor_material` / `obstacle_material`.

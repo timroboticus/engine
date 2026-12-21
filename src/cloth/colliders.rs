@@ -10,8 +10,14 @@ use crate::sim::Data;
 pub(crate) enum Form {
     Plane,
     Sphere(f32),
-    Capsule { radius: f32, half: f32 },
-    Cylinder { radius: f32, half: f32 },
+    Capsule {
+        radius: f32,
+        half: f32,
+    },
+    Cylinder {
+        radius: f32,
+        half: f32,
+    },
     Box(Vec3),
     /// Planes of a convex hull: outward normal and offset.
     Hull(Vec<Vec4>),
@@ -71,7 +77,9 @@ pub(crate) fn colliders(model: &MjModel) -> Vec<Collider> {
                 radius: size[0],
                 half: size[1],
             },
-            MjtGeomBase::mjGEOM_BOX | MjtGeomBase::mjGEOM_ELLIPSOID => Form::Box(Vec3::from_array(size)),
+            MjtGeomBase::mjGEOM_BOX | MjtGeomBase::mjGEOM_ELLIPSOID => {
+                Form::Box(Vec3::from_array(size))
+            }
             MjtGeomBase::mjGEOM_MESH => hull(model, model.geom_dataid()[g] as usize),
             _ => continue,
         };
@@ -245,10 +253,7 @@ pub(crate) fn place(
         }
         let moving = velocity.length() + spin.length() * c.rbound > 0.005;
         // MuJoCo's step leaves poses at its start; carried to its end.
-        let turned = Mat3::from_axis_angle(
-            spin.normalize_or(Vec3::Z),
-            spin.length() * h,
-        );
+        let turned = Mat3::from_axis_angle(spin.normalize_or(Vec3::Z), spin.length() * h);
         out.push(Placed {
             collider: i,
             pos: pos + velocity * h,
@@ -269,14 +274,18 @@ mod tests {
     fn distances_of_simple_shapes() {
         let b = Form::Box(Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(b.distance(Vec3::new(0.0, 0.0, 3.5)), (0.5, Vec3::Z));
-        assert_eq!(b.distance(Vec3::new(0.9, 0.0, 0.0)), (-0.1, Vec3::X));
+        let (d, n) = b.distance(Vec3::new(0.9, 0.0, 0.0));
+        assert!((d + 0.1).abs() < 1e-6 && n == Vec3::X);
         let c = Form::Cylinder {
             radius: 0.5,
             half: 1.0,
         };
         let (d, n) = c.distance(Vec3::new(0.0, 0.7, 0.0));
         assert!((d - 0.2).abs() < 1e-6 && n == Vec3::Y);
-        let hull = Form::Hull(vec![Vec4::new(0.0, 0.0, 1.0, 1.0), Vec4::new(0.0, 0.0, -1.0, 1.0)]);
+        let hull = Form::Hull(vec![
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+            Vec4::new(0.0, 0.0, -1.0, 1.0),
+        ]);
         assert_eq!(hull.distance(Vec3::new(5.0, 5.0, 0.5)), (-0.5, Vec3::Z));
     }
 }

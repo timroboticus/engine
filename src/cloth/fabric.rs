@@ -8,7 +8,7 @@ pub struct Fabric {
     pub g_per_m2: f32,
     /// At 0.5 gf/cm² (49 Pa), KES-FB3's T0.
     pub thickness_m: f32,
-    /// At 50 gf/cm² (4.9 kPa), KES-FB3's Tm. Pressing harder follows van Wyk's law, `P ∝ 1/T³`.
+    /// At 50 gf/cm² (4.9 kPa), KES-FB3's Tm.
     pub pressed_thickness_m: f32,
     /// Force per width for a strain of 1, from the start of the tensile curve (N/m).
     pub stretch_n_per_m: f32,
@@ -91,29 +91,13 @@ impl Fabric {
         friction: 0.6,
     };
 
-    /// Pressure (Pa) that squeezes the fabric to `thickness_m`: van Wyk's `P = c·(1/T³ − 1/T0³)`,
-    /// fitted to pass through 4.9 kPa at the pressed thickness. Fibres don't get thinner than a third
-    /// of the thickness at rest.
-    pub fn pressure_pa(&self, thickness_m: f32) -> f32 {
-        let t0 = self.thickness_m;
-        let t = thickness_m.max(t0 / 3.0);
-        if t >= t0 {
-            return 0.0;
-        }
-        let c = 4851.0 / (self.pressed_thickness_m.powi(-3) - t0.powi(-3));
-        c * (t.powi(-3) - t0.powi(-3))
+    /// Pressure per thinning (Pa/m), between KES-FB3's two points.
+    pub fn compression_pa_per_m(&self) -> f32 {
+        4851.0 / (self.thickness_m - self.pressed_thickness_m)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pressure_follows_the_lab_points() {
-        let f = Fabric::COTTON_JERSEY;
-        assert_eq!(f.pressure_pa(f.thickness_m), 0.0);
-        assert!((f.pressure_pa(f.pressed_thickness_m) - 4851.0).abs() < 1.0);
-        assert!(f.pressure_pa(0.0) > 30_000.0);
+    /// The fibres themselves, which don't give: a third of the thickness at rest (est.).
+    pub fn solid_thickness_m(&self) -> f32 {
+        self.thickness_m / 3.0
     }
 }

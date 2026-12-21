@@ -149,6 +149,11 @@ impl Physics {
         self.data.as_ref().map_or(0.0, |d| d.ffi().time)
     }
 
+    #[cfg(test)]
+    pub(crate) fn data_mut(&mut self) -> Option<&mut Data> {
+        self.data.as_mut()
+    }
+
     /// The compiled model, e.g. to save it as MJCF for inspection.
     pub fn model(&self) -> Option<&MjModel> {
         self.model.as_deref()
