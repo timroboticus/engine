@@ -97,3 +97,37 @@ fn a_drawer_runs_on_its_slide_to_its_stop() {
     assert!(run(12.0).abs() < 1e-4, "held by its runners");
     assert!((run(5.0) + 0.3).abs() < 0.002, "stops at its end");
 }
+
+#[test]
+fn a_thing_that_slides_on_a_pad_stops_as_friction_stops_it() {
+    // Shoved at 1 cm/s across a pad of friction 0.6, Coulomb stops it after v² / 2μg = 8.5 µm.
+    let mut app = headless_app(0);
+    let mut floor = slope(0.6);
+    floor.pad = Some(Pad {
+        patch_radius_m: 0.005,
+    });
+    app.world_mut()
+        .spawn((StaticGeom(floor), Transform::from_xyz(0.0, -0.05, 0.0)));
+    let mut block = BodyDef::new("block", JointDef::Free).at(Transform::from_xyz(0.0, 0.0255, 0.0));
+    block.geoms.push(GeomDef::new(
+        "block",
+        Shape::Box(Vec3::splat(0.05)),
+        0.2,
+        material(0.5),
+    ));
+    let block = app.world_mut().spawn(BodyTree(block)).id();
+    app.finish();
+    app.cleanup();
+    for _ in 0..15 {
+        app.update();
+    }
+    let start = app.world().get::<Transform>(block).unwrap().translation;
+    app.world_mut()
+        .resource_mut::<Physics>()
+        .shove(block, Vec3::new(0.01, 0.0, 0.0));
+    for _ in 0..60 {
+        app.update();
+    }
+    let slid = app.world().get::<Transform>(block).unwrap().translation.x - start.x;
+    assert!(slid > 0.0 && slid < 2.5e-5, "{slid}");
+}
