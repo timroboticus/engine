@@ -44,8 +44,8 @@ pub mod prelude {
     pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
     pub use crate::panels::{Mark, Panel, Panels};
     pub use crate::scene::{
-        BodyDef, BodyTree, GeomDef, Inertial, JointDef, Pad, Shape, SimBody, StaticGeom,
-        TreeBodies, ball_caster, omni_wheel,
+        BodyDef, BodyTree, CARPET_ROLLING_M, GeomDef, Inertial, JointDef, Pad, Shape, SimBody,
+        StaticGeom, TreeBodies, ball_caster, omni_wheel,
     };
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,

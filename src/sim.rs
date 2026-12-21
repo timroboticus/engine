@@ -14,12 +14,14 @@ use rand_chacha::ChaCha8Rng;
 use crate::arena::Floor;
 use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
+use crate::dirt::Carpet;
 use crate::health::DamageEffects;
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
 use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{
-    BodyDef, BodyTree, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom, TreeBodies,
+    BodyDef, BodyTree, CARPET_ROLLING_M, GeomDef, JointDef, Shape, SimBody, SpawnOrder, StaticGeom,
+    TreeBodies,
 };
 use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
@@ -425,7 +427,10 @@ fn describe(
     let statics: Placed<GeomDef> = static_entities
         .iter()
         .filter_map(|&e| {
-            let geom = world.get::<StaticGeom>(e)?.0.clone();
+            let mut geom = world.get::<StaticGeom>(e)?.0.clone();
+            if world.get::<Carpet>(e).is_some() && geom.rolling_m == 0.0 {
+                geom.rolling_m = CARPET_ROLLING_M;
+            }
             let pose = world.get::<Transform>(e).copied().unwrap_or_default();
             Some((e, geom, pose))
         })
@@ -459,6 +464,10 @@ fn describe(
             opt.impratio = 10.0;
             // Soft friction lets a held thing creep at a tenth of a millimetre per second; this
             // projection after each step removes nearly all of it.
+            opt.noslip_iterations = NOSLIP_ITERATIONS;
+        }
+        // Without it, rolling friction is a damper: a ball on carpet creeps down any slope.
+        if statics.iter().any(|(_, g, _)| g.rolling_m > 0.0) {
             opt.noslip_iterations = NOSLIP_ITERATIONS;
         }
     }
@@ -954,6 +963,11 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     }
     if geom.grips || geom.pad.is_some() {
         grip(g, geom.pad.is_some());
+    }
+    if geom.rolling_m > 0.0 {
+        // Its contacts resist twisting and rolling too; MuJoCo takes the larger of two geoms' condim.
+        g.with_condim(6)
+            .with_friction([friction[0], friction[1], geom.rolling_m as f64]);
     }
 }
 

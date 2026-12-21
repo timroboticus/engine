@@ -82,7 +82,16 @@ pub struct GeomDef {
     pub pad: Option<Pad>,
     /// Not drawn, because other geoms show what it looks like.
     pub hidden: bool,
+    /// How much it resists things rolling on it, as a length: a ball of radius r rolls on it as with a
+    /// rolling resistance coefficient of `rolling_m / r`. 0 (the default) for hard floors. Carpet sets
+    /// [`CARPET_ROLLING_M`] on its geoms.
+    pub rolling_m: f32,
 }
+
+/// Rolling resistance of a pile carpet, as a length (est.): a baseball (r 3.7 cm) rolls on it with a
+/// coefficient of 0.027 and stops after 2.6 m from 1 m/s; billiard cloth, thin and tight, has 0.005–0.015
+/// for its balls.
+pub const CARPET_ROLLING_M: f32 = 0.001;
 
 impl GeomDef {
     /// A colliding geom with the given mass.
@@ -104,6 +113,7 @@ impl GeomDef {
             grips: false,
             pad: None,
             hidden: false,
+            rolling_m: 0.0,
         }
     }
 

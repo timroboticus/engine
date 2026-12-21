@@ -109,7 +109,9 @@ bodies of a world move exactly as without dirt.
   takes a share per pass that grows with the push on that body over its area and shrinks as it fills (`held_kg`), and pushes
   the rest ahead; `Plough::new(at, half_size)` (a foot, a wheel) pushes what it meets. What one edge pushes is limited to a
   pile of 0.1 kg per metre; the rest passes under it.
-- `Carpet` on a `StaticGeom`: nozzles take 13 % per pass from it (EU 666/2013), cloths little.
+- `Carpet` on a `StaticGeom`: nozzles take 13 % per pass from it (EU 666/2013), cloths little, and
+  things roll on it as on pile: `GeomDef::rolling_m` defaults to `CARPET_ROLLING_M` (1 mm, a ball of
+  radius r with a rolling resistance of 1 mm / r). Any geom may set `rolling_m`.
 - In `Weather::visibility_m`, dust from the air settles on the `Floor` and what stands on it, at its fall speed.
 - Wind blows away the kinds it can lift, which then fly and land again.
 - About 39 ms of processor time per simulated second for 10⁶ specks on 16 m² with three tools working in them, 3 ms for 10⁵
