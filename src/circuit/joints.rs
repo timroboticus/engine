@@ -32,6 +32,20 @@ pub struct JointControl {
     /// stiffness then makes up for what it lags behind, as the integral part of a speed control does.
     #[serde(default)]
     pub by_speed: bool,
+    /// Between the servo's output and the joint, such as a slip-clutch horn. None: geared straight to it.
+    #[serde(default)]
+    pub clutch: Option<Clutch>,
+}
+
+/// A friction clutch between a motor's gears and its joint. It turns the joint with up to `slip_nm` and slips
+/// above, so that a blow that turns the joint harder doesn't reach the gears. While it slips it warms the motor
+/// and wears; the drive's encoder measures the gears' side, so a slip shifts the joint against its command.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct Clutch {
+    /// At the joint.
+    pub slip_nm: f32,
+    /// Turns that it slips before its plates are worn out, as the maker gives them.
+    pub life_turns: f32,
 }
 
 /// What a drive measures of its joint.
@@ -180,6 +194,10 @@ impl JointMount {
         })
     }
 
+    pub fn clutch(&self) -> Option<Clutch> {
+        self.control.clutch
+    }
+
     /// What the motor and its gears withstand.
     pub fn gear(&self, netlist: &Netlist) -> GearSpec {
         let spec = &netlist.parts[self.motor].1;
@@ -227,6 +245,7 @@ impl JointMount {
             resistance_ohm,
             phases,
             continuous_a: continuous.map(|nm| (nm + friction) / torque_constant),
+            clutch: self.control.clutch,
         }
     }
 

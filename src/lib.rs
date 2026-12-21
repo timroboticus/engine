@@ -34,7 +34,7 @@ pub mod prelude {
         HeatSpec, Level, Limits, MaterialSpec, Model, PartCatalog, PartSpec, Pin, Strength,
     };
     pub use crate::circuit::{
-        AmbientTemperature, Circuit, CircuitState, Controller, DcMotorParams, ImuReading,
+        AmbientTemperature, Circuit, CircuitState, Clutch, Controller, DcMotorParams, ImuReading,
         JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio, Tag, TagFormat,
         TagPicture, TagSeen, encoder_counts_per_rad,
     };

@@ -80,12 +80,18 @@ pub struct GeomDef {
     pub grips: bool,
     /// For fingers whose friction was measured against what they hold. See [`Pad`].
     pub pad: Option<Pad>,
+    /// It also touches the shapes of the parent body that are marked so, which bodies next to each other never do
+    /// otherwise: a finger that closes on a fixed one, which then stops it instead of the joint's limit.
+    pub touches_parent: bool,
     /// Not drawn, because other geoms show what it looks like.
     pub hidden: bool,
     /// How much it resists things rolling on it, as a length: a ball of radius r rolls on it as with a
     /// rolling resistance coefficient of `rolling_m / r`. 0 (the default) for hard floors. Carpet sets
     /// [`CARPET_ROLLING_M`] on its geoms.
     pub rolling_m: f32,
+    /// A part that the body carries, such as a bearing or a motor: it weighs and collides, but it is not the
+    /// structure whose sections [`crate::health`] judges, unless the body has nothing else.
+    pub carried: bool,
 }
 
 /// Rolling resistance of a pile carpet, as a length (est.): a baseball (r 3.7 cm) rolls on it with a
@@ -112,8 +118,10 @@ impl GeomDef {
             collides: true,
             grips: false,
             pad: None,
+            touches_parent: false,
             hidden: false,
             rolling_m: 0.0,
+            carried: false,
         }
     }
 

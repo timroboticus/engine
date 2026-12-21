@@ -89,6 +89,10 @@ What is simulated, in the Bevy frame:
   against about 1 mm with `grips` alone). A thing that slips on a pad stops within two steps once friction can hold it, as
   on a real pad, so a shaken hand doesn't let it slide on (a walking humanoid's mug: 1.2 mm in 10 s, not 26). For a round
   thing that lies along a pad, `patch_radius_m` about 3/8 of the length it touches. Worlds without pads are as before.
+- `GeomDef.touches_parent`: geoms of a body and of its parent that both have it touch each other, which bodies next to
+  each other never do otherwise; such as a finger whose tip stops on a fixed one. Worlds without it are as before.
+- `GeomDef.carried`: a part that the body carries, such as a bearing or a motor. It weighs and collides, but health
+  judges the body by its other solid shapes (their section and material), unless it has no others.
 - `GeomDef::textured(texture, side_m)`: repeats a texture over a box, every `side_m` meters.
 - `StaticGeom(GeomDef)`: a fixed geom at the entity's `Transform` (floors, walls).
 - Spawning trees or static geoms recompiles the world before the next step; bodies already
@@ -335,7 +339,12 @@ the value itself or `None`.
   velocity_rad_s, temperature_c }`. Not modelled: backlash, time on the bus, and power fed back into
   the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
   of 1: its figures are for its shaft. With `by_speed: true`, like a servo in its wheel mode, the number in `channel` is a speed in
-  rad/s, and the joint needs no limits.
+  rad/s, and the joint needs no limits. With `clutch: Some(Clutch { slip_nm, life_turns })`, a friction clutch
+  between the gears and the joint, such as a clutch horn on a servo: the motor turns a horn of its own (joint and
+  body `"<body> horn"`), which turns the joint through dry friction up to `slip_nm` and slips above it. The encoder
+  is on the horn, so a slip shifts the joint against its command. The gears take only what the clutch passes on;
+  slipping warms the motor (torque × slip speed) and wears it by the turns slipped over `life_turns`. Without a
+  clutch everything is as before.
 - `place(name, body)`: which body any other part sits on, whose shocks it feels and which it warms. Without it, motors
   sit with their drives and encoders on what holds their joint, and the rest on the trunk.
 - `set_program(computer, program)`: a `Program` on a computer, the counterpart of `Controller`:
@@ -399,6 +408,7 @@ designs and to teach a robot to be careful, not to promise hours.
 | `Hit` | links | energy that goes into a contact, against the material's impact strength |
 | `Shock` | parts | sudden change of speed, against that of the part's `shock` |
 | `Wear` | gears | (torque / rated)³ × turns / life |
+| `Wear` | clutches | turns slipped / `life_turns`, on the motor's part |
 | `Wear` | casters, rollers | load × distance rolled, at the wear rate of dry POM on steel, until 1 mm is gone |
 | `Heat` | all | life halves for every 10 K above `max_c`, and ends at `fails_c` |
 
