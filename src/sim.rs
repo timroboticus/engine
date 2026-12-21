@@ -1063,9 +1063,14 @@ fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut
 
 /// Adds the catches' forces to what else is applied (cloth's pushes, if any this step).
 fn hold(data: &mut Data, catches: &[(usize, usize, Catch)], added: bool) {
-    let at: Vec<f32> = catches
+    // Shut and still, the stop holds it: no force, so that the tree may sleep.
+    let at: Vec<Option<f32>> = catches
         .iter()
-        .map(|(qpos, ..)| data.qpos()[*qpos] as f32)
+        .map(|(qpos, dof, catch)| {
+            let at = data.qpos()[*qpos] as f32;
+            let still = data.qvel()[*dof].abs() < 1e-3;
+            (!(still && at / catch.within < 0.02)).then_some(at)
+        })
         .collect();
     let applied = data.qfrc_applied_mut();
     if !added {
@@ -1074,7 +1079,9 @@ fn hold(data: &mut Data, catches: &[(usize, usize, Catch)], added: bool) {
         }
     }
     for ((_, dof, catch), at) in catches.iter().zip(at) {
-        applied[*dof] += f64::from(catch.force(at));
+        if let Some(at) = at {
+            applied[*dof] += f64::from(catch.force(at));
+        }
     }
 }
 
