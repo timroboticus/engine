@@ -14,6 +14,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::arena::Floor;
 use crate::camera::{Film, Pose, Prim, Scene};
 use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
+use crate::cloth::ClothWorld;
 use crate::health::DamageEffects;
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
@@ -56,6 +57,7 @@ impl Plugin for SimPlugin {
             .init_resource::<Sky>()
             .init_resource::<Weather>()
             .init_resource::<DamageEffects>()
+            .init_resource::<ClothWorld>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
 }
@@ -145,6 +147,11 @@ impl Physics {
     /// Simulated time.
     pub fn time_s(&self) -> f64 {
         self.data.as_ref().map_or(0.0, |d| d.ffi().time)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_mut(&mut self) -> Option<&mut Data> {
+        self.data.as_mut()
     }
 
     /// The compiled model, e.g. to save it as MJCF for inspection.
@@ -1017,6 +1024,10 @@ pub(crate) fn step(world: &mut World) {
         let windy = wind != Vec3::ZERO;
         physics.catch_wind(world, windy);
         physics.film.haze_per_m = weather.haze_per_m();
+        let mut cloth = world.remove_resource::<ClothWorld>().unwrap_or_default();
+        if let (Some(model), Some(data)) = (&physics.model, &physics.data) {
+            cloth.adopt(world, model, data, dt as f32);
+        }
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
             let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
             for (_, mut circuit, _) in circuits.iter_mut(world) {
@@ -1035,7 +1046,13 @@ pub(crate) fn step(world: &mut World) {
                         sail.push(data, wind);
                     }
                 }
+                if cloth.active() {
+                    cloth.push(data);
+                }
                 data.step();
+                if cloth.active() {
+                    cloth.step(data, wind, dt as f32);
+                }
                 for (_, mut circuit, _) in circuits.iter_mut(world) {
                     circuit.after_step(data, ambient, dt as f32);
                 }
@@ -1057,6 +1074,8 @@ pub(crate) fn step(world: &mut World) {
                 }
             }
         });
+        cloth.sync(world, &physics.bodies);
+        world.insert_resource(cloth);
     });
     sync_transforms(world);
 }

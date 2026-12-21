@@ -7,6 +7,7 @@ pub mod assembly;
 pub mod camera;
 pub mod catalog;
 pub mod circuit;
+pub mod cloth;
 pub mod computer;
 pub mod dirt;
 pub mod health;
@@ -37,6 +38,7 @@ pub mod prelude {
         JointControl, JointReading, McuIo, MotorState, Program, ProgramIo, Radio, Tag, TagFormat,
         TagPicture, TagSeen, encoder_counts_per_rad,
     };
+    pub use crate::cloth::{ClothShape, Fabric, Garment, GarmentKind, Lay};
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
     pub use crate::dirt::{Carpet, Dirt, DirtKind, DirtPlugin, Nozzle, Plough, Speck, Wiper};
     pub use crate::health::{Cause, Damage, DamageEffects, Health, Wear, health_names};

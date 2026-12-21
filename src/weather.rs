@@ -12,7 +12,7 @@ use crate::mj::{quat_from_mj, vec_from_mj, vec_to_mj};
 use crate::scene::{BodyDef, GeomDef, Shape};
 use crate::sim::Data;
 
-const AIR_KG_M3: f32 = 1.2;
+pub(crate) const AIR_KG_M3: f32 = 1.2;
 const CD_CUBE: f32 = 1.05;
 const CD_SPHERE: f32 = 0.47;
 /// Length of gusts about a metre above the ground, and their default strength, from Dryden's model

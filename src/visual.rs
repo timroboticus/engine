@@ -79,6 +79,7 @@ impl Plugin for ViewerPlugin {
                 Update,
                 (
                     add_meshes,
+                    crate::cloth::view::show_cloth,
                     follow_target,
                     draw_sensor_rays,
                     draw_wind,
