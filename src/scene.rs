@@ -78,6 +78,8 @@ pub struct GeomDef {
     pub collides: bool,
     /// For fingers: what it touches also resists twisting, and hardly creeps out of a grasp.
     pub grips: bool,
+    /// For fingers whose friction was measured against what they hold. See [`Pad`].
+    pub pad: Option<Pad>,
     /// Not drawn, because other geoms show what it looks like.
     pub hidden: bool,
 }
@@ -100,6 +102,7 @@ impl GeomDef {
             texture: None,
             collides: true,
             grips: false,
+            pad: None,
             hidden: false,
         }
     }
@@ -126,6 +129,17 @@ impl GeomDef {
     }
 }
 
+/// A finger pad, which grips as `grips` does, and also:
+/// - its material's friction counts alone, instead of the higher of the two surfaces, so give it the
+///   friction of the pad against what it will hold;
+/// - it resists twisting as a flat patch of this radius does, with even pressure: 2/3 of friction times
+///   radius times the push;
+/// - friction in its world holds without creeping (MuJoCo's no-slip solver), which makes it slower.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pad {
+    pub patch_radius_m: f32,
+}
+
 /// How a body moves relative to its parent (the world for a root).
 #[derive(Clone, Debug, PartialEq)]
 pub enum JointDef {
@@ -149,6 +163,19 @@ pub enum JointDef {
     },
     /// Free rotation about the body origin.
     Ball { damping: f32 },
+    /// Movement along `axis` (body frame), such as a drawer on its runners.
+    Slide {
+        axis: Vec3,
+        damping: f32,
+        /// Dry friction force.
+        frictionloss: f32,
+        /// Pulls it back to 0, such as a drawer that closes by itself.
+        spring_n_per_m: f32,
+        /// Nearest and farthest place, where 0 is the pose in which the body is defined. Free if `None`.
+        limits_m: Option<(f32, f32)>,
+        /// Place at spawn.
+        start_m: f32,
+    },
 }
 
 impl JointDef {
