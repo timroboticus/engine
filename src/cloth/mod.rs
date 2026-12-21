@@ -17,6 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
+use bevy::tasks::{ComputeTaskPool, ParallelSlice, ParallelSliceMut, TaskPool};
 use mujoco_rs::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -124,6 +125,92 @@ impl ClothShape {
             .fold(Vec3::NEG_INFINITY, Vec3::max);
         (low, high)
     }
+
+    /// Places where two fingers can pinch the garment, highest first: its open edges (hems, cuffs), its folds
+    /// (where it bends over by more than a right angle) and its highest point. Only places that nothing of the
+    /// garment lies on within 3 cm.
+    pub fn grasp_points(&self) -> Vec<Grasp> {
+        let mut uses: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (t, tri) in self.triangles.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                uses.entry((a.min(b), a.max(b))).or_default().push(t);
+            }
+        }
+        let normal = |t: usize| {
+            let [a, b, c] = self.triangles[t].map(|i| self.points[i as usize]);
+            (b - a).cross(c - a).normalize_or_zero()
+        };
+        let free = |at: Vec3| {
+            !self
+                .points
+                .iter()
+                .any(|p| p.y > at.y + 0.01 && Vec2::new(p.x - at.x, p.z - at.z).length() < 0.03)
+        };
+        let mut found = Vec::new();
+        let mut edges: Vec<_> = uses.into_iter().collect();
+        edges.sort_by_key(|(e, _)| *e);
+        for ((a, b), tris) in edges {
+            let (pa, pb) = (self.points[a as usize], self.points[b as usize]);
+            let kind = match tris[..] {
+                [_] => GraspKind::Edge,
+                [t0, t1] if normal(t0).dot(normal(t1)) < 0.0 => {
+                    // A ridge, not a valley: the cloth on both sides goes down from it.
+                    let middle = (pa + pb) / 2.0;
+                    let other = |t: usize| {
+                        let tri = self.triangles[t];
+                        let far = tri
+                            .iter()
+                            .find(|&&v| v != a && v != b)
+                            .copied()
+                            .unwrap_or(a);
+                        self.points[far as usize]
+                    };
+                    if other(t0).y >= middle.y || other(t1).y >= middle.y {
+                        continue;
+                    }
+                    GraspKind::Fold
+                }
+                _ => continue,
+            };
+            let at = (pa + pb) / 2.0;
+            if free(at) {
+                found.push(Grasp {
+                    at,
+                    along: (pb - pa).normalize_or_zero(),
+                    kind,
+                });
+            }
+        }
+        if let Some(&top) = self.points.iter().max_by(|a, b| a.y.total_cmp(&b.y)) {
+            found.push(Grasp {
+                at: top,
+                along: Vec3::ZERO,
+                kind: GraspKind::Top,
+            });
+        }
+        found.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        found
+    }
+}
+
+/// Where fingers can pinch a garment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grasp {
+    pub at: Vec3,
+    /// Along the edge or the fold; zero at the top.
+    pub along: Vec3,
+    pub kind: GraspKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraspKind {
+    /// An open edge: a hem, a cuff, the end of a towel.
+    Edge,
+    /// Where the cloth folds over.
+    Fold,
+    /// The highest point.
+    Top,
 }
 
 /// All garments of a world.
@@ -140,7 +227,22 @@ pub(crate) struct ClothWorld {
     cells: Vec<(u64, u32)>,
     starts: Vec<usize>,
     sorted: Vec<u32>,
-    hits: Vec<(usize, usize, Vec3)>,
+    /// Garment, point, shift, and whether it begins a contact.
+    hits: Vec<(usize, usize, Vec3, bool)>,
+    colors: Vec<Vec3>,
+    /// Every garment on this thread, to check that threads change nothing.
+    pub(crate) serial: bool,
+    /// What cameras see, until a garment moves.
+    picture: Option<Arc<Vec<ClothLook>>>,
+}
+
+/// A garment as robot cameras see it: where its points are (Bevy frame), its triangles and its linear
+/// sRGB reflectance.
+#[derive(Clone, Debug)]
+pub(crate) struct ClothLook {
+    pub points: Vec<Vec3>,
+    pub triangles: Arc<Vec<[u32; 3]>>,
+    pub albedo: Vec3,
 }
 
 /// A triangle for cloth-to-cloth contacts in this step.
@@ -162,7 +264,8 @@ struct Face {
 const CELL_M: f32 = 0.05;
 const BUCKETS: usize = 1 << 13;
 
-type Settled = Arc<Vec<Vec<Vec3>>>;
+/// Where each garment's points ended, and whether it was still by then.
+type Settled = Arc<Vec<(Vec<Vec3>, bool)>>;
 
 /// Laid-down garments by what they are, where, and what is around them.
 static SETTLED: Mutex<Option<HashMap<u64, Settled>>> = Mutex::new(None);
@@ -180,7 +283,13 @@ impl ClothWorld {
             self.model = key;
             self.colliders = colliders::colliders(model);
         }
+        let before = self.sims.len();
+        let mut kept = self.sims.iter().map(|(e, _)| world.get_entity(*e).is_ok());
+        self.colors.retain(|_| kept.next().unwrap_or(false));
         self.sims.retain(|(e, _)| world.get_entity(*e).is_ok());
+        if self.sims.len() != before {
+            self.picture = None;
+        }
         let mut new: Vec<(SpawnOrder, Entity, Garment, Transform)> = world
             .query_filtered::<(&SpawnOrder, Entity, &Garment, &Transform), Without<ClothShape>>()
             .iter(world)
@@ -192,22 +301,46 @@ impl ClothWorld {
         new.sort_by_key(|n| n.0);
         let laid: Vec<(Garment, Transform)> = new.iter().map(|n| (n.2.clone(), n.3)).collect();
         let settled = self.lay_down(&laid, data, h);
-        for ((_, entity, garment, _), points) in new.into_iter().zip(settled.iter()) {
+        for ((_, entity, garment, _), (points, still)) in new.into_iter().zip(settled.iter()) {
             let pattern = garment.kind.cut().pattern(&garment.fabric);
             let mut sim = ClothSim::new(&pattern, garment.fabric.clone(), points.clone(), h);
-            sim.asleep = true;
+            sim.asleep = *still;
             let shape = ClothShape {
                 points: points.iter().map(|p| point_from_mj(*p)).collect(),
                 triangles: sim.triangles.clone(),
                 mass_kg: Arc::new(pattern.mass_kg.clone()),
-                asleep: true,
+                asleep: *still,
                 touching: Vec::new(),
             };
             world
                 .entity_mut(entity)
                 .insert((shape, Transform::IDENTITY));
             self.sims.push((entity, sim));
+            let c = garment.color.to_linear();
+            self.colors.push(Vec3::new(c.red, c.green, c.blue));
         }
+        self.picture = None;
+    }
+
+    /// The garments as they are now, for robot cameras.
+    pub fn picture(&mut self) -> Arc<Vec<ClothLook>> {
+        if self.sims.iter().any(|(_, s)| !s.asleep) {
+            self.picture = None;
+        }
+        self.picture
+            .get_or_insert_with(|| {
+                let looks = self.sims.iter().zip(&self.colors);
+                Arc::new(
+                    looks
+                        .map(|((_, sim), color)| ClothLook {
+                            points: sim.x.iter().map(|p| point_from_mj(*p)).collect(),
+                            triangles: sim.triangles.clone(),
+                            albedo: *color,
+                        })
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     fn lay_down(&mut self, garments: &[(Garment, Transform)], data: &Data, h: f32) -> Settled {
@@ -260,8 +393,29 @@ impl ClothWorld {
             }
             self.advance(h, Vec3::ZERO);
         }
+        // A heap that swung out while it was lowered goes where it was put, as a whole.
+        for ((_, sim), script) in self.sims.iter_mut().zip(&scripts) {
+            if let Script::Lowered { to, .. } = script {
+                let total: f32 = sim.mass.iter().sum();
+                let middle: Vec3 = sim
+                    .x
+                    .iter()
+                    .zip(&sim.mass)
+                    .map(|(x, m)| *x * *m)
+                    .sum::<Vec3>()
+                    / total;
+                sim.shift(Vec3::new(to.x - middle.x, to.y - middle.y, 0.0));
+            }
+        }
+        // Until everything lies still, or for a while longer: the rest moves on in the world.
+        for _ in 0..(SETTLE_MORE_S / h) as usize {
+            if self.sims.iter().all(|(_, s)| s.asleep) {
+                break;
+            }
+            self.advance(h, Vec3::ZERO);
+        }
         std::mem::swap(&mut self.sims, &mut sims);
-        let done: Settled = Arc::new(sims.into_iter().map(|(_, s)| s.x).collect());
+        let done: Settled = Arc::new(sims.into_iter().map(|(_, s)| (s.x, s.asleep)).collect());
         let mut cache = SETTLED.lock().unwrap();
         let cache = cache.get_or_insert_with(HashMap::new);
         if cache.len() >= SETTLED_KEPT {
@@ -333,7 +487,7 @@ impl ClothWorld {
         let moving: Vec<(Vec3, Vec3)> = self
             .sims
             .iter()
-            .filter(|(_, s)| !s.asleep && s.max_speed > 0.02)
+            .filter(|(_, s)| !s.asleep && s.strayed())
             .map(|(_, s)| s.region(0.01))
             .collect();
         for (_, sim) in &mut self.sims {
@@ -359,13 +513,14 @@ impl ClothWorld {
             colliders: &self.colliders,
             placed: &self.placed,
         };
-        for (_, sim) in self.sims.iter_mut().filter(|(_, s)| !s.asleep) {
-            sim.predict(&env);
-        }
-        for (_, sim) in self.sims.iter_mut().filter(|(_, s)| !s.asleep) {
-            sim.solve(&env);
-        }
-        self.cloth_contacts(h);
+        let parallel = self.sims.iter().filter(|(_, s)| !s.asleep).count() > 1 && !self.serial;
+        each(&mut self.sims, parallel, |sim| {
+            if !sim.asleep {
+                sim.predict(&env);
+                sim.solve(&env);
+            }
+        });
+        self.cloth_contacts(h, parallel);
         let env = Env {
             h,
             gravity: GRAVITY,
@@ -373,19 +528,19 @@ impl ClothWorld {
             colliders: &self.colliders,
             placed: &self.placed,
         };
-        for (_, sim) in self.sims.iter_mut() {
+        each(&mut self.sims, parallel, |sim| {
             if sim.asleep {
                 sim.pushes.clear();
                 sim.touched.clear();
-                continue;
+            } else {
+                sim.collide(&env);
+                sim.finish(h);
             }
-            sim.collide(&env);
-            sim.finish(h);
-        }
+        });
     }
 
     /// Points against triangles, of the same garment and of others, on the side where they were.
-    fn cloth_contacts(&mut self, h: f32) {
+    fn cloth_contacts(&mut self, h: f32, parallel: bool) {
         let awake: Vec<usize> = (0..self.sims.len())
             .filter(|&s| !self.sims[s].1.asleep)
             .collect();
@@ -468,17 +623,18 @@ impl ClothWorld {
             self.sorted[next[b as usize]] = id;
             next[b as usize] += 1;
         }
-        self.hits.clear();
-        for &s in &awake {
-            let sim = &self.sims[s].1;
+        let (sims, faces, sorted, starts) = (&self.sims, &self.faces, &self.sorted, &self.starts);
+        let hits_of = |s: usize| {
+            let mut hits = Vec::new();
+            let sim = &sims[s].1;
             for i in 0..sim.p.len() {
                 if sim.w[i] == 0.0 {
                     continue;
                 }
                 let q = sim.p[i];
                 let k = key(q);
-                for &id in &self.sorted[self.starts[k]..self.starts[k + 1]] {
-                    let f = &self.faces[id as usize];
+                for &id in &sorted[starts[k]..starts[k + 1]] {
+                    let f = &faces[id as usize];
                     if q.cmplt(f.low).any() || q.cmpgt(f.high).any() {
                         continue;
                     }
@@ -487,7 +643,7 @@ impl ClothWorld {
                     if s2 == s && tri.iter().any(|v| sim.ring[i].contains(v)) {
                         continue;
                     }
-                    let other = &self.sims[s2].1;
+                    let other = &sims[s2].1;
                     let gap = sim.radius + other.radius;
                     let (a, b, c, n, area2) = (f.a, f.b, f.c, f.n, f.area2);
                     let dist = (q - a).dot(n);
@@ -539,21 +695,53 @@ impl ClothWorld {
                     let cap = sim.fabric.friction.max(other.fabric.friction) * give;
                     let len = slip.length();
                     let stop = if len <= cap { slip } else { slip * cap / len } / total;
-                    self.hits.push((s, i, sim.w[i] * (along - stop)));
+                    hits.push((s, i, sim.w[i] * (along - stop), true));
                     for k in 0..3 {
                         if ws[k] > 0.0 {
                             let by = -bary[k] * ws[k] * (along - stop);
-                            self.hits.push((s2, tri[k] as usize, by));
+                            hits.push((s2, tri[k] as usize, by, false));
                         }
                     }
                 }
             }
+            hits
+        };
+        // Found in parallel, applied in the order of the garments: the same for any number of threads.
+        let found: Vec<Vec<(usize, usize, Vec3, bool)>> = if parallel {
+            awake.par_chunk_map(
+                ComputeTaskPool::get_or_init(TaskPool::default),
+                1,
+                |_, s| hits_of(s[0]),
+            )
+        } else {
+            awake.iter().map(|&s| hits_of(s)).collect()
+        };
+        self.hits.clear();
+        self.hits.extend(found.into_iter().flatten());
+        // Each contact moves both sides by as much, scaled down by the most contacts that any of its points
+        // has: like averaging, it doesn't overshoot, and unlike it, what one side gains the other loses.
+        let mut counts: Vec<Vec<u32>> = self.sims.iter().map(|_| Vec::new()).collect();
+        for &(s, i, ..) in &self.hits {
+            let n = &mut counts[s];
+            if n.is_empty() {
+                n.resize(self.sims[s].1.p.len(), 0);
+            }
+            n[i] += 1;
         }
-        for &(s, i, by) in &self.hits {
-            self.sims[s].1.shift_point(i, by);
-        }
-        for &s in &awake {
-            self.sims[s].1.settle_shifts();
+        let mut start = 0;
+        while start < self.hits.len() {
+            let end = (start + 1..self.hits.len())
+                .find(|&k| self.hits[k].3)
+                .unwrap_or(self.hits.len());
+            let most = self.hits[start..end]
+                .iter()
+                .map(|&(s, i, ..)| counts[s][i])
+                .max()
+                .unwrap_or(1) as f32;
+            for &(s, i, by, _) in &self.hits[start..end] {
+                self.sims[s].1.nudge(i, by / most);
+            }
+            start = end;
         }
     }
 
@@ -579,6 +767,30 @@ impl ClothWorld {
     }
 }
 
+/// Runs `f` on every garment, on Bevy's compute threads if `parallel`. Garments don't share anything here, so
+/// the results don't depend on the threads.
+fn each(
+    mut sims: &mut [(Entity, ClothSim)],
+    parallel: bool,
+    f: impl Fn(&mut ClothSim) + Send + Sync,
+) {
+    if parallel {
+        sims.par_chunk_map_mut(
+            ComputeTaskPool::get_or_init(TaskPool::default),
+            1,
+            |_, chunk| {
+                for (_, sim) in chunk {
+                    f(sim);
+                }
+            },
+        );
+    } else {
+        for (_, sim) in sims {
+            f(sim);
+        }
+    }
+}
+
 /// How a garment is held while it is laid down.
 enum Script {
     Free {
@@ -596,6 +808,7 @@ enum Script {
 const HANG_S: f32 = 0.8;
 const LOWER_MPS: f32 = 0.4;
 const SETTLE_S: f32 = 1.5;
+const SETTLE_MORE_S: f32 = 3.0;
 
 impl Script {
     fn lowering_s(from: Vec3, to: Vec3) -> f32 {

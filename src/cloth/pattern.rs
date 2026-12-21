@@ -12,7 +12,7 @@ use super::Fabric;
 pub enum GarmentKind {
     /// 0.54 m wide, 0.72 m long, short sleeves; cotton jersey.
     TShirt,
-    /// 0.42 m across the waist, 1.02 m long; denim.
+    /// 0.54 m across the hips, 1.02 m long; denim.
     Trousers,
     /// A tube 0.09 × 0.24 m, flat; sock knit.
     Sock,
@@ -26,10 +26,14 @@ pub enum GarmentKind {
     Blanket,
     /// 0.5 × 0.6 m, open at one end; percale.
     Pillowcase,
+    /// 0.56 m wide, 0.70 m long, long sleeves, zipped; padded.
+    Jacket,
+    /// 0.25 × 1.6 m; wool knit.
+    Scarf,
 }
 
 impl GarmentKind {
-    pub const ALL: [GarmentKind; 8] = [
+    pub const ALL: [GarmentKind; 10] = [
         Self::TShirt,
         Self::Trousers,
         Self::Sock,
@@ -38,6 +42,8 @@ impl GarmentKind {
         Self::DishTowel,
         Self::Blanket,
         Self::Pillowcase,
+        Self::Jacket,
+        Self::Scarf,
     ];
 
     pub fn fabric(self) -> Fabric {
@@ -49,6 +55,8 @@ impl GarmentKind {
             Self::DishTowel => Fabric::DISH_TOWEL,
             Self::Blanket => Fabric::FLEECE,
             Self::Pillowcase => Fabric::PERCALE,
+            Self::Jacket => Fabric::PADDED,
+            Self::Scarf => Fabric::WOOL_KNIT,
         }
     }
 
@@ -75,9 +83,9 @@ impl GarmentKind {
             },
             Self::Trousers => Cut {
                 spacing_m: 0.06,
-                cells: (7, 17),
-                panels: vec![(0, 0, 3, 12), (4, 0, 7, 12), (0, 12, 7, 17)],
-                openings: vec![(0, 17, 7, 17), (0, 0, 3, 0), (4, 0, 7, 0)],
+                cells: (9, 17),
+                panels: vec![(0, 0, 4, 12), (5, 0, 9, 12), (0, 12, 9, 17)],
+                openings: vec![(0, 17, 9, 17), (0, 0, 4, 0), (5, 0, 9, 0)],
                 layers: 2,
             },
             Self::Sock => Cut {
@@ -87,6 +95,19 @@ impl GarmentKind {
                 openings: vec![(0, 8, 3, 8)],
                 layers: 2,
             },
+            Self::Jacket => Cut {
+                spacing_m: 0.07,
+                cells: (24, 10),
+                panels: vec![(0, 8, 8, 10), (8, 0, 16, 10), (16, 8, 24, 10)],
+                openings: vec![
+                    (8, 0, 16, 0),
+                    (10, 10, 14, 10),
+                    (0, 8, 0, 10),
+                    (24, 8, 24, 10),
+                ],
+                layers: 2,
+            },
+            Self::Scarf => sheet(5, 32, 0.05),
             Self::BathTowel => sheet(10, 20, 0.07),
             Self::HandTowel => sheet(10, 18, 0.05),
             Self::DishTowel => sheet(9, 14, 0.05),
@@ -245,10 +266,13 @@ mod tests {
             assert!(p.flat.len() <= 300, "{kind:?}: {} points", p.flat.len());
             let (low, high) = match kind {
                 GarmentKind::TShirt => (0.12, 0.25),
-                GarmentKind::Trousers => (0.3, 0.8),
+                GarmentKind::Trousers => (0.4, 0.8),
+                GarmentKind::Jacket => (0.6, 1.2),
+                GarmentKind::Scarf => (0.1, 0.25),
                 GarmentKind::Sock => (0.01, 0.05),
                 GarmentKind::BathTowel => (0.4, 0.7),
-                GarmentKind::Blanket => (0.3, 0.7),
+                GarmentKind::Blanket => (0.6, 1.0),
+                GarmentKind::DishTowel => (0.05, 0.1),
                 _ => (0.03, 0.4),
             };
             assert!(mass > low && mass < high, "{kind:?}: {mass} kg");

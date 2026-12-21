@@ -190,11 +190,13 @@ fn main() {
         app.update();
         let laid = processor_s() - start;
         let start = processor_s();
+        let clock = std::time::Instant::now();
         let frames = (seconds * 60.0) as usize;
         for _ in 0..frames {
             app.update();
         }
         let ms = (processor_s() - start) * 1e3 / seconds as f64;
+        let clock_ms = clock.elapsed().as_secs_f64() * 1e3 / seconds as f64;
         let world = app.world_mut();
         let asleep = world
             .query::<&ClothShape>()
@@ -215,16 +217,17 @@ fn main() {
                     .map(|t| format!("[{},{},{}]", t[0], t[1], t[2]))
                     .collect();
                 out += &format!(
-                    "{{\"points\":[{}],\"triangles\":[{}]}}\n",
+                    "{{\"points\":[{}],\"triangles\":[{}],\"asleep\":{}}}\n",
                     points.join(","),
-                    tris.join(",")
+                    tris.join(","),
+                    shape.asleep
                 );
             }
             std::fs::write(path, out).unwrap();
         }
         let (rss, peak) = rss_mb();
         println!(
-            "laid down in {laid:.2} s; {ms:.1} ms per simulated second (processor time); {asleep} asleep; memory {rss:.0} MB, peak {peak:.0} MB"
+            "laid down in {laid:.2} s; per simulated second {ms:.1} ms of processor time, {clock_ms:.1} ms on the clock; {asleep} asleep; memory {rss:.0} MB, peak {peak:.0} MB"
         );
         return;
     }

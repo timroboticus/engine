@@ -172,7 +172,7 @@ impl Bounds {
     }
 }
 
-fn build_tree(vertices: &[Vertex], triangles: &mut [Triangle]) -> Vec<Node> {
+pub(crate) fn build_tree(vertices: &[Vertex], triangles: &mut [Triangle]) -> Vec<Node> {
     let bounds_of = |t: &Triangle| {
         let [a, b, c] = t.vertices.map(|v| vertices[v as usize].position);
         Bounds(a.min(b).min(c), a.max(b).max(c))

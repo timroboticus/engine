@@ -173,6 +173,8 @@ pub(crate) struct Film {
     pub scene: Option<Arc<Scene>>,
     /// Share of light that dust takes per metre.
     pub haze_per_m: f32,
+    /// Garments, if there are any.
+    pub cloth: Option<Arc<Vec<crate::cloth::ClothLook>>>,
     history: VecDeque<(f64, Vec<Pose>)>,
 }
 

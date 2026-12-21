@@ -91,6 +91,7 @@ fn shot(
         haze_per_m: 0.0,
         seed: 7,
         spec: Arc::new(spec),
+        cloth: None,
     }
 }
 
@@ -479,4 +480,32 @@ fn textures_are_upright_and_keep_their_brightness() {
             "tiled {tiled}: {above} and {below}"
         );
     }
+}
+
+#[test]
+fn cameras_see_cloth_where_it_is() {
+    let red = |at: Option<f32>| {
+        let shot = shot(vec![card()], vec![], sunny(810.0), DAYLIGHT);
+        let cloth = at.map(|z| {
+            let corner = |x: f32, y: f32| Vec3::new(x, y, z);
+            Arc::new(vec![crate::cloth::ClothLook {
+                points: vec![
+                    corner(-1.0, -1.0),
+                    corner(1.0, -1.0),
+                    corner(1.0, 1.0),
+                    corner(-1.0, 1.0),
+                ],
+                triangles: Arc::new(vec![[0, 1, 2], [0, 2, 3]]),
+                albedo: Vec3::new(0.6, 0.02, 0.02),
+            }])
+        });
+        let level = center(&zones(&Shot { cloth, ..shot }));
+        level.x / level.y
+    };
+    // Sensor levels, before white balance: relative to the grey card.
+    let grey = red(None);
+    let front = red(Some(-0.5)) / grey;
+    let behind = red(Some(0.5)) / grey;
+    assert!(front > 3.0, "a red cloth in front of the card: {front}");
+    assert!((behind - 1.0).abs() < 0.05, "behind the camera: {behind}");
 }

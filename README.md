@@ -132,40 +132,48 @@ other. Fingers hold it by friction.
 - Spawn `(Garment::new(kind), Transform)` with `SimPlugin`. The pose is the middle of the garment laid out flat, its top (collar,
   waist, open end) towards the pose's −Z and its front up. `.laid(Lay)`, `.colored(Color)`, `.seeded(u64)`; `fabric` can be
   changed. Lays: `Flat` (dropped from 2 cm: a bed, a table, the floor), `Crumpled` (held by one point, lowered in circles and let
-  go; the seed decides how), `Folded(n)` (in half n times, then put down: a drawer, a shelf), `Hung` (falls over what is below the
+  go; the seed decides how; the heap ends with its middle where the pose is), `Folded(n)` (in half n times, then put down: a drawer, a shelf), `Hung` (falls over what is below the
   pose: a chair's back, a rail; put the pose at its top).
 - At the first update after spawning, the engine lays the garment down: it simulates the lay for a few seconds against what is
-  around it (about 1 s of processor time per garment), then the world starts. The result is kept per process (garment, pose, seed and the geoms around it), so a world that
+  around it (about 1 s of processor time per garment), then up to 3 s more until it lies still; a garment still moving then (on a
+  steep slope) starts awake. The result is kept per process (garment, pose, seed and the geoms around it), so a world that
   starts again with the same seed costs nothing. Same seed, same heap.
 - The engine then adds `ClothShape { points, triangles, mass_kg, asleep, touching }` (Bevy frame) and sets the garment's
   `Transform` to identity. `center_of_mass()`, `bounds()`. `touching`: bodies of trees it touched in the last update.
+- `ClothShape::grasp_points() -> Vec<Grasp>`: places for a gripper to pinch, highest first. `Grasp { at, along, kind }`, `along`
+  the line of the edge or fold, `GraspKind::Edge` (a hem or a cut edge), `Fold` (a ridge where the cloth turns back under
+  itself) or `Top` (the highest point). Only places that no other cloth lies on are proposed.
 - `GarmentKind` (`ALL`, `fabric()`), sizes of an adult's, laid flat:
 
 | Kind | Size | Fabric | Points | Mass |
 | --- | --- | --- | --- | --- |
 | `TShirt` | 0.54 × 0.72 m, two layers, open at hem, neck, sleeves | cotton jersey | 268 | 0.15 kg |
-| `Trousers` | 0.42 × 1.02 m, two layers, two legs | denim | 226 | 0.31 kg |
+| `Trousers` | 0.54 × 1.02 m, two layers, two legs | denim | 298 | 0.45 kg |
 | `Sock` | 0.09 × 0.24 m tube | sock knit | 52 | 0.02 kg |
 | `BathTowel` | 0.7 × 1.4 m | terry | 231 | 0.49 kg |
 | `HandTowel` | 0.5 × 0.9 m | terry | 209 | 0.23 kg |
-| `DishTowel` | 0.45 × 0.7 m | dish towel | 150 | 0.07 kg |
-| `Blanket` | 1.3 × 1.5 m throw | fleece | 224 | 0.49 kg |
+| `DishTowel` | 0.45 × 0.7 m | dish towel | 150 | 0.08 kg |
+| `Blanket` | 1.3 × 1.5 m throw | fleece | 224 | 0.80 kg |
 | `Pillowcase` | 0.5 × 0.6 m, open at one end | percale | 251 | 0.07 kg |
+| `Jacket` | 0.56 × 0.70 m, long sleeves, zipped, two layers | padded | 238 | 0.80 kg |
+| `Scarf` | 0.25 × 1.6 m | wool knit | 198 | 0.15 kg |
 
 - `Fabric { name, g_per_m2, thickness_m, pressed_thickness_m, stretch_n_per_m, bending_n_m, friction }`, as KES-FB measures
   them: thickness at 50 Pa and at 5 kPa (KES-FB3), bending rigidity B per unit width (KES-FB2), stretch stiffness per unit width
   in the small-strain range (KES-FB1), friction against itself. Presets `COTTON_JERSEY`, `TERRY`, `FLEECE`, `DENIM`, `PERCALE`,
-  `SOCK_KNIT`, `DISH_TOWEL`; the sources and which values are estimates are in ADR 0030. Cloth is pressed in linearly between
+  `SOCK_KNIT`, `DISH_TOWEL`, `PADDED`, `WOOL_KNIT`; the sources and which values are estimates are in ADR 0030. Cloth is pressed in linearly between
   the two thicknesses, and no further than a third of its thickness.
-- Contacts: points against planes, boxes, spheres, capsules, cylinders, ellipsoids (as boxes) and convex meshes. Geoms with
-  `condim` 4 (grips, pads) touch the triangles, not only the points, and hold the place they touch until friction gives.
-  Garments touch themselves and each other.
+- Contacts: points against planes, boxes, spheres, capsules, cylinders, ellipsoids (as boxes) and convex meshes; the edges of
+  boxes and the axes of capsules, cylinders and spheres also against the cloth's triangles, so cloth hangs on a thin rail or an
+  edge wherever its points lie. Geoms with `condim` 4 (grips, pads) touch the triangles everywhere, and hold the place they touch
+  until friction gives. Two fingers that press the cloth from opposite sides squeeze it with the force it takes to press it
+  in; otherwise a finger pushes it only as hard as it moves it. Garments touch themselves and each other.
 - Wind (`Weather::wind_mps`) and still air drag every triangle (flat plate, Cd 1.17).
 - A garment at rest for 0.5 s sleeps and costs nothing; it wakes when a body or another garment moves near it, or in wind.
-- `ViewerPlugin` draws garments. Robot cameras (`camera`) don't see them yet.
+- `ViewerPlugin` draws garments, and robot cameras (`camera`) see them: each picture traces the garments as they are then.
 - Costs, processor time per simulated second (`cargo run --release --example cloth -- --garments N --headless 10 [--wind 3]`):
-  asleep garments cost nothing measurable (10 garments: 2 ms, as without any); an awake T-shirt about 0.35 s, five awake
-  garments about 1.1 s. Garments are simulated one after the other on one thread.
+  asleep garments cost nothing measurable (10 garments: 2 ms, as without any); an awake T-shirt about 0.2–0.35 s, five awake
+  garments about 1.1–1.3 s. Awake garments run on Bevy's compute threads, to the same result as on one.
 - Not modelled: tearing, wetness, stretch that differs along warp and weft, cloth on cloth friction that differs from the
   fabric's own, and seams that are stiffer than the fabric.
 
