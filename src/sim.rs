@@ -492,6 +492,7 @@ fn describe(
             .map(|c| c.joint_extras())
             .unwrap_or_default();
         add_body(spec.world_body_mut(), def, &prefix(*entity), &extras);
+        touch_parents(&mut spec, def, &prefix(*entity));
         if def.joint == JointDef::Fixed {
             leave_room(&mut spec, def, def, &prefix(*entity));
         }
@@ -814,6 +815,31 @@ fn grips(def: &BodyDef) -> bool {
 
 fn has(def: &BodyDef, test: &impl Fn(&GeomDef) -> bool) -> bool {
     def.geoms.iter().any(test) || def.children.iter().any(|c| has(c, test))
+}
+
+/// Pairs of shapes with `touches_parent` on a body and on its parent, which MuJoCo would leave out.
+fn touch_parents(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
+    let marked = |body: &BodyDef| {
+        let geoms = body.geoms.iter().filter(|g| g.touches_parent && g.collides);
+        geoms
+            .filter(|g| !matches!(g.shape, Shape::Mesh(_)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let parents = marked(def);
+    for child in &def.children {
+        for own in marked(child) {
+            for other in &parents {
+                let friction = own.material.friction.max(other.material.friction) as f64;
+                spec.add_pair()
+                    .with_geomname1(&format!("{prefix}{}/{}", child.name, own.name))
+                    .with_geomname2(&format!("{prefix}{}/{}", def.name, other.name))
+                    .with_condim(3)
+                    .with_friction([friction, friction, 0.005, 0.0001, 0.0001]);
+            }
+        }
+        touch_parents(spec, child, prefix);
+    }
 }
 
 /// Bodies next to each other don't collide, except in MuJoCo if the first is welded to the world.
