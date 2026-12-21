@@ -125,3 +125,43 @@ fn dust_settles_from_dusty_air() {
     let count = app.world().resource::<Dirt>().count();
     assert!((55..=70).contains(&count), "{count} parcels");
 }
+
+#[test]
+fn a_ball_rolls_down_a_gentle_slope_but_not_on_carpet() {
+    // A baseball, on a slope of 1.5 %; carpet resists with about 2.7 %.
+    let rolled_m = |carpet: bool| {
+        let mut app = headless_app(0);
+        let tilt = Quat::from_rotation_z(0.015_f32.atan());
+        let floor = GeomDef::new(
+            "floor",
+            Shape::Box(Vec3::new(2.0, 0.1, 2.0)),
+            0.0,
+            material(0.8),
+        );
+        let floor = app
+            .world_mut()
+            .spawn((StaticGeom(floor), Transform::from_rotation(tilt)))
+            .id();
+        if carpet {
+            app.world_mut().entity_mut(floor).insert(Carpet);
+        }
+        let start = tilt * Vec3::new(0.0, 0.05 + 0.037, 0.0);
+        let mut ball = BodyDef::new("ball", JointDef::Free).at(Transform::from_translation(start));
+        ball.geoms.push(GeomDef::new(
+            "ball",
+            Shape::Sphere(0.037),
+            0.145,
+            material(0.5),
+        ));
+        let ball = app.world_mut().spawn(BodyTree(ball)).id();
+        app.finish();
+        app.cleanup();
+        for _ in 0..120 {
+            app.update();
+        }
+        let place = app.world().get::<Transform>(ball).unwrap().translation;
+        place.distance(start)
+    };
+    assert!(rolled_m(false) > 0.1);
+    assert!(rolled_m(true) < 0.005);
+}
