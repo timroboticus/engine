@@ -17,7 +17,7 @@ use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::cloth::ClothWorld;
 use crate::dirt::Carpet;
 use crate::health::DamageEffects;
-use crate::imperfect::{ImperfectRng, Imperfections, damping_ratio};
+use crate::imperfect::{ImperfectRng, Imperfections, contact};
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
 use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
@@ -1127,7 +1127,13 @@ fn friction(geom: &GeomDef, priority: i32) -> ([f64; 3], i32) {
 fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32, bounce: bool) {
     let (friction, priority) = friction(geom, priority);
     let grips = geom.grips || geom.pad.is_some();
-    let bounce = (bounce && !grips).then_some(geom.material.restitution);
+    // Pads keep the contact without bounce.
+    let restitution = if grips {
+        0.0
+    } else {
+        geom.material.restitution
+    };
+    let bounce = bounce.then_some(restitution);
     if let Shape::Mesh(mesh) = &geom.shape {
         // Each piece weighs in proportion to the box around it.
         let sizes: Vec<f32> = mesh
@@ -1207,13 +1213,12 @@ pub(crate) const HARD_S: f64 = 4.0 / PHYSICS_HZ;
 /// time constant of four steps and nearly full impedance keep it under a millimetre. Two steps, MuJoCo's
 /// least, threw a tumbling box up into the air.
 ///
-/// With [`Imperfections::bounce`], the damping ratio of a material's `restitution` instead of 1. Its stiffness
-/// 1/(τζ)² never falls below the one above: τ = max(HARD_S, 3 steps / ζ) keeps τζ between three steps and HARD_S.
-/// At two steps the steps themselves added up to 40 % to how high things bounced (ADR 0038).
+/// With [`Imperfections::bounce`], stiffness and damping of a material's `restitution` instead, see
+/// [`contact`](crate::imperfect::contact).
 fn hard(geom: &mut MjsGeom, bounce: Option<f32>) {
     let solref = bounce.map_or([HARD_S, 1.0], |e| {
-        let z = damping_ratio(e);
-        [HARD_S.max(3.0 / PHYSICS_HZ / z), z]
+        let (stiffness, damping) = contact(e);
+        [-stiffness, -damping]
     });
     geom.with_solref(solref)
         .with_solimp([0.95, 0.99, 0.001, 0.5, 2.0]);

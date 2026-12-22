@@ -69,9 +69,10 @@ on changes nothing else. ADR 0038 in the project root has the reasons and the nu
 
 - `bounce`: contacts bounce as the materials' `restitution` says. A contact is a damped spring that only pushes:
   `damping_ratio(e)` is the damping ratio that sends things back with `e` of their speed, and `restitution(ζ)` the
-  other way. Materials at or below 0.135, what the hard contact above already gives, stay as they are. Its time constant
-  is τ = max(4 steps, 3 steps / ζ), so that a contact is never softer than without bounce. Two materials get the mean
-  of their τ and ζ (MuJoCo's rule); grip pads keep theirs. A dropped ball comes back within 25 % of e² of its height.
+  other way. `contact(e)` gives its stiffness and damping, those of a time constant τ = max(4 steps, 3 steps / ζ),
+  so that a contact is never softer than without bounce. They go to MuJoCo in its direct form, which gives two
+  shapes the larger stiffness and the larger damping of the two: `mixed_restitution(a, b)`, about the lower of the
+  two. Grip pads count as materials that don't bounce. A dropped ball comes back within 25 % of e² of its height.
 - `sensor_bias`: IMUs get a bias when switched on, one that moves with their temperature (the part's in `Health`),
   and one that wanders (a Gauss-Markov process with a correlation time of 20 s, so that its Allan deviation has its
   floor at the instability, at 38 s). Range sensors add `offset_m` to every distance, encoders on motors start at

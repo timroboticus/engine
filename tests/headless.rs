@@ -505,9 +505,7 @@ fn things_bounce_as_their_materials_say() {
         (material("concrete", 0.2), material("steel", 0.4)),
     ];
     for (floor, ball) in cases {
-        // A damped spring that only pushes, with the mean damping ratio of the two.
-        let zeta = |m: &MaterialSpec| engine::imperfect::damping_ratio(m.restitution);
-        let e = engine::imperfect::restitution((zeta(&floor) + zeta(&ball)) / 2.0) as f32;
+        let e = engine::imperfect::mixed_restitution(floor.restitution, ball.restitution) as f32;
         let (up, ..) = bounce(floor.clone(), ball.clone(), 0.5, true);
         let got = up / 0.5;
         assert!(

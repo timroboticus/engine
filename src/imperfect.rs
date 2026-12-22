@@ -5,6 +5,8 @@ use bevy::prelude::*;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+use crate::sim::PHYSICS_HZ;
+
 /// Which imperfections of real hardware the simulation has. Set it before the arena and the robots are spawned.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Imperfections {
@@ -66,6 +68,28 @@ pub fn damping_ratio(restitution_wanted: f32) -> f64 {
         }
     }
     (low + high) / 2.0
+}
+
+/// Stiffness (1/s²) and damping (1/s) of a contact of a material that bounces with `restitution`, in MuJoCo's direct
+/// form: those of a time constant τ and damping ratio ζ, with τ = max(4 steps, 3 steps / ζ). Its stiffness 1/(τζ)² is
+/// never below that of the contact without bounce (τ = 4 steps, ζ = 1), and τζ is never below 3 steps: at 2 the steps
+/// themselves added up to 40 % to how high things bounced.
+///
+/// MuJoCo gives two shapes in the direct form the larger stiffness and the larger damping of the two, where it would
+/// average time constants and damping ratios. Averages let a bouncy material soften a hard one: a humanoid's rubber
+/// feet went further into the floor.
+pub fn contact(restitution: f32) -> (f64, f64) {
+    let step = 1.0 / PHYSICS_HZ;
+    let z = damping_ratio(restitution);
+    let tau = (4.0 * step).max(3.0 * step / z);
+    (1.0 / (tau * z).powi(2), 2.0 / tau)
+}
+
+/// How fast things leave a contact of two materials, as a share of how fast they came.
+pub fn mixed_restitution(a: f32, b: f32) -> f64 {
+    let ((ka, ba), (kb, bb)) = (contact(a), contact(b));
+    let (k, b) = (ka.max(kb), ba.max(bb));
+    restitution(b / (2.0 * k.sqrt()))
 }
 
 #[cfg(test)]
