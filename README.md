@@ -230,8 +230,10 @@ Uneven ground, generated in the Bevy frame, centered on the origin.
   ground fades to flat within 0.6–2 m of the walls, and is level under walls, around the spawn point (1.2 m) and under
   each obstacle, curb and stone, so nothing fixed is inside it. Draws from the seed with its own salt, so the arena's
   own draws stay the same. `field: Arc<Heightfield>`, `curbs` and `stones` as `Block`s, `keep_flat(&blocks)`.
-- Costs: on 4 threads, the rover and the duck simulate as fast on terrain as on the flat floor (ADR 0037). A heightfield
-  of 256 × 256 points takes 256 KB and about 130,000 triangles to draw.
+- Costs (ADR 0037): MuJoCo gets the heightfield in tiles of 16 × 16 cells. In an arena of 12 m at roughness 1 the rover
+  takes 1.45 times and the duck 1.3 times the processor time of the flat floor (0.028 and 0.037 s per simulated
+  second); in an arena of 4 m, where the ground is flat along the walls, the same as the flat floor. A heightfield of
+  256 × 256 points takes 256 KB and about 130,000 triangles to draw.
 
 ### Light (`light`)
 In real units, for cameras and the viewer.
