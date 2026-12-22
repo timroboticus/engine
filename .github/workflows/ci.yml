@@ -8,21 +8,6 @@ on:
 permissions:
   contents: read
 
-# A second push waits for the first, so it can use its cache.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # Mesa includes a software GPU for the camera tests.
-      - name: System dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev mesa-vulkan-drivers
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-features
+    uses: timroboticus/robots/.github/workflows/rust-module.yml@v0.1.0
