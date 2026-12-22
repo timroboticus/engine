@@ -1,33 +1,13 @@
 version: "3"
 
+# The tasks every Rust module shares (setup, check, lint, test, fmt) are in the devcontainer image.
+includes:
+  shared:
+    taskfile: '{{env "ROBOTS_TASKS"}}/rust.yml'
+    flatten: true
+    optional: true
+
 tasks:
-  setup:
-    desc: Download dependencies, install the git hooks
-    cmds:
-      - cargo fetch
-      - pre-commit install --config "${ROBOTS_HOOKS:?run this in the devcontainer}"
-
-  check:
-    desc: The git hooks on every file (format, lint), then the tests
-    cmds:
-      - task: lint
-      - task: test
-
-  lint:
-    desc: The git hooks on every file (format, lint)
-    cmds:
-      - pre-commit run --all-files --config "${ROBOTS_HOOKS:?run this in the devcontainer}"
-
-  test:
-    desc: The tests
-    cmds:
-      - cargo test --locked --all-features
-
-  fmt:
-    desc: Format code
-    cmds:
-      - cargo fmt --all
-
   arena:
     desc: "View a generated arena (pass -- --seed N)"
     cmds:
