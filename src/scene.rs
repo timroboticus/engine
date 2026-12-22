@@ -10,6 +10,7 @@ use bevy::prelude::*;
 
 use crate::catalog::{MaterialSpec, Model, PartSpec};
 use crate::mesh::{MeshAsset, Texture};
+use crate::terrain::Heightfield;
 
 /// A mesh equals only itself.
 #[derive(Clone, Debug)]
@@ -24,6 +25,8 @@ pub enum Shape {
     },
     /// Cameras and people see its triangles, everything else its convex pieces.
     Mesh(Arc<MeshAsset>),
+    /// Fixed ground only, in a [`StaticGeom`]: the base below its lowest point is solid.
+    Heightfield(Arc<Heightfield>),
 }
 
 impl PartialEq for Shape {
@@ -39,6 +42,7 @@ impl PartialEq for Shape {
                 },
             ) => (radius, length) == (r, l),
             (Self::Mesh(a), Self::Mesh(b)) => a.id == b.id,
+            (Self::Heightfield(a), Self::Heightfield(b)) => a.id == b.id,
             _ => false,
         }
     }
@@ -51,6 +55,15 @@ impl Shape {
             Shape::Sphere(r) => 4.0 / 3.0 * PI * r * r * r,
             Shape::Cylinder { radius, length } => PI * radius * radius * length,
             Shape::Mesh(mesh) => mesh.volume(),
+            Shape::Heightfield(_) => 0.0,
+        }
+    }
+
+    /// What cameras and people see: a heightfield becomes its triangles.
+    pub(crate) fn looks(&self) -> Shape {
+        match self {
+            Shape::Heightfield(field) => Shape::Mesh(field.looks()),
+            shape => shape.clone(),
         }
     }
 }

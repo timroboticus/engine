@@ -674,6 +674,7 @@ fn gpu_prim(prim: &Prim, assets: &Assets) -> GpuPrim {
         Shape::Box(size) => (0.0, size / 2.0),
         Shape::Cylinder { radius, length } => (1.0, Vec3::new(*radius, length / 2.0, 0.0)),
         Shape::Sphere(radius) => (2.0, Vec3::new(*radius, 0.0, 0.0)),
+        Shape::Heightfield(_) => unreachable!("a camera sees its triangles"),
         Shape::Mesh(mesh) => {
             cache[0] = assets.root(mesh);
             (3.0, Vec3::ZERO)
