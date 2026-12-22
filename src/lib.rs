@@ -17,6 +17,7 @@ mod mj;
 pub mod panels;
 pub mod scene;
 pub mod sim;
+pub mod spread;
 pub mod visual;
 pub mod weather;
 
@@ -33,7 +34,8 @@ pub mod prelude {
         PictureFormat,
     };
     pub use crate::catalog::{
-        HeatSpec, Level, Limits, MaterialSpec, Model, PartCatalog, PartSpec, Pin, Strength,
+        HeatSpec, Level, Limits, MaterialSpec, MaterialTolerance, Model, PartCatalog, PartSpec,
+        PartTolerance, Pin, Strength, Tolerance,
     };
     pub use crate::circuit::{
         AmbientTemperature, Circuit, CircuitState, Clutch, Controller, DcMotorParams, ImuReading,
@@ -54,6 +56,7 @@ pub mod prelude {
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,
     };
+    pub use crate::spread::{PartDraw, Spread};
     pub use crate::visual::{CameraTarget, ChaseCamera, HealthView, ShapeVisual, ViewerPlugin};
     pub use crate::weather::{Air, Weather};
 }

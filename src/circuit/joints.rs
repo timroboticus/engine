@@ -10,6 +10,7 @@ use crate::assembly::Netlist;
 use crate::catalog::Model;
 use crate::health::GearSpec;
 use crate::sim::Data;
+use crate::spread::PartDraw;
 
 /// How a motor is geared to its joint, and the settings stored in its drive.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -139,6 +140,8 @@ pub(super) struct JointMount {
     /// By speed: where the joint would be without a load.
     aim_rad: Option<f32>,
     thermometer: bool,
+    /// Where its encoder reads 0, off the joint's zero.
+    zero_rad: f32,
 }
 
 impl JointMount {
@@ -191,7 +194,21 @@ impl JointMount {
                     ..
                 }
             ),
+            zero_rad: 0.0,
         })
+    }
+
+    /// Makes it as its motor and its drive turned out.
+    pub fn vary(&mut self, motor: &PartDraw, drive: &PartDraw) {
+        let params = &mut self.params;
+        params.torque_constant *= motor.torque_constant;
+        params.induced *= motor.torque_constant;
+        params.resistance_ohm *= motor.winding_resistance;
+        params.friction *= motor.friction;
+        params.drag *= motor.friction;
+        let efficiency = self.control.gear_efficiency * drive.gear_efficiency;
+        self.control.gear_efficiency = efficiency.min(1.0);
+        self.zero_rad = drive.zero_offset_rad;
     }
 
     pub fn clutch(&self) -> Option<Clutch> {
@@ -272,7 +289,8 @@ impl Circuit {
             };
             let (control, params) = (mount.control, mount.params);
             let speed = data.qvel()[dof] as f32;
-            let counts = (data.qpos()[qpos] as f32 / mount.resolution_rad).round();
+            let counts =
+                ((data.qpos()[qpos] as f32 - mount.zero_rad) / mount.resolution_rad).round();
             let on = self.state.powered[mount.drive]
                 && self.state.powered[mount.encoder]
                 && !self.health.out_of_order(mount.motor);

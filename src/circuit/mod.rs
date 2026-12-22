@@ -11,6 +11,7 @@ mod sensors;
 mod tags;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use mujoco_rs::prelude::*;
@@ -93,6 +94,7 @@ struct MotorMount {
     body: String,
     /// `None` without a driver: the motor turns freely.
     drive: Option<Drive>,
+    params: Option<DcMotorParams>,
 }
 
 struct SensorMount {
@@ -290,6 +292,7 @@ impl Circuit {
             part,
             body: body.into(),
             drive: Drive::new(&self.netlist, &self.power, part),
+            params: DcMotorParams::from_model(&self.netlist.parts[part].1.model),
         });
         Ok(())
     }
@@ -335,7 +338,7 @@ impl Circuit {
         self.motors
             .iter()
             .filter_map(|m| {
-                let p = DcMotorParams::from_model(&self.netlist.parts[m.part].1.model)?;
+                let p = m.params?;
                 let extras = JointExtra {
                     armature: p.reflected_inertia_kg_m2,
                     friction: p.friction_torque_nm,
@@ -419,7 +422,7 @@ impl Circuit {
     fn gears(&self) -> Vec<GearSpec> {
         let motors = self.motors.iter().filter_map(|m| {
             let spec = &self.netlist.parts[m.part].1;
-            let params = DcMotorParams::from_model(&spec.model)?;
+            let params = m.params?;
             let Model::DcMotor {
                 stall_torque_nm,
                 stall_current_a,
@@ -524,6 +527,40 @@ impl Circuit {
             switch_bodies: self.switches.iter().map(|s| ids.body(&s.1)).collect(),
             own_bodies,
         };
+    }
+
+    /// Builds this robot as one of many: every motor, drive and battery as it turned out, within the tolerance
+    /// of its part times `amount` (0 to 1), drawn from `seed`. Call it after mounting, before the scene
+    /// compiles. Without it, or with `amount` 0, every part is as its datasheet says.
+    pub fn vary(&mut self, amount: f32, seed: u64) {
+        if amount == 0.0 {
+            return;
+        }
+        let draws = crate::spread::draw(&self.netlist.parts, amount, seed);
+        for mount in &mut self.joints {
+            mount.vary(&draws[mount.motor], &draws[mount.drive]);
+        }
+        for mount in &mut self.motors {
+            let draw = &draws[mount.part];
+            if let Some(params) = &mut mount.params {
+                params.vary(draw);
+            }
+            if let Some(drive) = &mut mount.drive {
+                drive.params.vary(draw);
+            }
+        }
+        let parts = Arc::make_mut(&mut self.netlist.parts);
+        for ((_, spec), draw) in parts.iter_mut().zip(&draws) {
+            if let Model::Battery {
+                cell_capacity_ah,
+                cell_internal_resistance_ohm,
+                ..
+            } = &mut spec.model
+            {
+                *cell_capacity_ah *= draw.capacity;
+                *cell_internal_resistance_ohm *= draw.internal_resistance;
+            }
+        }
     }
 
     pub fn set_battery_soc(&mut self, part: &str, soc: f32) {

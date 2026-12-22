@@ -110,6 +110,18 @@ fn run(
     peak: bool,
     seconds: usize,
 ) -> (CircuitState, Netlist, Seen) {
+    let (state, net, seen, _) = varied(target, torque_limit_nm, peak, seconds, None);
+    (state, net, seen)
+}
+
+/// The same, built as one of many, and where the joint is.
+fn varied(
+    target: f32,
+    torque_limit_nm: f32,
+    peak: bool,
+    seconds: usize,
+    vary: Option<(f32, u64)>,
+) -> (CircuitState, Netlist, Seen, f32) {
     let (net, report) = build(&WIRES, &NAMES);
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let up = Transform::from_xyz(0.0, 1.0, 0.0);
@@ -161,6 +173,9 @@ fn run(
         seen: seen.clone(),
     };
     circuit.set_program("pc", program).unwrap();
+    if let Some((amount, seed)) = vary {
+        circuit.vary(amount, seed);
+    }
 
     let mut app = headless_app(0);
     let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
@@ -170,7 +185,41 @@ fn run(
         app.update();
     }
     let state = app.world().get::<Circuit>(robot).unwrap().state.clone();
-    (state, net, seen)
+    let (angle, _) = app
+        .world()
+        .resource::<Physics>()
+        .hinge(robot, "arm")
+        .unwrap();
+    (state, net, seen, angle)
+}
+
+#[test]
+fn a_drive_built_one_of_many_is_off_by_its_zero() {
+    let reading =
+        |state: &CircuitState, net: &Netlist| state.joints[&net.part("drive").unwrap().0].angle_rad;
+    let (plain, net, _, at) = varied(0.0, 6.0, false, 2, None);
+    let (zero, _, _, zero_at) = varied(0.0, 6.0, false, 2, Some((0.0, 3)));
+    assert_eq!(
+        reading(&plain, &net).to_bits(),
+        reading(&zero, &net).to_bits()
+    );
+    assert_eq!(at.to_bits(), zero_at.to_bits());
+    assert_eq!(
+        plain.battery_voltage_v[&0].to_bits(),
+        zero.battery_voltage_v[&0].to_bits()
+    );
+
+    let (one, _, _, one_at) = varied(0.0, 6.0, false, 2, Some((1.0, 3)));
+    let parts = engine::spread::draw(&net.parts, 1.0, 3);
+    let zero_rad = parts[net.part("drive").unwrap().0].zero_offset_rad;
+    assert!(zero_rad != 0.0);
+    // It reads its angle less its zero, and holds what it reads about where it held before.
+    let off = (one_at - reading(&one, &net)) - zero_rad;
+    assert!(off.abs() < 1e-3, "{off}");
+    assert!(
+        (one_at - at - zero_rad).abs() < 0.02,
+        "{one_at} {at} {zero_rad}"
+    );
 }
 
 #[test]

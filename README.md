@@ -266,7 +266,7 @@ balance, colour, tone curve).
   `MotorDriver`, `BrushlessMotor`, `JointDrive`, `CanAdapter`, `Servo`, `ServoAdapter`, `UsbHub`, `LevelShifter`, `BallCaster`, `OmniWheel`, `Computer`,
   `Camera`, `Lamp`. These are the behaviours the engine simulates; a new kind of
   part needs a new model here.
-- `MaterialSpec { id, density_kg_m3, friction, restitution, roughness, heat, strength }`. `roughness` makes a surface
+- `MaterialSpec { id, density_kg_m3, friction, restitution, roughness, heat, strength, tolerance }`. `roughness` makes a surface
   reflect lamps and surroundings for cameras; matte without it. In a contact the higher of the two
   frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
   `heat`: `(specific_heat_j_per_kg_k, conductivity_w_per_m_k, softens_c, max_c)`, where `softens_c` leaves a tenth of the
@@ -307,6 +307,27 @@ the value itself or `None`.
 | `thermal` | `resistance_k_per_w` (fan off), `heat_capacity_j_per_k`, `fan`: `(on_c, off_c, resistance_k_per_w)` or omitted, `throttle_start_c`, `throttle_full_c`, `throttled_speed` (0..1), `shutdown_c` |
 | `Lamp` | `supply`, `control` (pin, or `None` for always on), `active_low`, `lumens`, `color_temperature_k`, `beam_deg`, `radius_m`, `full_current_a` |
 | `Camera` | see `CameraSpec` and [a real one](https://github.com/timroboticus/parts/blob/main/catalog/parts/camera-module-3-wide.ron) |
+
+- `MaterialSpec.tolerance: Some((friction: (low, high), density, source))`: how much pieces of it differ, `density` as a
+  ± share. `friction_range()` and `density_tolerance()` give it, or ± 15 % friction and ± 3 % density without one.
+- `PartSpec.tolerance: (torque_constant, winding_resistance, friction, gear_efficiency, zero_offset_rad,
+  internal_resistance, capacity_fade, source)`, each optional: how much two of it differ, as ± shares; the zero in
+  radians either way; `capacity_fade` only lowers. `PartSpec::tolerance() -> Tolerance` fills in what is missing by
+  the kind of part: servos and DC motors 10 % in torque constant and resistance, 20 % in friction, a servo's zero
+  within 0.02 rad; brushless motors 5 % and 7 % and 20 %; a joint drive 3 % in its gears' efficiency and 0.005 rad;
+  batteries 20 % in resistance and up to 5 % less capacity; 0 for the rest.
+
+### Spread (`spread`, ADR 0039)
+Every robot built slightly differently, within the tolerances of its parts and materials. `amount` 0 changes nothing,
+bit for bit; 1 is the full tolerance.
+- `Circuit::vary(amount, seed)`: after mounting, before the scene compiles. Each motor's torque constant (and the voltage
+  that turning induces), winding resistance and friction, each joint drive's gear efficiency (at most 1) and zero (its
+  encoder reads the angle less it, so the joint holds off by it), and each battery's cell resistance and capacity.
+- `Spread { amount, seed }` (resource): when the scene compiles, each shape of a robot with a `Circuit` takes a friction in its
+  material's range and a mass within its density tolerance, and each body with an `inertial` a mass and inertia, from a
+  stream of its own keyed by its name (`body/shape`). Give it the seed of `Circuit::vary`.
+- `spread::draw(parts, amount, seed) -> Vec<PartDraw>`: what `vary` uses, one per part. `spread::shape_draw(material, key,
+  amount, seed) -> (friction, mass factor)` and `spread::vary_body(&mut BodyDef, amount, seed)`: what compiling uses.
 
 ### Wiring (`assembly`)
 - `Assembly { parts: [(name, part)], wires: [("a.PIN", "b.PIN")], max_duty, can_ids }`. The optional `max_duty`
