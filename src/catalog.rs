@@ -356,6 +356,10 @@ pub enum Model {
         /// Measures with light, which dust weakens.
         #[serde(default)]
         optical: bool,
+        /// Standard deviation of what it adds to every distance, each part its own. With
+        /// [`Imperfections::sensor_bias`](crate::imperfect::Imperfections).
+        #[serde(default)]
+        offset_m: f32,
     },
     Imu {
         interface: Vec<String>,
@@ -367,6 +371,22 @@ pub enum Model {
         /// Typical error of the tilt that it works out by itself. `None` if it only measures.
         #[serde(default)]
         tilt_error_deg: Option<f32>,
+        /// The rest only with [`Imperfections::sensor_bias`](crate::imperfect::Imperfections). Standard deviations of
+        /// the bias that it has when it is switched on (zero-rate output, zero-g offset), each axis its own.
+        #[serde(default)]
+        gyro_bias_dps: f32,
+        #[serde(default)]
+        accel_bias_g: f32,
+        /// How much the bias moves per kelvin away from 25 °C, either way.
+        #[serde(default)]
+        gyro_bias_dps_per_k: f32,
+        #[serde(default)]
+        accel_bias_g_per_k: f32,
+        /// Bias instability: the floor of its Allan deviation, where the bias wanders.
+        #[serde(default)]
+        gyro_instability_dps: f32,
+        #[serde(default)]
+        accel_instability_g: f32,
     },
     /// Closes while enough force presses on what it is built into, such as a foot on the ground.
     Switch {
@@ -380,6 +400,10 @@ pub enum Model {
     Encoder {
         interface: Vec<String>,
         counts_per_motor_rev: f32,
+        /// Standard deviation of the count that it starts from, where the shaft is at 0. With
+        /// [`Imperfections::sensor_bias`](crate::imperfect::Imperfections).
+        #[serde(default)]
+        zero_offset_counts: f32,
     },
     DcMotor {
         rated_v: f32,
@@ -424,6 +448,9 @@ pub enum Model {
     CanAdapter {
         usb: String,
         can: String,
+        /// Bits per second on the bus. `None`: 1 Mbit/s, the most of classic CAN.
+        #[serde(default)]
+        bitrate: Option<f32>,
     },
     /// Motor, gears, encoder and drive in one case, which keeps its shaft at an angle, as told over
     /// its bus. Everything is at its shaft.
@@ -442,11 +469,26 @@ pub enum Model {
         /// Tells its temperature over the bus.
         #[serde(default)]
         thermometer: bool,
+        /// Bits per second on its bus, as it comes set. `None`: 1 Mbit/s. With
+        /// [`Imperfections::bus`](crate::imperfect::Imperfections), as all after it.
+        #[serde(default)]
+        baud: Option<f32>,
+        /// Bytes on the bus to give it an angle, and to read its angle back (the question and the answer). `None`:
+        /// (13, 16), a write of angle, time and speed, and a read of two bytes, in Feetech's protocol.
+        #[serde(default)]
+        bus_bytes: Option<(f32, f32)>,
+        /// Play of its gears at the shaft, new. `None`: 1°, an estimate. With
+        /// [`Imperfections::gear_play`](crate::imperfect::Imperfections).
+        #[serde(default)]
+        backlash_deg: Option<f32>,
     },
     /// Puts a computer on a servo bus.
     ServoAdapter {
         usb: String,
         bus: String,
+        /// The fastest that it talks, in bits per second. `None`: as fast as the servos.
+        #[serde(default)]
+        baud: Option<f32>,
     },
     /// Gives a computer more USB ports.
     UsbHub {

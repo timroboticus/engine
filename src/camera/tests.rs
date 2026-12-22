@@ -89,6 +89,7 @@ fn shot(
         settings: Some(settings),
         max_exposure_s: 0.05,
         haze_per_m: 0.0,
+        dirt: CLEAN_LENS,
         seed: 7,
         spec: Arc::new(spec),
         cloth: None,
@@ -508,4 +509,34 @@ fn cameras_see_cloth_where_it_is() {
     let behind = red(Some(0.5)) / grey;
     assert!(front > 3.0, "a red cloth in front of the card: {front}");
     assert!((behind - 1.0).abs() < 0.05, "behind the camera: {behind}");
+}
+
+#[test]
+fn dust_on_the_lens_darkens_and_blurs_only_where_it_lies() {
+    let half =
+        |x: f32, albedo: f32| wall(Vec3::new(25.0, 50.0, 0.1), Vec3::new(x, 0.0, -1.05), albedo);
+    let clean = shot(
+        vec![half(-12.5, 0.6), half(12.5, 0.05)],
+        vec![],
+        sunny(500.0),
+        DAYLIGHT,
+    );
+    let dusty = Shot {
+        dirt: [0.5, 0.28, 0.1, 0.8],
+        ..clean.clone()
+    };
+    let (a, b) = (zones(&clean), zones(&dusty));
+    let luma = |z: &[Vec3], x: usize, y: usize| z[y * ZONES.0 + x].dot(spec::LUMA);
+    let (row, left, right) = (ZONES.1 / 2, ZONES.0 / 2 - 2, ZONES.0 / 2 + 1);
+    let contrast = |z: &[Vec3]| (luma(z, left, row) - luma(z, right, row)).abs();
+    let sum = |z: &[Vec3]| luma(z, left, row) + luma(z, right, row);
+    assert!(
+        contrast(&b) < 0.8 * contrast(&a),
+        "contrast {} against {}",
+        contrast(&b),
+        contrast(&a)
+    );
+    assert!(sum(&b) < sum(&a), "{} against {}", sum(&b), sum(&a));
+    let corner = (luma(&b, 0, 0) - luma(&a, 0, 0)).abs();
+    assert!(corner <= 0.01 * luma(&a, 0, 0), "{corner} in the corner");
 }

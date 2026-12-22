@@ -98,6 +98,7 @@ pub struct Shot {
     settings: Option<CameraSettings>,
     max_exposure_s: f32,
     haze_per_m: f32,
+    dirt: [f32; 4],
     seed: u32,
     cloth: Option<Arc<Vec<crate::cloth::ClothLook>>>,
 }
@@ -182,7 +183,12 @@ pub(crate) struct CameraMount {
     pub depth_format: DepthFormat,
     pub depth_clock: SampleClock,
     pub depth_on_the_way: VecDeque<DepthPicture>,
+    /// Dust on its lens: middle (x and y as shares of the picture's width), radius (the same) and cover.
+    pub dirt: [f32; 4],
 }
+
+/// No dust; the radius only keeps the shader's arithmetic finite.
+pub(crate) const CLEAN_LENS: [f32; 4] = [0.5, 0.5, 0.5, 0.0];
 
 impl CameraMount {
     pub fn new(part: usize, host: usize, body: &str, local: Transform, spec: &CameraSpec) -> Self {
@@ -202,6 +208,7 @@ impl CameraMount {
             depth_format: DepthFormat::default(),
             depth_clock: SampleClock::default(),
             depth_on_the_way: VecDeque::new(),
+            dirt: CLEAN_LENS,
         }
     }
 
@@ -260,6 +267,7 @@ impl CameraMount {
             settings,
             max_exposure_s,
             haze_per_m: film.haze_per_m,
+            dirt: self.dirt,
             seed: rng.random(),
             cloth: film.cloth.clone(),
         });

@@ -442,3 +442,97 @@ fn a_dropped_ball_does_not_sink_into_the_floor() {
     let resting = deepest[60..].iter().copied().fold(0.0, f64::max);
     assert!(resting < 0.0005, "{:.2} mm in at rest", resting * 1e3);
 }
+
+fn material(id: &str, restitution: f32) -> MaterialSpec {
+    MaterialSpec {
+        id: id.into(),
+        restitution,
+        ..concrete()
+    }
+}
+
+/// Drops a ball from `drop_m` onto a floor, with [`Imperfections::bounce`] as asked. Returns how high it came back up
+/// after the first bounce, the deepest it went into the floor, and the deepest in its last half second.
+fn bounce(floor: MaterialSpec, ball: MaterialSpec, drop_m: f32, on: bool) -> (f32, f64, f64) {
+    let mut app = outdoors(Weather::default());
+    app.insert_resource(Imperfections {
+        bounce: on,
+        ..default()
+    });
+    let floor = GeomDef::new("floor", Shape::Box(Vec3::new(4.0, 0.1, 4.0)), 0.0, floor);
+    let pose = Transform::from_xyz(0.0, 0.05, 0.0);
+    app.world_mut().spawn((StaticGeom(floor), pose));
+    let radius = 0.037;
+    let start = Transform::from_xyz(0.0, 0.1 + radius + drop_m, 0.0);
+    let mut body = BodyDef::new("ball", JointDef::Free).at(start);
+    body.geoms
+        .push(GeomDef::new("ball", Shape::Sphere(radius), 0.145, ball));
+    let entity = app.world_mut().spawn(BodyTree(body)).id();
+    app.finish();
+    app.cleanup();
+    let (mut fell, mut highest) = (false, 0.0f32);
+    let mut deepest = Vec::new();
+    for _ in 0..(2.5 * TIMESTEP_HZ) as usize {
+        app.update();
+        let height = app.world().get::<Transform>(entity).unwrap().translation.y - 0.1 - radius;
+        let rising = app
+            .world()
+            .resource::<Physics>()
+            .body_velocity(entity)
+            .unwrap()
+            .0
+            .y
+            > 0.0;
+        fell |= rising;
+        if fell {
+            highest = highest.max(height);
+        }
+        let overlaps = app.world_mut().resource_mut::<Physics>().overlaps(0.0);
+        deepest.push(overlaps.iter().map(|o| o.2).fold(0.0, f64::max));
+    }
+    let most = |d: &[f64]| d.iter().copied().fold(0.0, f64::max);
+    let last = deepest.len() - (0.5 * TIMESTEP_HZ) as usize;
+    (highest, most(&deepest), most(&deepest[last..]))
+}
+
+#[test]
+fn things_bounce_as_their_materials_say() {
+    // A ball and a floor of the same material, and a steel ball on concrete, which mixes the two.
+    let cases = [
+        (material("concrete", 0.2), material("concrete", 0.2)),
+        (material("steel", 0.4), material("steel", 0.4)),
+        (material("rubber", 0.5), material("rubber", 0.5)),
+        (material("concrete", 0.2), material("steel", 0.4)),
+    ];
+    for (floor, ball) in cases {
+        let e = engine::imperfect::mixed_restitution(floor.restitution, ball.restitution) as f32;
+        let (up, ..) = bounce(floor.clone(), ball.clone(), 0.5, true);
+        let got = up / 0.5;
+        assert!(
+            (got / (e * e) - 1.0).abs() < 0.25,
+            "{} on {}: back up by {got:.3} of the drop, e² is {:.3}",
+            ball.id,
+            floor.id,
+            e * e
+        );
+        // Without bounce, every contact is as a damped spring with ζ = 1.
+        let (still, ..) = bounce(floor.clone(), ball, 0.5, false);
+        let least = engine::imperfect::restitution(1.0).powi(2) as f32;
+        assert!(still / 0.5 < 1.25 * least, "without bounce {still} m");
+    }
+}
+
+#[test]
+fn bounce_doesnt_push_things_further_into_each_other() {
+    let rubber = material("rubber", 0.5);
+    let (_, _, resting_off) = bounce(concrete(), rubber.clone(), 1.0, false);
+    let (_, landing, resting) = bounce(concrete(), rubber, 1.0, true);
+    // As `a_dropped_ball_does_not_sink_into_the_floor`, while it bounces; at rest no deeper than without.
+    assert!(landing < 0.005, "{:.1} mm in as it lands", landing * 1e3);
+    assert!(
+        resting <= resting_off * 1.01,
+        "{:.3} mm with bounce, {:.3} mm without",
+        resting * 1e3,
+        resting_off * 1e3
+    );
+}

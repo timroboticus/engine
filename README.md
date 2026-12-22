@@ -58,8 +58,39 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - `floor_friction`: of a dusty floor. It counts alone for everything that touches a `Floor`. Otherwise the
   higher friction of two surfaces counts.
 - Not modelled: shelter behind walls or other bodies, less wind near the ground, vertical gusts, lift, drag
-  in calm air, dust that settles on lenses and fans, false echoes from dust, and dust that hides printed
-  tags.
+  in calm air, dust that settles on fans, false echoes from dust, and dust that hides printed tags. Dust on lenses
+  is one of the [imperfections](#imperfect-hardware-imperfect).
+
+### Imperfect hardware (`imperfect`)
+Resource `Imperfections { bounce, sensor_bias, bus, gear_play, lens_dust }`: ways in which real hardware falls short.
+All are off by default, and then a world gives the same signals to the last bit. Set it before the arena and robots are
+spawned. Each draws its random numbers from a stream of its own (`ImperfectRng`, restarted by `reseed`), so turning one
+on changes nothing else. ADR 0038 in the project root has the reasons and the numbers.
+
+- `bounce`: contacts bounce as the materials' `restitution` says. A contact is a damped spring that only pushes:
+  `damping_ratio(e)` is the damping ratio that sends things back with `e` of their speed, and `restitution(ζ)` the
+  other way. `contact(e)` gives its stiffness and damping, those of a time constant τ = max(4 steps, 3 steps / ζ),
+  so that a contact is never softer than without bounce. They go to MuJoCo in its direct form, which gives two
+  shapes the larger stiffness and the larger damping of the two: `mixed_restitution(a, b)`, about the lower of the
+  two. Grip pads count as materials that don't bounce. A dropped ball comes back within 25 % of e² of its height.
+- `sensor_bias`: IMUs get a bias when switched on, one that moves with their temperature (the part's in `Health`),
+  and one that wanders (a Gauss-Markov process with a correlation time of 20 s, so that its Allan deviation has its
+  floor at the instability, at 38 s). Range sensors add `offset_m` to every distance, encoders on motors start at
+  `zero_offset_counts`; each standard deviation is drawn once per part. A datasheet's typical ± value is taken as one
+  standard deviation.
+- `bus: Some(lost)`: commands and readings of joint drives take the time that their bytes need on the servo or CAN
+  bus. For each new command the computer writes every drive on a bus its share, one after the other, then reads every
+  drive's angle; a command that comes while the bus is busy waits for it. `lost` is the share of messages that are
+  lost, which leaves the last command or reading in place. `CircuitState.command_age_s[drive]` says how old the
+  command was when it got there. I2C (under half a millisecond per reading at 400 kHz) is left out.
+- `gear_play`: a servo turns a horn of its own, and the joint follows it within the gears' play (`backlash_deg`, 1°
+  without it), as hard at either end as things that touch. The play grows to 1 + 3 × the servo's `Wear`, in tenths.
+  A servo with a clutch has none, since the clutch takes the place of the horn. The servo's encoder measures the horn.
+- `lens_dust`: cameras and optical range sensors start with a smudge (up to 5 % of the lens covered, at a random
+  place and size), and gather dust as wind × `haze_per_m` × 0.001 × the part not yet covered. A camera's picture
+  is darker where the dust lies, and veiled: the cover adds to its glare. A range sensor or depth camera reaches
+  (1 − cover) as far, and a range sensor reads its `min_range_m` with half the cover's probability, from light that the
+  window throws back.
 
 ### Scene (`scene`)
 What is simulated, in the Bevy frame:
@@ -268,7 +299,7 @@ balance, colour, tone curve).
   part needs a new model here.
 - `MaterialSpec { id, density_kg_m3, friction, restitution, roughness, heat, strength, tolerance }`. `roughness` makes a surface
   reflect lamps and surroundings for cameras; matte without it. In a contact the higher of the two
-  frictions applies (MuJoCo). Contacts are soft, so `restitution` is optional and only for reference.
+  frictions applies (MuJoCo). `restitution` counts only with [`Imperfections::bounce`](#imperfect-hardware-imperfect).
   `heat`: `(specific_heat_j_per_kg_k, conductivity_w_per_m_k, softens_c, max_c)`, where `softens_c` leaves a tenth of the
   strength and `max_c` is withstood for 20 000 hours. `strength`: `(tensile_mpa, impact_kj_m2, endurance,
   fatigue_exponent)`, where `endurance` is the share of the tensile strength that it withstands two million times. Smaller loads count far less (Haibach's rule).
@@ -288,17 +319,17 @@ the value itself or `None`.
 | `Passive` | none: regulators, or parts that are only a mass |
 | `Battery` | `series`, `parallel`, `cell_capacity_ah`, `cell_internal_resistance_ohm`, `cell_cutoff_v`, `max_discharge_a`, `cell_ocv_curve`: resting voltage of one cell against charge, as `[(0.0, 3.0), ..., (1.0, 4.2)]` from empty to full |
 | `Microcontroller` | `loop_rate_hz` (how often `Controller::tick` runs), `pwm_channels` |
-| `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m`, `optical` (measures with light, which dust weakens; false by default) |
-| `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz`, `tilt_error_deg` (typical error of the tilt that it works out itself; omitted if it only measures) |
+| `RangeSensor` | `interface`, `min_range_m`, `max_range_m`, `fov_deg` (the full cone), `rate_hz`, `noise_fraction` (standard deviation as a share of the distance), `resolution_m`, `optical` (measures with light, which dust weakens; false by default), `offset_m` (standard deviation of an offset that each part has, with `sensor_bias`) |
+| `Imu` | `interface`, `rate_hz`, `accel_range_g`, `gyro_range_dps`, `accel_noise_g_per_sqrt_hz`, `gyro_noise_dps_per_sqrt_hz`, `tilt_error_deg` (typical error of the tilt that it works out itself; omitted if it only measures); with `sensor_bias`, all 0 if omitted: `gyro_bias_dps` and `accel_bias_g` (standard deviation of the bias when it is switched on), `gyro_bias_dps_per_k` and `accel_bias_g_per_k` (away from 25 °C), `gyro_instability_dps` and `accel_instability_g` (the floor of its Allan deviation) |
 | `Switch` | closes while enough force presses on the body that it is built into, such as a foot: `interface`, `operating_force_n`, `releasing_force_n` (below which it opens again) |
-| `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox) |
+| `Encoder` | `interface`, `counts_per_motor_rev` (before the gearbox), `zero_offset_counts` (standard deviation of the count that it starts from, with `sensor_bias`; 0 if omitted) |
 | `DcMotor` | `rated_v`, and at that voltage, at the output shaft: `free_speed_rpm`, `free_current_a`, `stall_torque_nm`, `stall_current_a`; `gear_ratio`, `rotor_inertia_kg_m2` (before the gearbox) |
 | `MotorDriver` | `motor_supply` (pin), `channels`: a list of `(in1, in2, pwm, out)` pins, `standby` (pin that enables it, or `None`), `continuous_current_a`, `peak_current_a` |
 | `BrushlessMotor` | three phases, without gears: `torque_constant_nm_per_a` (amplitude of the phase current), `kv_rpm_per_v`, `phase_resistance_ohm`, `no_load`: `(volts, amperes)` of the supply when it spins freely, `rotor_inertia_kg_m2` |
 | `JointDrive` | `motor_supply`, `motor`, `bus` and `encoder` (pins), `peak_current_a` (amplitude of the phase current) |
-| `CanAdapter` | `usb`, `can` (pins) |
-| `Servo` | motor, gears, encoder and drive in one, on a `ServoBus`: `supply` and `bus` (pins), `rated_v`, and at that voltage `free_speed_rpm`, `stall_torque_nm`, `stall_current_a`, `free_current_a`; `counts_per_rev`, `inertia_kg_m2` (of the rotor, felt at the shaft), `thermometer` (tells its temperature; false by default) |
-| `ServoAdapter` | `usb`, `bus` (pins) |
+| `CanAdapter` | `usb`, `can` (pins), `bitrate` (bits per second; 1 Mbit/s if omitted) |
+| `Servo` | motor, gears, encoder and drive in one, on a `ServoBus`: `supply` and `bus` (pins), `rated_v`, and at that voltage `free_speed_rpm`, `stall_torque_nm`, `stall_current_a`, `free_current_a`; `counts_per_rev`, `inertia_kg_m2` (of the rotor, felt at the shaft), `thermometer` (tells its temperature; false by default), `baud` (on its bus as it comes; 1 Mbit/s if omitted), `bus_bytes`: `(command, reading)` (bytes to give it an angle and to read its angle back, answers included; `(13, 16)` if omitted), `backlash_deg` (play of its gears when new; 1° if omitted) |
+| `ServoAdapter` | `usb`, `bus` (pins), `baud` (the most that it carries; as fast as the servos if omitted) |
 | `UsbHub` | `upstream`: the pin of its plug; its other `Usb` pins are ports |
 | `LevelShifter` | `pairs`: a list of `("PIN", "PIN")` |
 | `BallCaster` | `ball_diameter_m`, `height_m` (mounting surface to ground), `ball_material` |
@@ -346,7 +377,7 @@ bit for bit; 1 is the full tolerance.
   `controller` (index of the microcontroller), `driver_inputs` ((part, pin) of every input that has to
   be driven → `InputSource::Controller(pin)` or `High` for one tied to a supply), `motor_channel`
   (motor → (driver, index in its `channels`)), `drives` (joint drive → `DriveLink { motor, encoder,
-  computer }`), `usb_host` (device → computer). `CircuitState` uses the same indices.
+  computer, adapter }`, `adapter` being the USB adapter of its bus), `usb_host` (device → computer). `CircuitState` uses the same indices.
 - `Netlist::supplies() -> Vec<Supply>`: every regulated, mains and battery output (`output` as `part.pin`), with
   `typical_a` (what the parts it feeds draw while running, from their data sheets), `peak_a` (motors stalled,
   computers busy, lamps on; what the warning about it uses), `limit_a` (its rating or a battery's max discharge)
@@ -375,8 +406,8 @@ bit for bit; 1 is the full tolerance.
   spring with a damper, within the torque limit, the drive's current and the battery's voltage. The encoder
   limits how finely it sees the angle. While `peak_channel` of the command is above 0, the limit is
   `peak_torque_nm`, for short efforts. `CircuitState.joints[drive]: JointReading { angle_rad,
-  velocity_rad_s, temperature_c }`. Not modelled: backlash, time on the bus, and power fed back into
-  the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
+  velocity_rad_s, temperature_c }`. Backlash and time on the bus are [imperfections](#imperfect-hardware-imperfect),
+  off by default. Not modelled: power fed back into the battery. A `Servo` takes the place of the drive, motor and encoder, with a gear ratio and efficiency
   of 1: its figures are for its shaft. With `by_speed: true`, like a servo in its wheel mode, the number in `channel` is a speed in
   rad/s, and the joint needs no limits. With `clutch: Some(Clutch { slip_nm, life_turns })`, a friction clutch
   between the gears and the joint, such as a clutch horn on a servo: the motor turns a horn of its own (joint and
@@ -459,7 +490,8 @@ designs and to teach a robot to be careful, not to promise hours.
   for batteries (UN 38.3), 1500 g for 0.5 ms for the rest (MIL-STD-883). Motors are rated for a quarter of their stall torque, or the
   drive's torque limit if they are brushless; their gears break at twice the stall or peak torque, and last 300 hours
   (`DcMotor`), 500 (`Servo`) or 5000 (brushless).
-- Not modelled: limbs that come off, play in gears, worn tyres, fire, damage to what the robot hits, heat between links,
+- Play in gears that grows with wear is an [imperfection](#imperfect-hardware-imperfect), `gear_play`.
+- Not modelled: limbs that come off, worn tyres, fire, damage to what the robot hits, heat between links,
   and printed layers that come apart more easily than they tear.
 
 ### Visuals (`visual`)

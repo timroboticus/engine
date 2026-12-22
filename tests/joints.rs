@@ -562,3 +562,159 @@ fn a_computer_reads_the_sensors_on_its_own_pins() {
     assert_eq!(felt(1.0), (false, true), "10 N in the end");
     assert_eq!(felt(0.02), (false, false), "0.2 N in the end");
 }
+
+/// `n` servos on one bus, each turning a light arm: named servo1, servo2 and on.
+fn servo_chain(
+    n: usize,
+    imperfections: Imperfections,
+    wear: f64,
+    mass_kg: f32,
+) -> (Vec<CircuitState>, Netlist, f32) {
+    let servo = r#"(id: "servo", name: "servo", manufacturer: "test", datasheet: "-", mass_kg: 0.02,
+        size_m: (0.02, 0.03, 0.02), material: "abs", pins: { "VIN": PowerIn, "BUS": ServoBus },
+        power: [(pin: "VIN", min_v: 10.0, max_v: 30.0, current_a: 0.02)],
+        model: Servo(supply: "VIN", bus: "BUS", rated_v: 22.2, free_speed_rpm: 80.0,
+            stall_torque_nm: 1.5, stall_current_a: 2.0, free_current_a: 0.1, counts_per_rev: 4096.0,
+            inertia_kg_m2: 0.001, baud: Some(57600.0), bus_bytes: Some((13.0, 16.0)), backlash_deg: Some(2.0)))"#;
+    let adapter = r#"(id: "bus", name: "adapter", manufacturer: "test", datasheet: "-", mass_kg: 0.01,
+        size_m: (0.05, 0.02, 0.02), material: "abs", pins: { "USB": Usb, "BUS": ServoBus },
+        model: ServoAdapter(usb: "USB", bus: "BUS"))"#;
+    let mut catalog = PartCatalog::default();
+    for text in PARTS.iter().chain(&[servo, adapter]) {
+        catalog.add_part_ron("part", text).unwrap();
+    }
+    let names: Vec<String> = (1..=n).map(|i| format!("servo{i}")).collect();
+    let part = |name: &str, part: &str| PartInstance {
+        name: name.into(),
+        part: part.into(),
+    };
+    let mut parts = vec![part("pack", "pack"), part("pc", "pc"), part("bus", "bus")];
+    let mut wires = vec![
+        ("pack.+".to_string(), "pc.IN".to_string()),
+        ("pc.USB1".into(), "bus.USB".into()),
+    ];
+    for name in &names {
+        parts.push(part(name, "servo"));
+        wires.push(("pack.+".into(), format!("{name}.VIN")));
+        wires.push(("bus.BUS".into(), format!("{name}.BUS")));
+    }
+    let assembly = Assembly {
+        parts,
+        wires,
+        can_ids: names.iter().zip(1..).map(|(n, i)| (n.clone(), i)).collect(),
+        ..Default::default()
+    };
+    let (net, report) = Netlist::build(&assembly, &catalog);
+    let net = net.unwrap_or_else(|| panic!("{report}"));
+
+    let mut base = BodyDef::new("base", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
+    let mut circuit = Circuit::new(net.clone(), ());
+    for (i, name) in names.iter().enumerate() {
+        let mut arm = BodyDef::new(format!("arm{i}"), JointDef::hinge(Vec3::X))
+            .at(Transform::from_xyz(0.3 * i as f32, 0.0, 0.0));
+        arm.inertial = Some(Inertial {
+            mass_kg,
+            center: Vec3::new(0.0, 0.0, -0.1),
+            inertia_kg_m2: Mat3::from_diagonal(Vec3::splat(1e-4)),
+        });
+        base.children.push(arm);
+        let control = JointControl {
+            gear_ratio: 1.0,
+            gear_efficiency: 1.0,
+            stiffness_nm_per_rad: 10.0,
+            damping_nm_s_per_rad: 0.2,
+            torque_limit_nm: 10.0,
+            peak_torque_nm: 10.0,
+            peak_channel: None,
+            channel: 3,
+            by_speed: false,
+            clutch: None,
+        };
+        circuit
+            .mount_joint(name, &format!("arm{i}"), control)
+            .unwrap();
+        let mut damage = Damage::default();
+        damage[Cause::Wear as usize] = wear;
+        let worn = (name.clone(), damage);
+        let mut all = circuit.health.wear();
+        all.0.insert(worn.0, worn.1);
+        circuit.health.set_wear(all);
+    }
+    let program = Hold {
+        target: 0.0,
+        peak: false,
+        seen: Seen::default(),
+    };
+    circuit.set_program("pc", program).unwrap();
+    let mut app = headless_app(0);
+    app.insert_resource(imperfections);
+    let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
+    app.finish();
+    app.cleanup();
+    let mut states = Vec::new();
+    for _ in 0..60 {
+        app.update();
+        states.push(app.world().get::<Circuit>(robot).unwrap().state.clone());
+    }
+    let arm = app
+        .world()
+        .resource::<Physics>()
+        .hinge(robot, "arm0")
+        .unwrap()
+        .0;
+    (states, net, arm)
+}
+
+#[test]
+fn commands_queue_on_a_slow_bus() {
+    let bus = Imperfections {
+        bus: Some(0.0),
+        ..default()
+    };
+    let (states, net, _) = servo_chain(6, bus, 0.0, 0.05);
+    let last = net.part("servo6").unwrap().0;
+    let first = net.part("servo1").unwrap().0;
+    let state = states.last().unwrap();
+    // 13 bytes of 10 bits each at 57 600 baud, after each other: 2.3 ms for the first, 13.5 ms for the last, within
+    // a step of the physics.
+    let (first, last) = (state.command_age_s[&first], state.command_age_s[&last]);
+    let step = 1.0 / PHYSICS_HZ as f32;
+    assert!((first - 0.00226).abs() < step, "{first} s");
+    assert!((last - 0.01354).abs() < step, "{last} s");
+
+    let (states, ..) = servo_chain(6, Imperfections::default(), 0.0, 0.05);
+    assert!(states.last().unwrap().command_age_s.is_empty());
+}
+
+#[test]
+fn a_lossy_bus_keeps_the_last_reading() {
+    let lossy = Imperfections {
+        bus: Some(0.5),
+        ..default()
+    };
+    let (states, net, _) = servo_chain(2, lossy, 0.0, 0.05);
+    let servo = net.part("servo1").unwrap().0;
+    let readings: Vec<_> = states.iter().filter_map(|s| s.joints.get(&servo)).collect();
+    assert!(readings.len() > 50, "{} readings", readings.len());
+}
+
+#[test]
+fn worn_gears_have_more_play() {
+    let play = Imperfections {
+        gear_play: true,
+        ..default()
+    };
+    // The arm hangs on one flank of the teeth, half of the play further down than the servo reads.
+    let gap = |imperfections, wear| {
+        let (states, net, arm) = servo_chain(1, imperfections, wear, 0.3);
+        let servo = net.part("servo1").unwrap().0;
+        states.last().unwrap().joints[&servo].angle_rad - arm
+    };
+    let tight = gap(Imperfections::default(), 0.0);
+    assert!(tight.abs() < 0.002, "{tight} rad without play");
+    let half = 1f32.to_radians();
+    let new = gap(play, 0.0);
+    assert!((new / half - 1.0).abs() < 0.1, "{new} rad, {half} expected");
+    let worn = gap(play, 0.5);
+    assert!((worn / new - 2.5).abs() < 0.2, "{worn} rad worn, {new} new");
+}

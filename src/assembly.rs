@@ -98,6 +98,8 @@ pub struct DriveLink {
     pub motor: usize,
     pub encoder: usize,
     pub computer: usize,
+    /// The USB adapter of its bus.
+    pub adapter: usize,
 }
 
 /// A validated assembly, resolved for simulation.
@@ -947,7 +949,10 @@ fn check_drives<'a>(
             let adapter = matches!(model,
                 Model::CanAdapter { can: own, .. } | Model::ServoAdapter { bus: own, .. }
                     if own == pin);
-            net.usb_host.get(part).filter(|_| adapter)
+            net.usb_host
+                .get(part)
+                .filter(|_| adapter)
+                .map(|c| (*c, *part))
         });
         match can_ids.get(&name) {
             None => report.error(format!("can_ids has no number for {name}")),
@@ -963,11 +968,12 @@ fn check_drives<'a>(
             }
         }
         match (motor, encoder, computer) {
-            (Some(motor), Some(encoder), Some(&computer)) => {
+            (Some(motor), Some(encoder), Some((computer, adapter))) => {
                 let link = DriveLink {
                     motor,
                     encoder,
                     computer,
+                    adapter,
                 };
                 net.drives.insert(i, link);
             }

@@ -5,9 +5,13 @@ use std::f32::consts::TAU;
 use serde::Deserialize;
 
 use super::power::PowerNet;
+use rand::Rng;
+use rand_chacha::ChaCha8Rng;
+
 use super::{Circuit, MotorState};
 use crate::assembly::Netlist;
 use crate::catalog::Model;
+use crate::computer::PolicyCommand;
 use crate::health::GearSpec;
 use crate::sim::Data;
 use crate::spread::PartDraw;
@@ -142,6 +146,70 @@ pub(super) struct JointMount {
     thermometer: bool,
     /// Where its encoder reads 0, off the joint's zero.
     zero_rad: f32,
+    pub(super) bus: BusLink,
+    /// With [`Imperfections::bus`](crate::imperfect::Imperfections): the command that has got through, the one on
+    /// its way with when it arrives and whether it is lost, and the same for its reading.
+    delivered: Option<PolicyCommand>,
+    incoming: Option<(f32, PolicyCommand, f32, bool)>,
+    reading: Option<JointReading>,
+    reply_at: Option<(f32, bool)>,
+}
+
+/// Where a drive's messages go, and how long each takes there.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BusLink {
+    /// Its USB adapter.
+    pub adapter: usize,
+    pub command_s: f32,
+    pub reading_s: f32,
+}
+
+/// A classic CAN data frame of 8 bytes, with its stuff bits and the gap after it (ISO 11898-1): about 130 bits.
+const CAN_FRAME_BITS: f32 = 130.0;
+/// A UART byte: start bit, 8 data bits, stop bit.
+const UART_BYTE_BITS: f32 = 10.0;
+
+impl BusLink {
+    fn new(netlist: &Netlist, drive: usize, adapter: usize) -> Self {
+        let model = |part: usize| &netlist.parts[part].1.model;
+        let (command_s, reading_s) = match (model(drive), model(adapter)) {
+            (
+                Model::Servo {
+                    baud, bus_bytes, ..
+                },
+                adapter,
+            ) => {
+                let most = match adapter {
+                    Model::ServoAdapter { baud, .. } => baud.unwrap_or(f32::INFINITY),
+                    _ => f32::INFINITY,
+                };
+                let baud = baud.unwrap_or(1e6).min(most);
+                let (command, reading) = bus_bytes.unwrap_or((13.0, 16.0));
+                let s = |bytes: f32| bytes * UART_BYTE_BITS / baud;
+                (s(command), s(reading))
+            }
+            (_, Model::CanAdapter { bitrate, .. }) => {
+                // A command frame, and the drive's answer with its angle.
+                let frame = CAN_FRAME_BITS / bitrate.unwrap_or(1e6);
+                (frame, frame)
+            }
+            _ => (0.0, 0.0),
+        };
+        Self {
+            adapter,
+            command_s,
+            reading_s,
+        }
+    }
+}
+
+/// A servo or CAN bus as the computer uses it: for each new command it writes every drive its share, then reads
+/// every drive's angle. A command that comes while it is busy waits; a newer one takes its place.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Bus {
+    free_at: f32,
+    /// When the last command that it carried was finished.
+    sent: Option<f32>,
 }
 
 impl JointMount {
@@ -187,6 +255,11 @@ impl JointMount {
             peak_current_a,
             resolution_rad: TAU / (counts_per_motor_rev * control.gear_ratio),
             aim_rad: None,
+            bus: BusLink::new(netlist, drive, link.adapter),
+            delivered: None,
+            incoming: None,
+            reading: None,
+            reply_at: None,
             thermometer: matches!(
                 model(drive),
                 Model::Servo {
@@ -213,6 +286,23 @@ impl JointMount {
 
     pub fn clutch(&self) -> Option<Clutch> {
         self.control.clutch
+    }
+
+    /// Play of the gears when new, with [`Imperfections::gear_play`](crate::imperfect::Imperfections). A clutch
+    /// takes the place of the horn that it needs, so clutched joints have none.
+    pub fn play_rad(&self, netlist: &Netlist, gear_play: bool) -> Option<f32> {
+        if !gear_play || self.clutch().is_some() {
+            return None;
+        }
+        match netlist.parts[self.drive].1.model {
+            Model::Servo { backlash_deg, .. } => Some(backlash_deg.unwrap_or(1.0).to_radians()),
+            _ => None,
+        }
+    }
+
+    /// Whether the motor turns a horn of its own, beside the joint.
+    pub fn horned(&self, netlist: &Netlist, gear_play: bool) -> bool {
+        self.clutch().is_some() || self.play_rad(netlist, gear_play).is_some()
     }
 
     /// What the motor and its gears withstand.
@@ -281,8 +371,45 @@ impl JointMount {
 }
 
 impl Circuit {
-    pub(super) fn drive_joints(&mut self, data: &mut Data) {
+    /// Starts the next round of messages on each bus that is free.
+    fn use_buses(&mut self, lost: f32, rng: &mut ChaCha8Rng) {
+        let now = self.state.time_s;
+        for k in 0..self.joints.len() {
+            let adapter = self.joints[k].bus.adapter;
+            let bus = self.buses.entry(adapter).or_default();
+            if now + 1e-6 < bus.free_at {
+                continue;
+            }
+            let computer = self.state.computers.get(&self.joints[k].computer);
+            let command = computer
+                .and_then(|c| c.command)
+                .filter(|c| Some(c.1) != bus.sent);
+            let Some((command, made)) = command else {
+                continue;
+            };
+            bus.sent = Some(made);
+            let mut at = now;
+            let on_bus = self.joints.iter_mut().filter(|j| j.bus.adapter == adapter);
+            let mut on_bus: Vec<_> = on_bus.collect();
+            for joint in &mut on_bus {
+                at += joint.bus.command_s;
+                joint.incoming = Some((at, command, made, rng.random::<f32>() < lost));
+            }
+            for joint in &mut on_bus {
+                at += joint.bus.reading_s;
+                joint.reply_at = Some((at, rng.random::<f32>() < lost));
+            }
+            self.buses.get_mut(&adapter).expect("just added").free_at = at;
+        }
+    }
+
+    pub(super) fn drive_joints(&mut self, data: &mut Data, rng: &mut ChaCha8Rng) {
         let dt = data.model().ffi().opt.timestep as f32;
+        let lost = self.imperfect.bus;
+        if let Some(lost) = lost {
+            self.use_buses(lost, rng);
+        }
+        let now = self.state.time_s;
         for (mount, link) in self.joints.iter_mut().zip(&self.links.joints) {
             let &Some((actuator, qpos, dof)) = link else {
                 continue;
@@ -295,25 +422,48 @@ impl Circuit {
                 && self.state.powered[mount.encoder]
                 && !self.health.out_of_order(mount.motor);
             let angle = counts * mount.resolution_rad;
-            if on {
-                self.state
-                    .encoder_counts
-                    .insert(mount.encoder, counts as i64);
-                self.state.joints.insert(
-                    mount.drive,
-                    JointReading {
-                        angle_rad: angle,
-                        velocity_rad_s: speed,
-                        temperature_c: mount
-                            .thermometer
-                            .then(|| self.health.items[mount.drive].temperature_c),
-                    },
-                );
-            } else {
-                self.state.joints.remove(&mount.drive);
-            }
+            let reading = JointReading {
+                angle_rad: angle,
+                velocity_rad_s: speed,
+                temperature_c: mount
+                    .thermometer
+                    .then(|| self.health.items[mount.drive].temperature_c),
+            };
             let command = self.state.computers.get(&mount.computer);
-            let command = command.and_then(|c| c.command).map(|(command, _)| command);
+            let mut command = command.and_then(|c| c.command).map(|(command, _)| command);
+            let mut told = Some(reading);
+            if lost.is_some() {
+                if let Some((at, incoming, made, lost)) = mount.incoming
+                    && at <= now + 1e-6
+                {
+                    mount.incoming = None;
+                    if !lost {
+                        mount.delivered = Some(incoming);
+                        self.state.command_age_s.insert(mount.drive, now - made);
+                    }
+                }
+                if let Some((at, lost)) = mount.reply_at
+                    && at <= now + 1e-6
+                {
+                    mount.reply_at = None;
+                    if !lost {
+                        mount.reading = Some(reading);
+                    }
+                }
+                command = mount.delivered;
+                told = mount.reading;
+            }
+            match told.filter(|_| on) {
+                Some(reading) => {
+                    self.state
+                        .encoder_counts
+                        .insert(mount.encoder, counts as i64);
+                    self.state.joints.insert(mount.drive, reading);
+                }
+                None => {
+                    self.state.joints.remove(&mount.drive);
+                }
+            }
             let asked = |channel: usize| command.and_then(|c| c.get(channel).copied());
             let target = asked(control.channel);
             let peak = control

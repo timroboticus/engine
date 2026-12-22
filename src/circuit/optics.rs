@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use bevy::prelude::*;
+use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 use super::Circuit;
@@ -163,6 +164,9 @@ impl Circuit {
         rng: &mut ChaCha8Rng,
     ) {
         for (i, camera) in self.cameras.iter_mut().enumerate() {
+            if let Some(dirt) = self.dust.get(&camera.part) {
+                camera.dirt = *dirt;
+            }
             if self.films && self.state.powered[camera.part] && self.state.powered[camera.host] {
                 camera.film(now, film, robot, i, lamps, rng);
             } else {
@@ -191,5 +195,45 @@ pub(super) fn full_lamp_current(model: &Model, pin: &str) -> Option<f32> {
             ..
         } if supply == pin => Some(*full_current_a),
         _ => None,
+    }
+}
+
+/// Share of the dust in the air that sticks to a lens it blows past, per metre of air: an estimate. In 5 m/s of wind
+/// with 100 m to see, a lens gets a tenth covered in about 9 minutes.
+const DUST_STICKS: f32 = 1e-3;
+/// Most of a lens that a smudge covers when an episode starts: an estimate.
+const START_COVER: f32 = 0.05;
+
+impl Circuit {
+    /// Dust that the wind brings to lenses and windows over `dt`. Each starts with a smudge of its own.
+    pub(super) fn gather_dust(&mut self, dt: f32, rng: &mut ChaCha8Rng) {
+        let optical = self
+            .netlist
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, spec))| {
+                matches!(
+                    spec.model,
+                    Model::Camera(_) | Model::RangeSensor { optical: true, .. }
+                )
+            });
+        let gathers = DUST_STICKS * self.airflow_mps * self.haze_per_m * dt;
+        for (part, _) in optical {
+            let dust = self.dust.entry(part).or_insert_with(|| {
+                [
+                    rng.random_range(0.2..0.8),
+                    rng.random_range(0.1..0.45),
+                    rng.random_range(0.1..0.3),
+                    rng.random_range(0.0..START_COVER),
+                ]
+            });
+            dust[3] += gathers * (1.0 - dust[3]);
+        }
+    }
+
+    /// How much of an optical part's lens or window dust covers.
+    pub(super) fn dust_cover(&self, part: usize) -> f32 {
+        self.dust.get(&part).map_or(0.0, |d| d[3])
     }
 }
