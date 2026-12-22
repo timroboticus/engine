@@ -127,6 +127,38 @@ impl MeshAsset {
         (self.low, self.high)
     }
 
+    /// A new object, stretched by `scale` along each axis, with each surface changed by `tint`.
+    /// Like [`MeshAsset::new`], make few of these and share them: every one is a new mesh for the
+    /// cameras and the viewer.
+    pub fn varied(&self, scale: Vec3, tint: impl Fn(&Surface) -> Surface) -> Self {
+        let vertices: Vec<Vertex> = self
+            .vertices
+            .iter()
+            .map(|v| Vertex {
+                position: v.position * scale,
+                normal: (v.normal / scale).normalize_or_zero(),
+                uv: v.uv,
+            })
+            .collect();
+        let mut triangles = self.triangles.clone();
+        let nodes = build_tree(&vertices, &mut triangles);
+        let (low, high) = (nodes[0].low, nodes[0].high);
+        Self {
+            id: next_id(),
+            vertices,
+            triangles,
+            surfaces: self.surfaces.iter().map(tint).collect(),
+            hulls: self
+                .hulls
+                .iter()
+                .map(|h| h.iter().map(|&c| c * scale).collect())
+                .collect(),
+            nodes,
+            low,
+            high,
+        }
+    }
+
     /// Of the triangles; right for closed meshes only.
     pub fn volume(&self) -> f32 {
         let corner = |v: u32| self.vertices[v as usize].position;
@@ -253,4 +285,56 @@ pub(crate) fn build_tree(vertices: &[Vertex], triangles: &mut [Triangle]) -> Vec
         todo.push((first + 1, from + middle, to, depth + 1));
     }
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_varied_mesh_is_stretched_and_tinted() {
+        let corner = |i: u32| Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32);
+        let vertices = (0..8)
+            .map(|i| Vertex {
+                position: corner(i),
+                normal: (corner(i) - 0.5).normalize(),
+                uv: Vec2::ZERO,
+            })
+            .collect();
+        let faces = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles = faces
+            .iter()
+            .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .map(|vertices| Triangle {
+                vertices,
+                surface: 0,
+            })
+            .collect();
+        let surface = Surface {
+            color: Color::WHITE,
+            texture: None,
+            roughness: None,
+        };
+        let hull = (0..8).map(corner).collect();
+        let mesh = MeshAsset::new(vertices, triangles, vec![surface], vec![hull]).unwrap();
+        let scale = Vec3::new(2.0, 1.0, 0.5);
+        let varied = mesh.varied(scale, |s| Surface {
+            color: Color::BLACK,
+            ..s.clone()
+        });
+        assert_ne!(varied.id, mesh.id);
+        assert_eq!(varied.bounds(), (Vec3::ZERO, scale));
+        assert!((varied.volume() - 1.0).abs() < 1e-5);
+        assert_eq!(varied.hulls[0][7], scale);
+        assert_eq!(varied.surfaces[0].color, Color::BLACK);
+        let n = varied.vertices[7].normal;
+        assert!((n.length() - 1.0).abs() < 1e-5 && n.z > n.x);
+    }
 }

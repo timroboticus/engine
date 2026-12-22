@@ -86,6 +86,8 @@ What is simulated, in the Bevy frame:
   `Surface { color, texture, roughness }` may have a `Texture` (1024×1024 RGBA; holes where alpha is
   below one half). Make one per kind of object and share it between worlds: the physics, the
   cameras and the viewer then keep one copy. No glass or metal.
+- `MeshAsset::varied(scale, tint)`: a copy stretched by `scale` along each axis, each `Surface` changed by
+  `tint`. It is a new mesh to the cameras and the viewer, so make a few and share them, not one per world.
 - `GeomDef.grips`: for fingers. What they touch also resists twisting, and hardly creeps out of a grasp. It makes friction in
   the whole world stiffer, so leave it off elsewhere.
 - `GeomDef.pad: Some(Pad { patch_radius_m })`: a finger pad. It grips as `grips` does, but its own friction counts alone (give its
