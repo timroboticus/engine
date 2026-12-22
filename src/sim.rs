@@ -670,6 +670,19 @@ pub fn export_mjcf(world: &mut World) -> Result<String, String> {
     }
 }
 
+/// [`Physics::penetrations`] of the [`BodyTree`]s and [`StaticGeom`]s in `world` as they were spawned, with
+/// their joints where they start, without simulating anything: (geom, geom, depth). For a generator to check
+/// what it made in a `World` of its own, where this costs a few milliseconds.
+pub fn start_penetrations(world: &mut World, tolerance_m: f64) -> Vec<(String, String, f64)> {
+    world.init_resource::<Physics>();
+    world.init_resource::<Weather>();
+    world.init_resource::<Imperfections>();
+    compile(world);
+    let mut physics = world.resource_mut::<Physics>();
+    let found = physics.penetrations(tolerance_m).into_iter();
+    found.map(|(a, b, depth, _)| (a, b, depth)).collect()
+}
+
 fn compile(world: &mut World) {
     let tree_entities = in_spawn_order::<BodyTree>(world);
     let static_entities = in_spawn_order::<StaticGeom>(world);

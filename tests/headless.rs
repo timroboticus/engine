@@ -567,6 +567,30 @@ fn nothing_on_uneven_ground_passes_through_anything() {
     }
 }
 
+#[test]
+fn a_generator_finds_what_it_put_inside_something_else() {
+    let mut world = World::new();
+    let floor = GeomDef::new(
+        "floor",
+        Shape::Box(Vec3::new(2.0, 0.2, 2.0)),
+        0.0,
+        concrete(),
+    );
+    world.spawn((StaticGeom(floor), Transform::from_xyz(0.0, -0.1, 0.0)));
+    let crate_at = |x: f32, y: f32| {
+        let mut body = BodyDef::new("crate", JointDef::Free).at(Transform::from_xyz(x, y, 0.0));
+        let shape = Shape::Box(Vec3::splat(0.2));
+        body.geoms.push(GeomDef::new("box", shape, 1.0, concrete()));
+        BodyTree(body)
+    };
+    world.spawn(crate_at(0.0, 0.1));
+    assert!(start_penetrations(&mut world, 1e-4).is_empty());
+    world.spawn(crate_at(0.5, 0.097));
+    let found = start_penetrations(&mut world, 1e-4);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].2 - 0.003).abs() < 1e-4, "{found:?}");
+}
+
 /// Ground that rolls by 8 cm, 4 m across.
 fn rolling_ground() -> Heightfield {
     let (points, cell) = (41, 0.1);

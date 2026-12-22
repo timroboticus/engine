@@ -36,6 +36,9 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   other, to check what a generator built (static geoms are named `static/<name>/<entity bits>` in the model), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
+- `start_penetrations(world, tolerance_m) -> (geom, geom, depth_m)`: `penetrations` of the body trees and static
+  geoms in a `World` of their own, as spawned and with joints where they start, without simulating: for a
+  generator to check what it made before it is used. A few milliseconds for a furnished room.
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
 - `reseed(&mut World, seed)`: restarts the randomness, to run another episode in the same world. With
