@@ -2,16 +2,16 @@ version: "3"
 
 tasks:
   setup:
-    desc: Download dependencies
+    desc: Download dependencies, install the git hooks
     cmds:
       - cargo fetch
+      - pre-commit install --config "${ROBOTS_HOOKS:?run this in the devcontainer}"
 
   check:
-    desc: Format check, lint, test
+    desc: The git hooks on every file (format, lint), then the tests
     cmds:
-      - cargo fmt --all -- --check
-      - cargo clippy --all-targets --all-features -- -D warnings
-      - cargo test --all-features
+      - pre-commit run --all-files --config "${ROBOTS_HOOKS:?run this in the devcontainer}"
+      - cargo test --locked --all-features
 
   fmt:
     desc: Format code
