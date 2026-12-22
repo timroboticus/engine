@@ -25,7 +25,9 @@ pub use mujoco_rs;
 
 pub mod prelude {
     pub use crate::arena::{Arena, ArenaConfig, ArenaLayout, ArenaPlugin, Block, Floor, Stairs};
-    pub use crate::assembly::{Assembly, Issue, IssueSeverity, Netlist, PartInstance, Report};
+    pub use crate::assembly::{
+        Assembly, Issue, IssueSeverity, Netlist, PartInstance, Report, Supply,
+    };
     pub use crate::camera::{
         CameraPlugin, CameraSpec, CameraState, DepthFormat, DepthPicture, DepthSpec, Picture,
         PictureFormat,

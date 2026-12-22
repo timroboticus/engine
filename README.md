@@ -326,6 +326,10 @@ the value itself or `None`.
   be driven → `InputSource::Controller(pin)` or `High` for one tied to a supply), `motor_channel`
   (motor → (driver, index in its `channels`)), `drives` (joint drive → `DriveLink { motor, encoder,
   computer }`), `usb_host` (device → computer). `CircuitState` uses the same indices.
+- `Netlist::supplies() -> Vec<Supply>`: every regulated, mains and battery output (`output` as `part.pin`), with
+  `typical_a` (what the parts it feeds draw while running, from their data sheets), `peak_a` (motors stalled,
+  computers busy, lamps on; what the warning about it uses), `limit_a` (its rating or a battery's max discharge)
+  and `battery`.
 - `Report`/`Issue`/`IssueSeverity`; `Report` prints one line per issue.
 
 ### Circuit (`circuit`)

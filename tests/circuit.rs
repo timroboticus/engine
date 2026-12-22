@@ -199,6 +199,19 @@ fn valid_assembly_has_no_errors() {
 }
 
 #[test]
+fn supplies_count_the_stalled_motor_at_peak() {
+    let (net, _) = Netlist::build(&assembly(&[], &[]), &catalog());
+    let supplies = net.unwrap().supplies();
+    let names: Vec<_> = supplies.iter().map(|s| s.output.as_str()).collect();
+    assert_eq!(names, ["battery.+", "buck.OUT", "mcu.3V3"]);
+    let pack = &supplies[0];
+    assert!(
+        pack.battery && pack.peak_a > pack.typical_a + 1.0,
+        "{pack:?}"
+    );
+}
+
+#[test]
 fn five_volt_echo_into_three_volt_pin_is_an_error() {
     let mut a = assembly(&[], &[]);
     a.parts.push(PartInstance {

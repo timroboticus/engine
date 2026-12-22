@@ -625,35 +625,71 @@ fn check_power(net: &Netlist, report: &mut Report) {
 
 /// Worst-case current drawn from each power output, against its rating.
 fn check_current(net: &Netlist, report: &mut Report) {
-    for (i, (name, spec)) in net.parts.iter().enumerate() {
-        for (pin, def) in &spec.pins {
-            let id = (i, pin.clone());
-            let (limit, what) = match def {
-                Pin::PowerOut(
-                    PowerSource::Regulated { max_current_a, .. }
-                    | PowerSource::Mains { max_current_a, .. },
-                ) => (*max_current_a, "rated"),
-                Pin::PowerOut(PowerSource::Battery) => match &spec.model {
-                    Model::Battery {
-                        max_discharge_a,
-                        parallel,
-                        ..
-                    } => (*max_discharge_a * *parallel as f32, "max discharge"),
-                    _ => continue,
-                },
-                _ => continue,
+    for supply in net.supplies() {
+        if supply.peak_a > supply.limit_a {
+            let what = if supply.battery {
+                "max discharge"
+            } else {
+                "rated"
             };
-            let peak = peak_current(net, &id, 0);
-            if peak > limit {
-                report.warn(format!(
-                    "{name}.{pin} may need {peak:.2} A at peak (motors stalled, computer busy), above its {limit:.2} A {what} current"
-                ));
-            }
+            report.warn(format!(
+                "{} may need {:.2} A at peak (motors stalled, computer busy), above its {:.2} A {what} current",
+                supply.output, supply.peak_a, supply.limit_a
+            ));
         }
     }
 }
 
-fn peak_current(net: &Netlist, out: &PinId, depth: usize) -> f32 {
+/// A power output, and what may be drawn from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Supply {
+    /// As `part.pin`.
+    pub output: String,
+    /// What the parts it feeds draw while running, as their data sheets say.
+    pub typical_a: f32,
+    /// With motors stalled, computers busy and lamps on.
+    pub peak_a: f32,
+    /// Its rating, or a battery's max discharge.
+    pub limit_a: f32,
+    pub battery: bool,
+}
+
+impl Netlist {
+    /// Every regulated, mains and battery output, in the order of the parts.
+    pub fn supplies(&self) -> Vec<Supply> {
+        let mut supplies = Vec::new();
+        for (i, (name, spec)) in self.parts.iter().enumerate() {
+            for (pin, def) in &spec.pins {
+                let id = (i, pin.clone());
+                let (limit_a, battery) = match def {
+                    Pin::PowerOut(
+                        PowerSource::Regulated { max_current_a, .. }
+                        | PowerSource::Mains { max_current_a, .. },
+                    ) => (*max_current_a, false),
+                    Pin::PowerOut(PowerSource::Battery) => match &spec.model {
+                        Model::Battery {
+                            max_discharge_a,
+                            parallel,
+                            ..
+                        } => (*max_discharge_a * *parallel as f32, true),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                supplies.push(Supply {
+                    output: format!("{name}.{pin}"),
+                    typical_a: drawn(self, &id, false, 0),
+                    peak_a: drawn(self, &id, true, 0),
+                    limit_a,
+                    battery,
+                });
+            }
+        }
+        supplies
+    }
+}
+
+fn drawn(net: &Netlist, out: &PinId, peak: bool, depth: usize) -> f32 {
     if depth > 32 {
         return 0.0;
     }
@@ -662,7 +698,7 @@ fn peak_current(net: &Netlist, out: &PinId, depth: usize) -> f32 {
         if src != out {
             continue;
         }
-        total += peak_input_current(net, input, depth + 1);
+        total += drawn_by(net, input, peak, depth + 1);
     }
     if let Pin::PowerOut(PowerSource::Regulated { quiescent_a, .. }) = net.pin(out) {
         total += quiescent_a;
@@ -670,7 +706,7 @@ fn peak_current(net: &Netlist, out: &PinId, depth: usize) -> f32 {
     total
 }
 
-fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
+fn drawn_by(net: &Netlist, input: &PinId, peak: bool, depth: usize) -> f32 {
     let (part, spec) = (input.0, &net.parts[input.0].1);
     let mut total: f32 = spec
         .power
@@ -687,12 +723,15 @@ fn peak_input_current(net: &Netlist, input: &PinId, depth: usize) -> f32 {
         }) = def
             && from == &input.1
         {
-            let out_current = peak_current(net, &(part, pin.clone()), depth + 1);
+            let out_current = drawn(net, &(part, pin.clone()), peak, depth + 1);
             total += match (efficiency, net.voltage_range(input)) {
                 (Some(eff), Some((lo, _))) if lo > 0.0 => output_v * out_current / (eff * lo),
                 _ => out_current,
             };
         }
+    }
+    if !peak {
+        return total;
     }
     if let Model::Computer {
         supply,
