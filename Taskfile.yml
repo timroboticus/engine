@@ -10,7 +10,17 @@ tasks:
   check:
     desc: The git hooks on every file (format, lint), then the tests
     cmds:
+      - task: lint
+      - task: test
+
+  lint:
+    desc: The git hooks on every file (format, lint)
+    cmds:
       - pre-commit run --all-files --config "${ROBOTS_HOOKS:?run this in the devcontainer}"
+
+  test:
+    desc: The tests
+    cmds:
       - cargo test --locked --all-features
 
   fmt:

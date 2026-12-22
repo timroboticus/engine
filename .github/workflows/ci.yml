@@ -10,4 +10,7 @@ permissions:
 
 jobs:
   check:
-    uses: timroboticus/robots/.github/workflows/rust-module.yml@v0.1.3
+    uses: timroboticus/robots/.github/workflows/module.yml@v0.1.3
+    with:
+      rust: .
+      tasks: '["lint", "test"]'
