@@ -8,8 +8,8 @@ This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules h
 
 ## Commands
 
-- `task check`: must pass before every commit (fmt, clippy `-D warnings`, tests).
-- `task fmt`: format.
+- `go-task check`: must pass before every commit (fmt, clippy `-D warnings`, tests).
+- `go-task fmt`: format.
 - `cargo run --release --example arena -- --seed N`: view an arena.
 
 ## Rules
@@ -17,7 +17,7 @@ This module follows the root `CLAUDE.md` (outside-in rule, conventions). Rules h
 - The public API is what `README.md` documents. Update it in the same change as the code.
 - Keep it generic: no robot-specific types here. Robot concepts belong in `framework`; real
   parts belong in a catalog (`parts`), never in engine code.
-- A new kind of part = a new `Model` variant + its simulation in `circuit.rs` + validation rules
+- A new kind of part = a new `Model` variant + its simulation in `src/circuit/` + validation rules
   in `assembly.rs` + a test in `tests/circuit.rs`.
 - Model physics from datasheet quantities (stall torque, free speed, OCV curve, noise density),
   never tuned magic numbers.
