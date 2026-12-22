@@ -227,8 +227,8 @@ other. Fingers hold it by friction.
 - `ArenaLayout::generate(seed, &config) -> Result`: deterministic layout (`walls`, `obstacles` as
   `Block`s), or an error if the obstacles don't fit. `ArenaPlugin` panics with it. Obstacles never overlap
   each other; the front and back walls take the corners.
-- `Block::footprint() -> [Vec2; 4]` its corners on the floor (x, z), `Block::overlaps(&other, margin_m)` whether
-  two blocks are inside each other by more than `margin_m`.
+- `Block::rect() -> Rect` its footprint, `Block::footprint() -> [Vec2; 4]` the corners of it (x, z),
+  `Block::overlaps(&other, margin_m)` whether two blocks are inside each other by more than `margin_m`.
 - `ArenaConfig::with_materials(&catalog, floor_id, obstacle_id) -> Result`: materials by id.
 - `ArenaLayout::is_free(point, clearance)`: whether a spot (x, z) is clear of obstacles.
 - `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.
@@ -247,6 +247,14 @@ other. Fingers hold it by friction.
   `ArenaLayout::keep_flat(&blocks)` levels the ground under blocks at their bottom, such as stairs (`Stairs::blocks()`),
   and stands the obstacles on the ground again; `settle()` does the latter alone, after changing obstacles.
   `ArenaLayout` is a `Ground`: 0 without terrain.
+
+### Footprints (`footprint`)
+Rectangles on the floor (x, z) turned about +Y, the one geometry of footprints for arenas and rooms.
+- `Rect { at, yaw, half }` (`Rect::new`): `corners()`, `local(point)` / `world(local)` (its own frame: x along its
+  width, z out of its front), `distance(point)` (0 inside), `depth(point)` (negative outside), `contains(point)`,
+  `grown(by)`, `area()`, `meets(&other, gap)` (whether the two come closer than `gap`; a negative gap: whether they
+  are inside each other by more than that), `front(depth)` (a strip before its +z side), `samples(step)`.
+- `turn(yaw, v)` / `unturn(yaw, v)`: a vector from a footprint's frame into the world's and back; `yaw_of(front)`.
 
 ### Terrain (`terrain`)
 Uneven ground, generated in the Bevy frame, centered on the origin.

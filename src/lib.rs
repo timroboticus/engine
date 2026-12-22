@@ -10,6 +10,7 @@ pub mod circuit;
 pub mod cloth;
 pub mod computer;
 pub mod dirt;
+pub mod footprint;
 pub mod health;
 pub mod imperfect;
 pub mod light;

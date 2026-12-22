@@ -5,6 +5,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::catalog::{MaterialSpec, PartCatalog};
+use crate::footprint::Rect;
 use crate::light::{Lighting, LightingConfig};
 use crate::scene::{GeomDef, Shape, StaticGeom, matte};
 use crate::sim::SimSeed;
@@ -90,35 +91,20 @@ impl Block {
         Transform::from_translation(self.center).with_rotation(Quat::from_rotation_y(self.yaw))
     }
 
+    /// Its footprint on the floor (x, z).
+    pub fn rect(&self) -> Rect {
+        Rect::new(self.center.xz(), self.yaw, self.size.xz() / 2.0)
+    }
+
     /// Corners of its footprint on the floor (x, z).
     pub fn footprint(&self) -> [Vec2; 4] {
-        let turn = Quat::from_rotation_y(self.yaw);
-        let half = self.size / 2.0;
-        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| {
-            let corner = turn * Vec3::new(a * half.x, 0.0, b * half.z);
-            self.center.xz() + corner.xz()
-        })
+        self.rect().corners()
     }
 
     /// Whether two blocks are inside each other by more than `margin_m`, in footprint and height.
     pub fn overlaps(&self, other: &Block, margin_m: f32) -> bool {
         let ((a0, a1), (b0, b1)) = (low_high(self), low_high(other));
-        if a1.min(b1) - a0.max(b0) <= margin_m {
-            return false;
-        }
-        let (a, b) = (self.footprint(), other.footprint());
-        let edges = [a[1] - a[0], a[3] - a[0], b[1] - b[0], b[3] - b[0]];
-        edges.into_iter().all(|edge| {
-            let axis = edge.normalize();
-            let span = |corners: &[Vec2; 4]| {
-                let along = corners.map(|c| c.dot(axis));
-                let min = along.into_iter().fold(f32::INFINITY, f32::min);
-                let max = along.into_iter().fold(f32::NEG_INFINITY, f32::max);
-                (min, max)
-            };
-            let ((a0, a1), (b0, b1)) = (span(&a), span(&b));
-            a1.min(b1) - a0.max(b0) > margin_m
-        })
+        a1.min(b1) - a0.max(b0) > margin_m && self.rect().meets(&other.rect(), -margin_m)
     }
 }
 
