@@ -7,6 +7,7 @@ use super::{Circuit, MotorState};
 use crate::assembly::{InputSource, Netlist};
 use crate::catalog::Model;
 use crate::sim::Data;
+use crate::spread::PartDraw;
 
 /// DC motor constants at the output shaft, derived from datasheet values.
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +21,14 @@ pub struct DcMotorParams {
 }
 
 impl DcMotorParams {
+    /// As the motor turned out.
+    pub(super) fn vary(&mut self, draw: &PartDraw) {
+        self.torque_constant *= draw.torque_constant;
+        self.back_emf_constant *= draw.torque_constant;
+        self.resistance_ohm *= draw.winding_resistance;
+        self.friction_torque_nm *= draw.friction;
+    }
+
     pub fn from_model(model: &Model) -> Option<Self> {
         let Model::DcMotor {
             rated_v,
@@ -48,7 +57,7 @@ impl DcMotorParams {
 
 /// How a mounted motor is driven.
 pub(super) struct Drive {
-    params: DcMotorParams,
+    pub params: DcMotorParams,
     driver: usize,
     supply: Option<usize>,
     in1: Option<InputSource>,

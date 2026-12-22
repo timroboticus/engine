@@ -24,6 +24,7 @@ use crate::scene::{
     BodyDef, BodyTree, CARPET_ROLLING_M, Catch, Catches, GeomDef, JointDef, Shape, SimBody,
     SpawnOrder, StaticGeom, TreeBodies,
 };
+use crate::spread::{Spread, vary_body};
 use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
 
@@ -501,9 +502,16 @@ fn describe(
     tree_entities: &[Entity],
     static_entities: &[Entity],
 ) -> (MjSpec, Vec<(Entity, BodyDef)>, Placed<GeomDef>) {
+    let spread = world.get_resource::<Spread>().copied().unwrap_or_default();
     let trees: Vec<(Entity, BodyDef)> = tree_entities
         .iter()
-        .filter_map(|&e| Some((e, world.get::<BodyTree>(e)?.0.clone())))
+        .filter_map(|&e| {
+            let mut def = world.get::<BodyTree>(e)?.0.clone();
+            if world.get::<Circuit>(e).is_some() {
+                vary_body(&mut def, spread.amount, spread.seed);
+            }
+            Some((e, def))
+        })
         .collect();
     let statics: Placed<GeomDef> = static_entities
         .iter()

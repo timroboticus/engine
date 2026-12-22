@@ -27,8 +27,48 @@ pub struct MaterialSpec {
     /// `None` counts as a common plastic, see [`Strength::default`].
     #[serde(default)]
     pub strength: Option<Strength>,
+    /// How much pieces of it differ. `None` takes [`MaterialSpec::friction_range`]'s and
+    /// [`MaterialSpec::density_tolerance`]'s defaults.
+    #[serde(default)]
+    pub tolerance: Option<MaterialTolerance>,
     #[serde(default)]
     pub source: String,
+}
+
+/// How much two pieces of a material differ, such as two prints or two rubber soles.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct MaterialTolerance {
+    /// Lowest and highest sliding friction.
+    pub friction: (f32, f32),
+    /// ± share of its density.
+    pub density: f32,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Friction of a material without a tolerance: ± this share.
+pub const DEFAULT_FRICTION_TOLERANCE: f32 = 0.15;
+/// Density of a material without a tolerance: ± this share.
+pub const DEFAULT_DENSITY_TOLERANCE: f32 = 0.03;
+
+impl MaterialSpec {
+    /// Lowest and highest friction that a piece of it has.
+    pub fn friction_range(&self) -> (f32, f32) {
+        match &self.tolerance {
+            Some(t) => t.friction,
+            None => (
+                self.friction * (1.0 - DEFAULT_FRICTION_TOLERANCE),
+                self.friction * (1.0 + DEFAULT_FRICTION_TOLERANCE),
+            ),
+        }
+    }
+
+    /// ± share of its density, and so of the mass of a piece of it.
+    pub fn density_tolerance(&self) -> f32 {
+        self.tolerance
+            .as_ref()
+            .map_or(DEFAULT_DENSITY_TOLERANCE, |t| t.density)
+    }
 }
 
 /// How a material takes heat.
@@ -97,7 +137,96 @@ pub struct PartSpec {
     pub power: Vec<PowerRequirement>,
     #[serde(default)]
     pub limits: Limits,
+    /// How much two of it differ. What is `None` comes from [`PartSpec::tolerance`]'s defaults.
+    #[serde(default)]
+    pub tolerance: Option<PartTolerance>,
     pub model: Model,
+}
+
+/// How much two of a part differ, as the maker gives it. Shares are ± of the nominal value.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PartTolerance {
+    /// Of a motor: torque per ampere, and with it the voltage that turning induces.
+    pub torque_constant: Option<f32>,
+    pub winding_resistance: Option<f32>,
+    /// Of a motor: what it takes to turn at all, and its drag.
+    pub friction: Option<f32>,
+    /// Of a joint drive's gears. A servo's stall torque already counts its own.
+    pub gear_efficiency: Option<f32>,
+    /// Of a servo or joint drive: how far off its zero is, in radians either way.
+    pub zero_offset_rad: Option<f32>,
+    /// Of a battery's cells.
+    pub internal_resistance: Option<f32>,
+    /// Of a battery: the share of its capacity that it may lack. It only lowers it.
+    pub capacity_fade: Option<f32>,
+    pub source: String,
+}
+
+/// [`PartTolerance`] with every default filled in. 0 where the kind of part has no such thing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tolerance {
+    pub torque_constant: f32,
+    pub winding_resistance: f32,
+    pub friction: f32,
+    pub gear_efficiency: f32,
+    pub zero_offset_rad: f32,
+    pub internal_resistance: f32,
+    pub capacity_fade: f32,
+}
+
+impl PartSpec {
+    /// What its maker gives, and else what is usual for its kind: motors of a series differ by about a tenth
+    /// (Feetech gives ± 10 % on its no-load figures), cells by a fifth in resistance and a few percent in
+    /// capacity, and a servo's horn sits within a degree or so of its zero.
+    pub fn tolerance(&self) -> Tolerance {
+        let usual = match self.model {
+            Model::Servo { .. } => Tolerance {
+                torque_constant: 0.1,
+                winding_resistance: 0.1,
+                friction: 0.2,
+                zero_offset_rad: 0.02,
+                ..Default::default()
+            },
+            Model::BrushlessMotor { .. } => Tolerance {
+                torque_constant: 0.05,
+                winding_resistance: 0.07,
+                friction: 0.2,
+                ..Default::default()
+            },
+            Model::JointDrive { .. } => Tolerance {
+                gear_efficiency: 0.03,
+                zero_offset_rad: 0.005,
+                ..Default::default()
+            },
+            Model::DcMotor { .. } => Tolerance {
+                torque_constant: 0.1,
+                winding_resistance: 0.1,
+                friction: 0.2,
+                ..Default::default()
+            },
+            Model::Battery { .. } => Tolerance {
+                internal_resistance: 0.2,
+                capacity_fade: 0.05,
+                ..Default::default()
+            },
+            _ => Tolerance::default(),
+        };
+        let Some(given) = &self.tolerance else {
+            return usual;
+        };
+        Tolerance {
+            torque_constant: given.torque_constant.unwrap_or(usual.torque_constant),
+            winding_resistance: given.winding_resistance.unwrap_or(usual.winding_resistance),
+            friction: given.friction.unwrap_or(usual.friction),
+            gear_efficiency: given.gear_efficiency.unwrap_or(usual.gear_efficiency),
+            zero_offset_rad: given.zero_offset_rad.unwrap_or(usual.zero_offset_rad),
+            internal_resistance: given
+                .internal_resistance
+                .unwrap_or(usual.internal_resistance),
+            capacity_fade: given.capacity_fade.unwrap_or(usual.capacity_fade),
+        }
+    }
 }
 
 /// What the part withstands. For what is `None`, [`crate::health`] assumes something by the kind of part.
