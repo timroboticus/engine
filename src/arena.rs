@@ -77,6 +77,42 @@ impl Block {
     pub fn pose(&self) -> Transform {
         Transform::from_translation(self.center).with_rotation(Quat::from_rotation_y(self.yaw))
     }
+
+    /// Corners of its footprint on the floor (x, z).
+    pub fn footprint(&self) -> [Vec2; 4] {
+        let turn = Quat::from_rotation_y(self.yaw);
+        let half = self.size / 2.0;
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| {
+            let corner = turn * Vec3::new(a * half.x, 0.0, b * half.z);
+            self.center.xz() + corner.xz()
+        })
+    }
+
+    /// Whether two blocks are inside each other by more than `margin_m`, in footprint and height.
+    pub fn overlaps(&self, other: &Block, margin_m: f32) -> bool {
+        let ((a0, a1), (b0, b1)) = (low_high(self), low_high(other));
+        if a1.min(b1) - a0.max(b0) <= margin_m {
+            return false;
+        }
+        let (a, b) = (self.footprint(), other.footprint());
+        let edges = [a[1] - a[0], a[3] - a[0], b[1] - b[0], b[3] - b[0]];
+        edges.into_iter().all(|edge| {
+            let axis = edge.normalize();
+            let span = |corners: &[Vec2; 4]| {
+                let along = corners.map(|c| c.dot(axis));
+                let min = along.into_iter().fold(f32::INFINITY, f32::min);
+                let max = along.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                (min, max)
+            };
+            let ((a0, a1), (b0, b1)) = (span(&a), span(&b));
+            a1.min(b1) - a0.max(b0) > margin_m
+        })
+    }
+}
+
+fn low_high(block: &Block) -> (f32, f32) {
+    let half = block.size.y / 2.0;
+    (block.center.y - half, block.center.y + half)
 }
 
 /// A straight flight of steps up to a landing, and perhaps down again on the other side. Forward
@@ -178,7 +214,8 @@ pub struct ArenaLayout {
 pub struct Arena(pub ArenaLayout);
 
 impl ArenaLayout {
-    /// Fails if the obstacles don't fit between the walls and the clear circle around the spawn.
+    /// Obstacles never overlap each other. Fails if they don't fit between the walls and the clear
+    /// circle around the spawn.
     pub fn generate(seed: u64, config: &ArenaConfig) -> Result<Self, String> {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let half = config.size / 2.0;
@@ -192,13 +229,14 @@ impl ArenaLayout {
                 Vec3::new(0.0, h / 2.0, half),
                 Vec3::new(config.size + t, h, t),
             ),
+            // Between the other two, which take the corners.
             (
                 Vec3::new(-half, h / 2.0, 0.0),
-                Vec3::new(t, h, config.size + t),
+                Vec3::new(t, h, config.size - t),
             ),
             (
                 Vec3::new(half, h / 2.0, 0.0),
-                Vec3::new(t, h, config.size + t),
+                Vec3::new(t, h, config.size - t),
             ),
         ]
         .into_iter()
@@ -238,11 +276,15 @@ impl ArenaLayout {
             if Vec2::new(x, z).length() - footprint < config.spawn_clearance {
                 continue;
             }
-            obstacles.push(Block {
+            let block = Block {
                 center: Vec3::new(x, size.y / 2.0, z),
                 size,
                 yaw,
-            });
+            };
+            if obstacles.iter().any(|other| block.overlaps(other, 0.0)) {
+                continue;
+            }
+            obstacles.push(block);
         }
 
         Ok(Self {
@@ -410,6 +452,27 @@ mod tests {
                 assert!(block.center.z.abs() + radius <= inner);
                 assert!(block.center.xz().length() - radius >= config.spawn_clearance);
             }
+            for (i, a) in layout.obstacles.iter().enumerate() {
+                for b in &layout.obstacles[i + 1..] {
+                    assert!(!a.overlaps(b, 0.0), "seed {seed}: {a:?} and {b:?}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn turned_blocks_overlap_only_when_inside_each_other() {
+        let block = |x: f32, yaw: f32| Block {
+            center: Vec3::new(x, 0.5, 0.0),
+            size: Vec3::ONE,
+            yaw,
+        };
+        let quarter = std::f32::consts::FRAC_PI_4;
+        assert!(block(0.0, 0.0).overlaps(&block(0.9, 0.0), 0.0));
+        assert!(!block(0.0, 0.0).overlaps(&block(1.1, 0.0), 0.0));
+        // A diamond reaches 0.71 m from its middle.
+        assert!(block(0.0, 0.0).overlaps(&block(1.15, quarter), 0.0));
+        assert!(!block(0.0, 0.0).overlaps(&block(1.25, quarter), 0.0));
+        assert!(!block(0.0, 0.0).overlaps(&block(0.9, 0.0), 0.2));
     }
 }

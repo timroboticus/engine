@@ -32,7 +32,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   or other tree that it touches now, `overlaps(depth_m) -> (geom, geom, depth_m, contact)` solid shapes of
   different trees, or of a tree and a static geom, inside each other by more than `depth_m` whatever the contact
   filters say, deepest first, and whether MuJoCo has a contact between them (things must never pass through each
-  other: a test can ask this of any world), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
+  other: a test can ask this of any world), `penetrations(tolerance_m)` the same and also static geoms inside each
+  other, to check what a generator built (static geoms are named `static/<name>/<entity bits>` in the model), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `headless_app(seed) -> App`: no window/renderer; each `update()` is one fixed step (1/60 s).
@@ -187,7 +188,10 @@ other. Fingers hold it by friction.
 - `ArenaConfig`: floor size, walls, obstacle count/size range, spawn clearance around the origin,
   optional `floor_material` / `obstacle_material`.
 - `ArenaLayout::generate(seed, &config) -> Result`: deterministic layout (`walls`, `obstacles` as
-  `Block`s), or an error if the obstacles don't fit. `ArenaPlugin` panics with it.
+  `Block`s), or an error if the obstacles don't fit. `ArenaPlugin` panics with it. Obstacles never overlap
+  each other; the front and back walls take the corners.
+- `Block::footprint() -> [Vec2; 4]` its corners on the floor (x, z), `Block::overlaps(&other, margin_m)` whether
+  two blocks are inside each other by more than `margin_m`.
 - `ArenaConfig::with_materials(&catalog, floor_id, obstacle_id) -> Result`: materials by id.
 - `ArenaLayout::is_free(point, clearance)`: whether a spot (x, z) is clear of obstacles.
 - `Floor`: marks the floor entity, e.g. to ignore it in `Physics::touching`.

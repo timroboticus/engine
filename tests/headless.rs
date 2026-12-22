@@ -442,3 +442,16 @@ fn a_dropped_ball_does_not_sink_into_the_floor() {
     let resting = deepest[60..].iter().copied().fold(0.0, f64::max);
     assert!(resting < 0.0005, "{:.2} mm in at rest", resting * 1e3);
 }
+
+#[test]
+fn nothing_in_an_arena_passes_through_anything() {
+    for seed in 0..20 {
+        let mut app = headless_app(seed);
+        app.add_plugins(ArenaPlugin::default());
+        app.finish();
+        app.cleanup();
+        app.update();
+        let found = app.world_mut().resource_mut::<Physics>().penetrations(1e-4);
+        assert!(found.is_empty(), "seed {seed}: {found:?}");
+    }
+}

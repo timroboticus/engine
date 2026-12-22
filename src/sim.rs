@@ -208,6 +208,16 @@ impl Physics {
     /// never pass through each other, so a test can ask this of any world. The last field says whether MuJoCo
     /// has a contact between them: if not, a filter lets them through; if so, the contact is too soft.
     pub fn overlaps(&mut self, depth_m: f64) -> Vec<(String, String, f64, bool)> {
+        self.inside(depth_m, false)
+    }
+
+    /// Like [`Physics::overlaps`], and also static geoms inside each other: whatever a generator made that
+    /// passes through something else. Ask it right after spawning a world, to check the generator.
+    pub fn penetrations(&mut self, tolerance_m: f64) -> Vec<(String, String, f64, bool)> {
+        self.inside(tolerance_m, true)
+    }
+
+    fn inside(&mut self, depth_m: f64, statics: bool) -> Vec<(String, String, f64, bool)> {
         let Some(data) = &mut self.data else {
             return Vec::new();
         };
@@ -219,7 +229,8 @@ impl Physics {
         let mut found = Vec::new();
         for (i, &a) in solid.iter().enumerate() {
             for &b in &solid[i + 1..] {
-                if self.geom_owner[a] == self.geom_owner[b] || fixed(a) && fixed(b) {
+                let both_fixed = fixed(a) && fixed(b);
+                if self.geom_owner[a] == self.geom_owner[b] || both_fixed && !statics {
                     continue;
                 }
                 let [pa, pb] = [a, b].map(|g| data.geom_xpos()[g]);
@@ -572,7 +583,7 @@ fn describe(
         geom.material.friction = dusty.unwrap_or(geom.material.friction);
         add_geom(
             spec.world_body_mut(),
-            &format!("static/{}", entity.to_bits()),
+            &format!("static/{}/{}", geom.name, entity.to_bits()),
             &geom,
             // Of two surfaces MuJoCo takes the higher friction, unless one has priority.
             i32::from(dusty.is_some()),
