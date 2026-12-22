@@ -14,8 +14,9 @@ use crate::circuit::Clutch;
 use crate::scene::{BodyDef, JointDef, Shape};
 use crate::sim::{Data, ModelIds, clutch_name, horn};
 use damage::{Peaks, Section, bounds, fatigue, shock_mps, shocked, solid, structure};
+pub(crate) use heat::ROOM_C;
 pub(crate) use heat::to_air;
-use heat::{COPPER_PER_K, Lump, MAGNET_PER_K, ROOM_C, ageing, softened, surface};
+use heat::{COPPER_PER_K, Lump, MAGNET_PER_K, ageing, softened, surface};
 
 /// Whether heat and damage change what robots do. Off by default.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]

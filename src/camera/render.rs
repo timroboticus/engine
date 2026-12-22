@@ -68,6 +68,7 @@ struct GpuPicture {
     grid_low: V4,
     grid: [u32; 4],
     grid_step: V4,
+    dirt: V4,
     shading: [f32; 16],
     tone: [V4; 16],
 }
@@ -902,6 +903,7 @@ impl Batch {
             grid_low: v4(grid_low, 0.0),
             grid: [grid[0], grid[1], grid[2], slot + texel],
             grid_step: v4(GRID_M, shot.haze_per_m),
+            dirt: shot.dirt,
         });
     }
 }

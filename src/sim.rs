@@ -17,6 +17,7 @@ use crate::circuit::{AmbientTemperature, Circuit, Radio, SimRng};
 use crate::cloth::ClothWorld;
 use crate::dirt::Carpet;
 use crate::health::DamageEffects;
+use crate::imperfect::{ImperfectRng, Imperfections, damping_ratio};
 use crate::light::{Lamp, Sky};
 use crate::mesh::MeshAsset;
 use crate::mj::{inertia_to_mj, quat_from_mj, quat_to_mj, vec_from_mj, vec_to_mj};
@@ -59,6 +60,8 @@ impl Plugin for SimPlugin {
             .init_resource::<Sky>()
             .init_resource::<Weather>()
             .init_resource::<DamageEffects>()
+            .init_resource::<Imperfections>()
+            .insert_resource(ImperfectRng::new(self.seed))
             .init_resource::<ClothWorld>()
             .add_systems(FixedUpdate, (compile, step).chain());
     }
@@ -74,6 +77,7 @@ pub fn reseed(world: &mut World, seed: u64) {
     world.insert_resource(SimSeed(seed));
     world.insert_resource(sensor_noise(seed));
     world.insert_resource(Air::new(seed));
+    world.insert_resource(ImperfectRng::new(seed));
 }
 
 /// An app without window or renderer where every `update()` advances exactly one fixed step
@@ -350,6 +354,31 @@ impl Physics {
         self.model = Some(worn);
     }
 
+    /// Sets how far joints turn against their horns, by tendon name, on the model.
+    fn widen_play(&mut self, tree: Entity, play: &[(String, f32)]) {
+        let (Some(model), Some(data)) = (&self.model, &mut self.data) else {
+            return;
+        };
+        let mut worn = MjModel::clone(model);
+        let ids = ModelIds {
+            model,
+            prefix: prefix(tree),
+        };
+        for (name, half) in play {
+            if let Some(tendon) = ids.tendon(name) {
+                let half = f64::from(*half);
+                // SAFETY: `tendon` is one of the model's, and nobody else has this copy yet.
+                unsafe {
+                    *worn.ffi_mut().tendon_range.add(2 * tendon) = -half;
+                    *worn.ffi_mut().tendon_range.add(2 * tendon + 1) = half;
+                }
+            }
+        }
+        let worn = Arc::new(worn);
+        data.swap_model(worn.clone());
+        self.model = Some(worn);
+    }
+
     /// Angle (rad, 0 in the pose in which the body is defined) and velocity (rad/s) of the hinge that the body named
     /// `body` of a tree turns on. `None` before the first update, and for bodies without a hinge.
     pub fn hinge(&self, tree: Entity, body: &str) -> Option<(f32, f32)> {
@@ -563,6 +592,7 @@ fn describe(
         add_meshes(&mut spec, &mut meshes, def);
     }
     let dusty = world.resource::<Weather>().floor_friction;
+    let bounce = world.resource::<Imperfections>().bounce;
     for (entity, geom, pose) in &statics {
         let mut geom = GeomDef {
             pose: *pose * geom.pose,
@@ -576,6 +606,7 @@ fn describe(
             &geom,
             // Of two surfaces MuJoCo takes the higher friction, unless one has priority.
             i32::from(dusty.is_some()),
+            bounce,
         );
     }
     for (entity, def) in &trees {
@@ -583,7 +614,13 @@ fn describe(
             .get::<Circuit>(*entity)
             .map(|c| c.joint_extras())
             .unwrap_or_default();
-        add_body(spec.world_body_mut(), def, &prefix(*entity), &extras);
+        add_body(
+            spec.world_body_mut(),
+            def,
+            &prefix(*entity),
+            &extras,
+            bounce,
+        );
         touch_parents(&mut spec, def, &prefix(*entity));
         if def.joint == JointDef::Fixed {
             leave_room(&mut spec, def, def, &prefix(*entity));
@@ -620,6 +657,10 @@ fn compile(world: &mut World) {
     if current == world.resource::<Physics>().compiled {
         refresh_sky(world);
         return;
+    }
+    let imperfections = *world.resource::<Imperfections>();
+    for mut circuit in world.query::<&mut Circuit>().iter_mut(world) {
+        circuit.set_imperfections(imperfections);
     }
     let (mut spec, trees, statics) = describe(world, &tree_entities, &static_entities);
     let model = Arc::new(
@@ -683,7 +724,10 @@ fn compile(world: &mut World) {
             let names = all_names(def);
             names
                 .iter()
-                .filter(|n| extras.get(*n).is_some_and(|e| e.clutch_nm.is_some()))
+                .filter(|n| {
+                    let horned = |e: &JointExtra| e.clutch_nm.or(e.play_rad).is_some();
+                    extras.get(*n).is_some_and(horned)
+                })
                 .count()
         });
         geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def) + horns));
@@ -828,6 +872,8 @@ pub(crate) struct JointExtra {
     pub damping: f32,
     /// A clutch between the motor and the joint, slipping at this torque: the motor then turns a horn of its own.
     pub clutch_nm: Option<f32>,
+    /// Play of the gears: the motor turns a horn of its own, which the joint follows within this.
+    pub play_rad: Option<f32>,
 }
 
 pub(crate) type JointExtras = BTreeMap<String, JointExtra>;
@@ -841,7 +887,11 @@ pub(crate) fn clutch_name(body: &str) -> String {
     format!("{body} clutch")
 }
 
-fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExtras) {
+pub(crate) fn play_name(body: &str) -> String {
+    format!("{body} play")
+}
+
+fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExtras, bounce: bool) {
     let name = format!("{prefix}{}", def.name);
     let body = parent
         .add_body()
@@ -871,8 +921,8 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
             start_rad: _,
         } => {
             let extra = extras.get(&def.name).copied().unwrap_or_default();
-            // With a clutch, the motor's share goes to a horn of its own on the same axis.
-            let (on_joint, on_horn) = match extra.clutch_nm {
+            // With a clutch or play, the motor's share goes to a horn of its own on the same axis.
+            let (on_joint, on_horn) = match extra.clutch_nm.or(extra.play_rad) {
                 Some(_) => (JointExtra::default(), Some(extra)),
                 None => (extra, None),
             };
@@ -927,10 +977,10 @@ fn add_body(parent: &mut MjsBody, def: &BodyDef, prefix: &str, extras: &JointExt
         }
     }
     for geom in &def.geoms {
-        add_geom(body, &format!("{name}/{}", geom.name), geom, 0);
+        add_geom(body, &format!("{name}/{}", geom.name), geom, 0, bounce);
     }
     for child in &def.children {
-        add_body(body, child, prefix, extras);
+        add_body(body, child, prefix, extras, bounce);
     }
     if let Some((extra, axis)) = horn_of {
         let horn = format!("{prefix}{}", horn(&def.name));
@@ -1074,8 +1124,10 @@ fn friction(geom: &GeomDef, priority: i32) -> ([f64; 3], i32) {
     }
 }
 
-fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
+fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32, bounce: bool) {
     let (friction, priority) = friction(geom, priority);
+    let grips = geom.grips || geom.pad.is_some();
+    let bounce = (bounce && !grips).then_some(geom.material.restitution);
     if let Shape::Mesh(mesh) = &geom.shape {
         // Each piece weighs in proportion to the box around it.
         let sizes: Vec<f32> = mesh
@@ -1102,8 +1154,8 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
             if !geom.collides {
                 g.with_contype(0).with_conaffinity(0);
             }
-            hard(g);
-            if geom.grips || geom.pad.is_some() {
+            hard(g, bounce);
+            if grips {
                 grip(g);
             }
         }
@@ -1137,8 +1189,8 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     if !geom.collides {
         g.with_contype(0).with_conaffinity(0);
     }
-    hard(g);
-    if geom.grips || geom.pad.is_some() {
+    hard(g, bounce);
+    if grips {
         grip(g);
     }
     if geom.rolling_m > 0.0 {
@@ -1148,14 +1200,22 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
     }
 }
 
-const HARD_S: f64 = 4.0 / PHYSICS_HZ;
+pub(crate) const HARD_S: f64 = 4.0 / PHYSICS_HZ;
 
 /// MuJoCo's default contact gives with the lighter body's mass: a leg or a door leaf pushed hard went 2–3 cm
 /// into furniture, a dropped baseball 3 cm into the floor. Solid things must not pass through each other: a
 /// time constant of four steps and nearly full impedance keep it under a millimetre. Two steps, MuJoCo's
 /// least, threw a tumbling box up into the air.
-fn hard(geom: &mut MjsGeom) {
-    geom.with_solref([HARD_S, 1.0])
+///
+/// With [`Imperfections::bounce`], the damping ratio of a material's `restitution` instead of 1. Its stiffness
+/// 1/(τζ)² never falls below the one above: τ = max(HARD_S, 3 steps / ζ) keeps τζ between three steps and HARD_S.
+/// At two steps the steps themselves added up to 40 % to how high things bounced (ADR 0038).
+fn hard(geom: &mut MjsGeom, bounce: Option<f32>) {
+    let solref = bounce.map_or([HARD_S, 1.0], |e| {
+        let z = damping_ratio(e);
+        [HARD_S.max(3.0 / PHYSICS_HZ / z), z]
+    });
+    geom.with_solref(solref)
         .with_solimp([0.95, 0.99, 0.001, 0.5, 2.0]);
 }
 
@@ -1244,6 +1304,7 @@ pub(crate) fn step(world: &mut World) {
     let ambient = *world.resource::<AmbientTemperature>();
     let weather = *world.resource::<Weather>();
     let effects = *world.resource::<DamageEffects>();
+    let imperfections = *world.resource::<Imperfections>();
     world.resource_scope(|world, mut physics: Mut<Physics>| {
         let physics = &mut *physics;
         physics.forget_touches();
@@ -1262,18 +1323,23 @@ pub(crate) fn step(world: &mut World) {
             cloth.adopt(world, model, data, dt as f32);
         }
         let catches = physics.catches(world);
+        let mut streams = world.remove_resource::<ImperfectRng>();
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
+            let Some(streams) = streams.as_mut() else {
+                return;
+            };
             let mut circuits = world.query::<(Entity, &mut Circuit, Option<&Radio>)>();
             for (_, mut circuit, _) in circuits.iter_mut(world) {
                 circuit.set_air(wind.length(), weather.haze_per_m());
                 circuit.set_damage_effects(effects.0);
+                circuit.set_imperfections(imperfections);
             }
             for _ in 0..steps {
                 let Some(data) = physics.data.as_mut() else {
                     return;
                 };
                 for (_, mut circuit, radio) in circuits.iter_mut(world) {
-                    circuit.before_step(data, radio.copied(), &mut rng.0);
+                    circuit.before_step(data, radio.copied(), &mut rng.0, streams);
                 }
                 if windy {
                     for sail in physics.sails.iter().flatten() {
@@ -1307,13 +1373,19 @@ pub(crate) fn step(world: &mut World) {
                 }
                 physics.record_touches();
             }
-            for (_, mut circuit, _) in circuits.iter_mut(world) {
+            for (tree, mut circuit, _) in circuits.iter_mut(world) {
                 circuit.settle_heat(ambient, fixed_dt as f32);
                 if let Some(friction) = circuit.health.new_friction() {
                     physics.stiffen(friction);
                 }
+                if let Some(play) = circuit.new_play() {
+                    physics.widen_play(tree, &play);
+                }
             }
         });
+        if let Some(streams) = streams {
+            world.insert_resource(streams);
+        }
         cloth.sync(world, &physics.bodies);
         world.insert_resource(cloth);
     });

@@ -27,18 +27,22 @@ use crate::assembly::Netlist;
 use crate::camera::{CameraMount, CameraState};
 use crate::catalog::Model;
 use crate::computer::{ComputerState, PolicyCommand, Vision, Workload};
-use crate::health::{GearSpec, Health};
+use crate::health::{Cause, GearSpec, Health};
+use crate::imperfect::{ImperfectRng, Imperfections};
 use crate::mj::{quat_to_mj, vec_to_mj};
 use crate::scene::BodyDef;
-use crate::sim::{Data, JointExtra, JointExtras, ModelIds, PHYSICS_HZ, clutch_name, horn};
+use crate::sim::{
+    Data, HARD_S, JointExtra, JointExtras, ModelIds, PHYSICS_HZ, clutch_name, horn, play_name,
+};
 use crate::weather::Weather;
-use joints::JointMount;
+use joints::{Bus, JointMount};
 use motors::Drive;
+use mujoco_rs::wrappers::mj_editing::MjtLimited;
 use optics::LampMount;
 use power::PowerNet;
 use program::Running;
 pub(crate) use sensors::SampleClock;
-use sensors::{EncoderMount, cone};
+use sensors::{EncoderMount, ImuBias, cone};
 use tags::TagReader;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -79,6 +83,8 @@ pub struct CircuitState {
     pub motors: BTreeMap<usize, MotorState>,
     /// What each joint drive measures, while it is on.
     pub joints: BTreeMap<usize, JointReading>,
+    /// With [`Imperfections::bus`]: how old the command that each joint drive follows was when it got there.
+    pub command_age_s: BTreeMap<usize, f32>,
     pub computers: BTreeMap<usize, ComputerState>,
     pub cameras: BTreeMap<usize, CameraState>,
     /// Brightness of the robot's lamps, 0..1.
@@ -104,6 +110,9 @@ struct SensorMount {
     cone: Vec<Quat>,
     /// Error of an IMU's idea of up, once drawn.
     tilt: Option<Quat>,
+    /// With [`Imperfections::sensor_bias`], once drawn.
+    bias: Option<ImuBias>,
+    offset_m: Option<f32>,
 }
 
 /// Model ids of the mounts, resolved when the scene compiles.
@@ -155,6 +164,13 @@ pub struct Circuit {
     vision: Option<Vision>,
     airflow_mps: f32,
     haze_per_m: f32,
+    imperfect: Imperfections,
+    buses: BTreeMap<usize, Bus>,
+    /// As the model has it, by tendon name.
+    play: Vec<(String, f32)>,
+    /// With [`Imperfections::lens_dust`], per camera and optical range sensor: middle (x and y as shares of the
+    /// picture's width), radius (the same) and cover (0..1) of the dust on its lens or window.
+    dust: BTreeMap<usize, [f32; 4]>,
     links: Links,
 }
 
@@ -201,6 +217,10 @@ impl Circuit {
             vision: None,
             airflow_mps: 0.0,
             haze_per_m: 0.0,
+            imperfect: Imperfections::default(),
+            buses: BTreeMap::new(),
+            play: Vec::new(),
+            dust: BTreeMap::new(),
             links: Links::default(),
         }
     }
@@ -258,6 +278,8 @@ impl Circuit {
             clock: SampleClock::default(),
             cone: cone(fov_deg),
             tilt: None,
+            bias: None,
+            offset_m: None,
         });
         Ok(())
     }
@@ -271,6 +293,8 @@ impl Circuit {
             clock: SampleClock::default(),
             cone: Vec::new(),
             tilt: None,
+            bias: None,
+            offset_m: None,
         });
         Ok(())
     }
@@ -327,6 +351,7 @@ impl Circuit {
             counts_per_rad: encoder_counts_per_rad(model(part), model(motor_part))
                 .expect("checked above"),
             last_angle: 0.0,
+            zero: None,
         });
         Ok(())
     }
@@ -350,6 +375,7 @@ impl Circuit {
                     friction,
                     damping,
                     clutch_nm: j.clutch().map(|c| c.slip_nm),
+                    play_rad: j.play_rad(&self.netlist, self.imperfect.gear_play),
                 };
                 (j.body.clone(), extras)
             }))
@@ -362,9 +388,14 @@ impl Circuit {
 
     pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
         let motors = self.motors.iter().map(|m| (m.part, m.body.clone()));
-        let joints = self.joints.iter().map(|j| match j.clutch() {
-            Some(_) => (j.motor, horn(&j.body)),
-            None => (j.motor, j.body.clone()),
+        let gear_play = self.imperfect.gear_play;
+        let joints = self.joints.iter().map(|j| {
+            let body = if j.horned(&self.netlist, gear_play) {
+                horn(&j.body)
+            } else {
+                j.body.clone()
+            };
+            (j.motor, body)
         });
         for (part, body) in motors.chain(joints) {
             spec.add_actuator()
@@ -383,6 +414,22 @@ impl Circuit {
                 .with_frictionloss(f64::from(clutch.slip_nm))
                 .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
                 .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+            tendon.wrap_joint(&format!("{prefix}{}", mount.body), 1.0);
+            tendon.wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
+        }
+        for mount in &self.joints {
+            let Some(play) = mount.play_rad(&self.netlist, gear_play) else {
+                continue;
+            };
+            // The teeth meet at either end of the play, as hard as things that touch.
+            let half = f64::from(play / 2.0);
+            let tendon = spec
+                .add_tendon()
+                .with_name(&format!("{prefix}{}", play_name(&mount.body)))
+                .with_limited(MjtLimited::mjLIMITED_TRUE)
+                .with_range([-half, half])
+                .with_solref_limit([HARD_S, 1.0])
+                .with_solimp_limit([0.95, 0.99, 0.001, 0.5, 2.0]);
             tendon.wrap_joint(&format!("{prefix}{}", mount.body), 1.0);
             tendon.wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
         }
@@ -480,12 +527,16 @@ impl Circuit {
             .iter()
             .map(|m| actuated(m.part, &m.body))
             .collect();
+        let gear_play = self.imperfect.gear_play;
         let joints = self
             .joints
             .iter()
-            .map(|j| match j.clutch() {
-                Some(_) => actuated(j.motor, &horn(&j.body)),
-                None => actuated(j.motor, &j.body),
+            .map(|j| {
+                if j.horned(&self.netlist, gear_play) {
+                    actuated(j.motor, &horn(&j.body))
+                } else {
+                    actuated(j.motor, &j.body)
+                }
             })
             .collect();
         for (m, link) in self.motors.iter().zip(&motors) {
@@ -515,6 +566,7 @@ impl Circuit {
             .iter()
             .map(|r| ids.body(&r.body))
             .collect();
+        self.play.clear();
         self.links = Links {
             motors,
             joints,
@@ -549,6 +601,30 @@ impl Circuit {
             let broken = parts.map(|i| self.health.out_of_order(i));
             self.state.broken.extend(broken);
         }
+    }
+
+    pub(crate) fn set_imperfections(&mut self, imperfect: Imperfections) {
+        self.imperfect = imperfect;
+    }
+
+    /// Play of the gears as they wear, by tendon name: half of it either way, if that has changed. In steps of a
+    /// tenth of their wear, since a change means a new model.
+    pub(crate) fn new_play(&mut self) -> Option<Vec<(String, f32)>> {
+        let gear_play = self.imperfect.gear_play;
+        let mut play = Vec::new();
+        for mount in &self.joints {
+            let Some(new) = mount.play_rad(&self.netlist, gear_play) else {
+                continue;
+            };
+            let wear = self.health.items[mount.motor].damage[Cause::Wear as usize].min(1.0) as f32;
+            let worn = (wear * 10.0).floor() / 10.0;
+            play.push((play_name(&mount.body), new * (1.0 + 3.0 * worn) / 2.0));
+        }
+        if play == self.play {
+            return None;
+        }
+        self.play = play;
+        Some(self.play.clone())
     }
 
     pub(crate) fn set_air(&mut self, airflow_mps: f32, haze_per_m: f32) {
@@ -614,12 +690,17 @@ impl Circuit {
         data: &mut Data,
         radio: Option<Radio>,
         rng: &mut ChaCha8Rng,
+        imperfect: &mut ImperfectRng,
     ) {
-        self.sense(data, rng);
+        if self.imperfect.lens_dust {
+            let dt = data.model().ffi().opt.timestep as f32;
+            self.gather_dust(dt, &mut imperfect.dust);
+        }
+        self.sense(data, rng, imperfect);
         self.control(radio.unwrap_or_default());
         self.run_program();
         self.drive_motors(data);
-        self.drive_joints(data);
+        self.drive_joints(data, &mut imperfect.bus);
         self.drive_lamps();
     }
 

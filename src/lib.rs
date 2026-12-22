@@ -11,6 +11,7 @@ pub mod cloth;
 pub mod computer;
 pub mod dirt;
 pub mod health;
+pub mod imperfect;
 pub mod light;
 pub mod mesh;
 mod mj;
@@ -42,6 +43,7 @@ pub mod prelude {
     pub use crate::computer::{COMMAND_CHANNELS, ComputerState, PolicyCommand, Vision, Workload};
     pub use crate::dirt::{Carpet, Dirt, DirtKind, DirtPlugin, Nozzle, Plough, Speck, Wiper};
     pub use crate::health::{Cause, Damage, DamageEffects, Health, Wear, health_names};
+    pub use crate::imperfect::{ImperfectRng, Imperfections};
     pub use crate::light::{Flicker, Lamp, Lighting, LightingConfig, LightingKind, Sky, Window};
     pub use crate::mesh::{MeshAsset, Surface, Texture, Triangle, Vertex};
     pub use crate::panels::{Mark, Panel, Panels};

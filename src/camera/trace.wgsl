@@ -20,6 +20,7 @@ struct Picture {
   grid_low: vec4f,    // light stored in the air: lowest point
   grid: vec4u,        // points along x, y, z (0: none), first texel
   grid_step: vec4f,   // w: share of light that dust takes per metre
+  dirt: vec4f,        // dust on the lens: middle x, y and radius (shares of the width), cover
 }
 struct Curves { shading: array<vec4f, 4>, tone: array<vec4f, 16> }
 struct Job { picture: Picture, curves: Curves }
@@ -64,6 +65,8 @@ override BOXES: bool = true;
 // Apart, so that pictures through clean air don't pay for it or change.
 override DUSTY: bool = false;
 const PI = 3.14159265;
+// Of the light that dust on a lens stops, the share that it absorbs; it scatters the rest. An estimate (ADR 0038).
+const DUST_ABSORBS = 0.5;
 const FAR = 1000.0;
 const KEYS = 8u;
 const ZX = 32u;
@@ -861,19 +864,23 @@ fn develop(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lo
 
   // Light that scatters in the lens: strongest near its source.
   let at = (vec2f(f32(px.x), f32(px.y)) + 0.5) / f32(p.size.x);
+  // Dust on the lens scatters what it doesn't absorb, most where it lies thickest.
+  let off = at - p.dirt.xy;
+  let dust = p.dirt.w * exp(-dot(off, off) / (2.0 * p.dirt.z * p.dirt.z));
+  let glare = min(p.ground.w + dust, 1.0);
   var haze = 0.0;
   var weights = 0.0;
-  if (p.ground.w > 0.0) {
+  if (glare > 0.0) {
     for (var z = 0u; z < ZX * ZY; z++) {
       let c = (vec2f(f32(z % ZX), f32(z / ZX)) + 0.5) / f32(ZX) * vec2f(1.0, f32(p.size.y) * f32(ZX) / (f32(p.size.x) * f32(ZY)));
       let w = 1.0 / (dot(c - at, c - at) + 0.01);
       weights += w;
       haze += w * light[zone_index(px.p, z)].w;
     }
-    haze *= p.ground.w / weights;
+    haze *= glare / weights;
   }
   let dark = shading(px.p, px.x, px.y);
-  let exact = p.response * (light[i].xyz * (1.0 - p.ground.w) + haze) / dark;
+  let exact = p.response * (light[i].xyz * (1.0 - glare) + haze) * (1.0 - DUST_ABSORBS * dust) / dark;
   // Half of the sensor's pixels are green, a quarter red and a quarter blue.
   let count = p.noise.z * vec3f(0.25, 0.5, 0.25);
   let sigma = sqrt((p.noise.x * max(exact, vec3f(0.0)) + p.noise.y) / count);
