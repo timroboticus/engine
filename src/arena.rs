@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bevy::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -6,6 +8,7 @@ use crate::catalog::{MaterialSpec, PartCatalog};
 use crate::light::{Lighting, LightingConfig};
 use crate::scene::{GeomDef, Shape, StaticGeom, matte};
 use crate::sim::SimSeed;
+use crate::terrain::{Ground, Terrain, TerrainConfig};
 
 #[derive(Clone, Debug)]
 pub struct ArenaConfig {
@@ -24,6 +27,8 @@ pub struct ArenaConfig {
     /// Lamps, a room around the arena and varied colours, for robots with cameras. With `None`
     /// the arena is under the open sky, in fixed colours.
     pub lighting: Option<LightingConfig>,
+    /// Uneven ground instead of a flat floor. Obstacles stand on it.
+    pub terrain: Option<TerrainConfig>,
 }
 
 impl Default for ArenaConfig {
@@ -39,6 +44,7 @@ impl Default for ArenaConfig {
             floor_material: None,
             obstacle_material: None,
             lighting: None,
+            terrain: None,
         }
     }
 }
@@ -58,6 +64,12 @@ impl ArenaConfig {
         self.floor_material = Some(material(floor)?);
         self.obstacle_material = Some(material(obstacle)?);
         Ok(self)
+    }
+
+    /// Side of the square floor, which reaches past the walls.
+    fn floor_side(&self) -> f32 {
+        let margin = self.lighting.as_ref().map_or(1.0, |l| l.margin_m.max(1.0));
+        self.size + 2.0 * margin
     }
 }
 
@@ -131,6 +143,12 @@ pub struct Stairs {
     pub width_m: f32,
     pub landing_m: f32,
     pub down_again: bool,
+}
+
+impl Ground for Stairs {
+    fn height_at(&self, point: Vec2) -> f32 {
+        Stairs::height_at(self, point)
+    }
 }
 
 impl Stairs {
@@ -207,6 +225,8 @@ pub struct ArenaLayout {
     pub size: f32,
     pub walls: Vec<Block>,
     pub obstacles: Vec<Block>,
+    /// With [`ArenaConfig::terrain`].
+    pub terrain: Option<Terrain>,
 }
 
 /// The layout spawned by [`ArenaPlugin`].
@@ -287,11 +307,34 @@ impl ArenaLayout {
             obstacles.push(block);
         }
 
-        Ok(Self {
+        let terrain = config.terrain.as_ref().map(|terrain| {
+            let side = config.floor_side();
+            Terrain::generate(seed, side, config.size, config.spawn_clearance, terrain)
+        });
+        let mut layout = Self {
             size: config.size,
             walls,
             obstacles,
-        })
+            terrain,
+        };
+        layout.settle();
+        Ok(layout)
+    }
+
+    /// Keeps the ground level under these blocks, at their bottom, such as under stairs, and
+    /// places the obstacles on the ground again. Does nothing without terrain.
+    pub fn keep_flat(&mut self, blocks: &[Block]) {
+        if let Some(terrain) = &mut self.terrain {
+            terrain.keep_flat(blocks);
+        }
+        self.settle();
+    }
+
+    /// Lays out the ground again, for walls and obstacles that changed.
+    pub fn settle(&mut self) {
+        if let Some(terrain) = &mut self.terrain {
+            terrain.settle(&self.walls, &mut self.obstacles);
+        }
     }
 
     /// Whether a circle of radius `clearance` around a point (x, z) touches no obstacle.
@@ -318,11 +361,7 @@ impl ArenaLayout {
         if let Some(lighting) = lighting {
             lighting.spawn(commands);
         }
-        let margin = config
-            .lighting
-            .as_ref()
-            .map_or(1.0, |l| l.margin_m.max(1.0));
-        let side = self.size + 2.0 * margin;
+        let side = config.floor_side();
         let floor = Vec3::new(side, 0.2, side);
         let floor_material = config
             .floor_material
@@ -332,15 +371,50 @@ impl ArenaLayout {
             .obstacle_material
             .clone()
             .unwrap_or_else(|| matte("obstacle", 0.5));
-        commands.spawn((
-            Floor,
-            Name::new("floor"),
-            StaticGeom(
-                GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material)
-                    .colored(lighting.map_or(Color::srgb(0.35, 0.37, 0.33), |l| l.floor_color)),
-            ),
-            Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
-        ));
+        let floor_color = lighting.map_or(Color::srgb(0.35, 0.37, 0.33), |l| l.floor_color);
+        match &self.terrain {
+            None => {
+                commands.spawn((
+                    Floor,
+                    Name::new("floor"),
+                    StaticGeom(
+                        GeomDef::new("floor", Shape::Box(floor), 0.0, floor_material.clone())
+                            .colored(floor_color),
+                    ),
+                    Transform::from_xyz(0.0, -floor.y / 2.0, 0.0),
+                ));
+            }
+            Some(terrain) => {
+                let field = Shape::Heightfield(Arc::new(terrain.field.colored(floor_color)));
+                commands.spawn((
+                    Floor,
+                    Name::new("floor"),
+                    StaticGeom(
+                        GeomDef::new("floor", field, 0.0, floor_material.clone())
+                            .colored(floor_color),
+                    ),
+                ));
+                let curbs = terrain.curbs.iter().map(|b| ("curb", b, CURB));
+                for (name, block, color) in
+                    curbs.chain(terrain.stones.iter().map(|b| ("stone", b, STONE)))
+                {
+                    commands.spawn((
+                        Floor,
+                        Name::new(name),
+                        StaticGeom(
+                            GeomDef::new(
+                                name,
+                                Shape::Box(block.size),
+                                0.0,
+                                obstacle_material.clone(),
+                            )
+                            .colored(color),
+                        ),
+                        block.pose(),
+                    ));
+                }
+            }
+        }
         let wall_color = lighting.map_or(Color::srgb(0.55, 0.55, 0.6), |l| l.wall_color);
         let obstacle_color = |i: usize| {
             lighting
@@ -363,6 +437,15 @@ impl ArenaLayout {
                 block.pose(),
             ));
         }
+    }
+}
+
+const CURB: Color = Color::srgb(0.62, 0.62, 0.6);
+const STONE: Color = Color::srgb(0.5, 0.47, 0.42);
+
+impl Ground for ArenaLayout {
+    fn height_at(&self, point: Vec2) -> f32 {
+        self.terrain.as_ref().map_or(0.0, |t| t.height_at(point))
     }
 }
 

@@ -17,6 +17,7 @@ mod mj;
 pub mod panels;
 pub mod scene;
 pub mod sim;
+pub mod terrain;
 pub mod visual;
 pub mod weather;
 
@@ -52,6 +53,7 @@ pub mod prelude {
     pub use crate::sim::{
         PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,
     };
+    pub use crate::terrain::{Ground, Heightfield, Terrain, TerrainConfig};
     pub use crate::visual::{CameraTarget, ChaseCamera, HealthView, ShapeVisual, ViewerPlugin};
     pub use crate::weather::{Air, Weather};
 }

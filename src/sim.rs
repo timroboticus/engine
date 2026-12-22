@@ -24,6 +24,7 @@ use crate::scene::{
     BodyDef, BodyTree, CARPET_ROLLING_M, Catch, Catches, GeomDef, JointDef, Shape, SimBody,
     SpawnOrder, StaticGeom, TreeBodies,
 };
+use crate::terrain::Heightfield;
 use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
 
@@ -569,6 +570,7 @@ fn describe(
     let mut meshes = HashSet::new();
     for (_, geom, _) in &statics {
         add_mesh(&mut spec, &mut meshes, geom);
+        add_hfield(&mut spec, &mut meshes, geom);
     }
     for (_, def) in &trees {
         add_meshes(&mut spec, &mut meshes, def);
@@ -770,6 +772,7 @@ fn refresh_sky(world: &mut World) {
 fn pieces(geom: &GeomDef) -> usize {
     match &geom.shape {
         Shape::Mesh(mesh) => mesh.hulls.len(),
+        Shape::Heightfield(field) => tiles(field).len(),
         _ => 1,
     }
 }
@@ -1076,6 +1079,82 @@ fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
     }
 }
 
+/// Cells along a side of one MuJoCo hfield. A ray tests every cell in the rectangle that it crosses, so a
+/// field in one piece made a rover's range sensors cost as much as the rest of it; more pieces cost more
+/// in collisions. 16 was the cheapest of 8, 16 and 32.
+const TILE_CELLS: usize = 16;
+
+/// A heightfield in pieces: the first column and row of each and its points along x and z. Neighbours
+/// share their edge.
+fn tiles(field: &Heightfield) -> Vec<(usize, usize, usize, usize)> {
+    let starts = |n: usize| {
+        (0..n - 1)
+            .step_by(TILE_CELLS)
+            .map(move |s| (s, (n - s).min(TILE_CELLS + 1)))
+    };
+    let rows = starts(field.rows()).collect::<Vec<_>>();
+    starts(field.columns())
+        .flat_map(|(c, w)| rows.iter().map(move |&(r, h)| (c, r, w, h)))
+        .collect()
+}
+
+fn hfield_name(field: &Heightfield, tile: usize) -> String {
+    format!("hfield/{}/{tile}", field.id)
+}
+
+/// Lowest and highest point of a tile, and its middle in the field's frame.
+fn tile_place(field: &Heightfield, (c, r, w, h): (usize, usize, usize, usize)) -> (f32, f32, Vec3) {
+    let heights = field.heights();
+    let points =
+        (r..r + h).flat_map(|row| (c..c + w).map(move |column| row * field.columns() + column));
+    let (low, high) = points.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), i| {
+        (low.min(heights[i]), high.max(heights[i]))
+    });
+    let half = field.size() / 2.0;
+    let cell = field.cell_m();
+    let middle = Vec3::new(
+        (c as f32 + (w - 1) as f32 / 2.0) * cell - half.x,
+        low,
+        (r as f32 + (h - 1) as f32 / 2.0) * cell - half.y,
+    );
+    (low, high, middle)
+}
+
+/// MuJoCo scales heights from 0 to 1 by the third size; its rows run along its y, which is our −z.
+fn add_hfield(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
+    let Shape::Heightfield(field) = &geom.shape else {
+        return;
+    };
+    if !known.insert(field.id) {
+        return;
+    }
+    let heights = field.heights();
+    for (i, tile) in tiles(field).into_iter().enumerate() {
+        let (c, r, w, h) = tile;
+        let (low, high, _) = tile_place(field, tile);
+        let range = high - low;
+        let data: Vec<f32> = (r..r + h)
+            .rev()
+            .flat_map(|row| (c..c + w).map(move |column| row * field.columns() + column))
+            .map(|i| {
+                if range > 0.0 {
+                    (heights[i] - low) / range
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let half = Vec2::new((w - 1) as f32, (h - 1) as f32) * field.cell_m() / 2.0;
+        let size = [half.x, half.y, range.max(1e-6), Heightfield::BASE_M].map(f64::from);
+        let hfield = spec.add_hfield();
+        hfield.set_name(&hfield_name(field, i)).expect("a new name");
+        hfield.set_nrow(h as i32);
+        hfield.set_ncol(w as i32);
+        hfield.with_size(size);
+        hfield.set_userdata(data);
+    }
+}
+
 /// Sliding, twisting (m) and rolling (m) friction. A pad's counts alone and twists as its patch does.
 fn friction(geom: &GeomDef, priority: i32) -> ([f64; 3], i32) {
     let mu = geom.material.friction as f64;
@@ -1120,8 +1199,24 @@ fn add_geom(body: &mut MjsBody, name: &str, geom: &GeomDef, priority: i32) {
         }
         return;
     }
+    if let Shape::Heightfield(field) = &geom.shape {
+        for (i, tile) in tiles(field).into_iter().enumerate() {
+            let (_, _, middle) = tile_place(field, tile);
+            let g = body
+                .add_geom()
+                .with_name(&format!("{name}/{i}"))
+                .with_type(MjtGeomBase::mjGEOM_HFIELD)
+                .with_hfieldname(&hfield_name(field, i))
+                .with_pos(vec_to_mj(geom.pose.transform_point(middle)))
+                .with_quat(quat_to_mj(geom.pose.rotation))
+                .with_friction(friction)
+                .with_priority(priority);
+            hard(g);
+        }
+        return;
+    }
     let (kind, size) = match geom.shape {
-        Shape::Mesh(_) => unreachable!("handled above"),
+        Shape::Mesh(_) | Shape::Heightfield(_) => unreachable!("handled above"),
         // MuJoCo sizes are half extents in its own (Z-up) local frame.
         Shape::Box(s) => (
             MjtGeomBase::mjGEOM_BOX,

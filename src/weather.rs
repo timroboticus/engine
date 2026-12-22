@@ -255,6 +255,7 @@ pub(crate) fn corners(geom: &GeomDef) -> Vec<Vec<Vec3>> {
                 .collect(),
         ],
         Shape::Mesh(mesh) => mesh.hulls.clone(),
+        Shape::Heightfield(_) => Vec::new(),
     };
     let place = |v: Vec3| geom.pose.rotation * v + geom.pose.translation;
     local

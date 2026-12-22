@@ -77,7 +77,8 @@ What is simulated, in the Bevy frame:
   way the joint opens). A pull above `holds` opens it. `Catch::force(at)`.
 - `GeomDef { name, shape, pose, mass_kg, material, color, collides }` (names are unique per body); `GeomDef::new(name, shape,
   mass, material)`, `GeomDef::solid` (mass from density), `.at(pose)`, `.colored(color)`.
-  `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`. A body's
+  `Shape`: `Box(full size)`, `Sphere(r)`, `Cylinder { radius, length }` along local Y, `Mesh(Arc<MeshAsset>)`,
+  `Heightfield(Arc<Heightfield>)` (ground, in a `StaticGeom` only). A body's
   mass and inertia come from its geoms, unless it has an `inertial`.
 - `BodyTree(BodyDef)`: spawn it to simulate the tree. The entity is the root body; on compile it
   gets `TreeBodies` (body name → entity). Every body entity has a `SimBody { tree, name }`, a
@@ -204,6 +205,33 @@ other. Fingers hold it by friction.
   a room and varied colours, see Light.
 - `ArenaPlugin { config }`: spawns floor, walls and obstacles from `SimSeed` as `StaticGeom`s;
   inserts the layout as the `Arena` resource.
+- `ArenaConfig::terrain: Option<TerrainConfig>`: uneven ground instead of a flat floor (`None`, the default, keeps the
+  same arenas as before). The layout then has `terrain: Option<Terrain>`, its obstacles stand on the ground, and
+  `spawn` puts down a heightfield as the floor and the curbs and stones as `StaticGeom`s that count as `Floor`.
+  `ArenaLayout::keep_flat(&blocks)` levels the ground under blocks at their bottom, such as stairs (`Stairs::blocks()`),
+  and stands the obstacles on the ground again; `settle()` does the latter alone, after changing obstacles.
+  `ArenaLayout` is a `Ground`: 0 without terrain.
+
+### Terrain (`terrain`)
+Uneven ground, generated in the Bevy frame, centered on the origin.
+- `Ground::height_at(point) -> f32`: the height of what one stands on at a point (x, z). `Stairs`, `Terrain` and
+  `ArenaLayout` are grounds; place robots and things at it.
+- `Heightfield::new(columns, rows, cell_m, heights, color) -> Result`: heights on a grid over x and z, row by row
+  from −z, each from −x, centered on its pose. Each cell is two flat triangles, split along the diagonal from its
+  (−x, +z) corner to its (+x, −z) corner, as in MuJoCo. `height_at(point)` (beyond the edges, that of the nearest
+  edge), `size()`, `range()`, `bounds()`, `colored(color)`; `BASE_M` of solid ground below its lowest point.
+  MuJoCo gets it as an hfield; the viewer and cameras see its triangles.
+- `TerrainConfig { cell_m, slopes, slope_rad, rolling_m, rolling_length_m, rough_patches, rough_m, ramps, ramp_m, curbs,
+  curb_m, stones, stone_m }`: what it has; the default is flat, with points 0.1 m apart and at most `MAX_POINTS` (256)
+  along a side. `TerrainConfig::rough(roughness)` has a bit of everything, from flat at 0 to hard at 1: hills with
+  slopes of up to 9°, ground that rolls by 8 cm, bumps of 3 cm, ramps of 25 cm at a grade of 0.2, kerbs of 12 cm and
+  80 stones of up to 6 cm.
+- `Terrain::generate(seed, side_m, inner_m, spawn_clearance_m, &config)`, then `settle(&walls, &mut obstacles)`: the
+  ground fades to flat within 0.6–2 m of the walls, and is level under walls, around the spawn point (1.2 m) and under
+  each obstacle, curb and stone, so nothing fixed is inside it. Draws from the seed with its own salt, so the arena's
+  own draws stay the same. `field: Arc<Heightfield>`, `curbs` and `stones` as `Block`s, `keep_flat(&blocks)`.
+- Costs: on 4 threads, the rover and the duck simulate as fast on terrain as on the flat floor (ADR 0037). A heightfield
+  of 256 × 256 points takes 256 KB and about 130,000 triangles to draw.
 
 ### Light (`light`)
 In real units, for cameras and the viewer.

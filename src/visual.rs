@@ -441,7 +441,8 @@ fn add_meshes(
     visuals: Query<(Entity, &ShapeVisual, Has<Room>), Added<ShapeVisual>>,
 ) {
     for (entity, visual, is_room) in &visuals {
-        if let Shape::Mesh(mesh) = &visual.shape {
+        let shape = visual.shape.looks();
+        if let Shape::Mesh(mesh) = &shape {
             if !shared.meshes.contains_key(&mesh.id) {
                 let parts = (0..).zip(&mesh.surfaces).map(|(i, surface)| {
                     let texture = surface.texture.as_ref();
@@ -464,12 +465,12 @@ fn add_meshes(
             }
             continue;
         }
-        let mesh = match (&visual.shape, &visual.texture) {
+        let mesh = match (&shape, &visual.texture) {
             (Shape::Box(size), Some(tiles)) => tiled_box(*size, tiles.side_m),
             (Shape::Box(size), None) => Cuboid::from_size(*size).into(),
             (Shape::Cylinder { radius, length }, _) => Cylinder::new(*radius, *length).into(),
             (Shape::Sphere(radius), _) => Sphere::new(*radius).into(),
-            (Shape::Mesh(_), _) => unreachable!("handled above"),
+            (Shape::Mesh(_) | Shape::Heightfield(_), _) => unreachable!("handled above"),
         };
         let look = match &visual.texture {
             Some(tiles) => {

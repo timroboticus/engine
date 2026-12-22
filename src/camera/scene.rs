@@ -36,7 +36,7 @@ impl Prim {
     pub fn new(geom: &GeomDef, pose: Transform) -> Self {
         let c = geom.color.to_linear();
         Self {
-            shape: geom.shape.clone(),
+            shape: geom.shape.looks(),
             pose,
             albedo: Vec3::new(c.red, c.green, c.blue),
             roughness: geom.material.roughness,
@@ -52,6 +52,7 @@ impl Prim {
             Shape::Sphere(r) => around(Vec3::splat(*r)),
             Shape::Cylinder { radius, length } => around(Vec3::new(*radius, length / 2.0, *radius)),
             Shape::Mesh(mesh) => Bounds(mesh.bounds().0, mesh.bounds().1),
+            Shape::Heightfield(field) => Bounds(field.bounds().0, field.bounds().1),
         };
         own.moved(self.pose.rotation, self.pose.translation)
     }

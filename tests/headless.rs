@@ -455,3 +455,116 @@ fn nothing_in_an_arena_passes_through_anything() {
         assert!(found.is_empty(), "seed {seed}: {found:?}");
     }
 }
+
+#[test]
+fn nothing_on_uneven_ground_passes_through_anything() {
+    for seed in 0..10 {
+        let mut app = headless_app(seed);
+        let config = ArenaConfig {
+            terrain: Some(TerrainConfig::rough(1.0)),
+            ..default()
+        };
+        app.add_plugins(ArenaPlugin { config });
+        app.finish();
+        app.cleanup();
+        app.update();
+        let found = app.world_mut().resource_mut::<Physics>().penetrations(1e-4);
+        assert!(found.is_empty(), "seed {seed}: {found:?}");
+    }
+}
+
+/// Ground that rolls by 8 cm, 4 m across.
+fn rolling_ground() -> Heightfield {
+    let (points, cell) = (41, 0.1);
+    let heights = (0..points * points)
+        .map(|i| {
+            let (x, z) = ((i % points) as f32 * cell, (i / points) as f32 * cell);
+            0.04 * (2.0 * x).sin() * (1.5 * z).cos()
+        })
+        .collect();
+    Heightfield::new(points, points, cell, heights, Color::WHITE).unwrap()
+}
+
+#[test]
+fn a_box_rests_on_uneven_ground_at_its_height() {
+    let mut app = headless_app(0);
+    let field = Arc::new(rolling_ground());
+    app.world_mut().spawn((
+        Floor,
+        StaticGeom(GeomDef::new(
+            "ground",
+            Shape::Heightfield(field.clone()),
+            0.0,
+            concrete(),
+        )),
+        Transform::from_xyz(0.0, 0.3, 0.0),
+    ));
+    let side = 0.02;
+    let mut boxes = Vec::new();
+    for i in 0..5 {
+        for j in 0..5 {
+            let at = Vec2::new(i as f32 * 0.7 - 1.4, j as f32 * 0.7 - 1.4);
+            let y = 0.3 + field.height_at(at) + side / 2.0 + 0.002;
+            let pose = Transform::from_xyz(at.x, y, at.y);
+            let mut body = BodyDef::new("box", JointDef::Free).at(pose);
+            let shape = Shape::Box(Vec3::splat(side));
+            body.geoms
+                .push(GeomDef::new("box", shape, 0.01, concrete()));
+            boxes.push(app.world_mut().spawn(BodyTree(body)).id());
+        }
+    }
+    app.finish();
+    app.cleanup();
+    for _ in 0..60 {
+        app.update();
+    }
+    for entity in boxes {
+        let pose = app.world().get::<Transform>(entity).unwrap();
+        let bottom = pose.transform_point(Vec3::new(0.0, -side / 2.0, 0.0));
+        let ground = 0.3 + field.height_at(bottom.xz());
+        assert!(
+            (bottom.y - ground).abs() < 0.001,
+            "{bottom}: ground at {ground}"
+        );
+    }
+    let found = app.world_mut().resource_mut::<Physics>().overlaps(0.001);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn what_is_inside_uneven_ground_is_found() {
+    let mut app = headless_app(0);
+    let field = Arc::new(rolling_ground());
+    app.world_mut().spawn((
+        StaticGeom(GeomDef::new(
+            "ground",
+            Shape::Heightfield(field.clone()),
+            0.0,
+            concrete(),
+        )),
+        Transform::IDENTITY,
+    ));
+    let sunk = Vec3::new(0.4, field.height_at(Vec2::new(0.4, 0.0)), 0.0);
+    app.world_mut().spawn((
+        StaticGeom(GeomDef::new(
+            "post",
+            Shape::Box(Vec3::splat(0.1)),
+            0.0,
+            concrete(),
+        )),
+        Transform::from_translation(sunk),
+    ));
+    app.finish();
+    app.cleanup();
+    app.update();
+    let found = app
+        .world_mut()
+        .resource_mut::<Physics>()
+        .penetrations(0.001);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.0.contains("post") || f.1.contains("post")),
+        "{found:?}"
+    );
+}
