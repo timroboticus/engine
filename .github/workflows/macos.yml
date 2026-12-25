@@ -1,0 +1,22 @@
+name: macos
+
+# The shared CI runs in the Linux image. This builds and tests on Apple silicon, without the image.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustc --version && cargo --version
+      - run: cargo build --release --all-targets
+      - run: cargo test --release
