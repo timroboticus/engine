@@ -23,7 +23,7 @@ impl Physics {
             return None;
         }
         let body = data.model().geom_bodyid()[geom] as usize;
-        let tree = self.bodies.iter().find(|b| b.1 == body).map(|b| b.0);
+        let tree = self.entity_of(body);
         Some(Hit {
             distance_m: distance as f32,
             entity: tree.unwrap_or(self.geom_owner[geom]),
@@ -34,7 +34,7 @@ impl Physics {
     /// World pose of a body entity, as simulated now.
     pub(crate) fn pose_of(&self, body: Entity) -> Option<Transform> {
         let data = self.data.as_ref()?;
-        let &(_, id) = self.bodies.iter().find(|(e, _)| *e == body)?;
+        let id = self.id_of(body)?;
         Some(
             Transform::from_translation(vec_from_mj(&data.xpos()[id]))
                 .with_rotation(quat_from_mj(&data.xquat()[id])),
@@ -44,7 +44,7 @@ impl Physics {
     /// Sum of the pushes (N, along each contact's normal) of everything that touches this body now.
     pub fn push_on(&self, body: Entity) -> f32 {
         let Some(data) = &self.data else { return 0.0 };
-        let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+        let Some(id) = self.id_of(body) else {
             return 0.0;
         };
         let bodies = data.model().geom_bodyid();

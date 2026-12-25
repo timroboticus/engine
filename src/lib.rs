@@ -58,8 +58,8 @@ pub mod prelude {
         Shape, SimBody, StaticGeom, TreeBodies, ball_caster, omni_wheel,
     };
     pub use crate::sim::{
-        PHYSICS_HZ, Physics, SimPlugin, SimSeed, TIMESTEP_HZ, export_mjcf, headless_app, reseed,
-        start_penetrations,
+        PHYSICS_HZ, Physics, SimPlugin, SimSeed, SpareBodies, TIMESTEP_HZ, export_mjcf,
+        headless_app, reseed, start_penetrations,
     };
     pub use crate::spread::{PartDraw, Spread};
     pub use crate::terrain::{Ground, Heightfield, Terrain, TerrainConfig};
