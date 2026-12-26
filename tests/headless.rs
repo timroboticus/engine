@@ -210,6 +210,35 @@ fn a_dusty_floor_is_slippery() {
 }
 
 #[test]
+fn systems_can_go_before_and_after_the_physics_step() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<f32>);
+
+    fn look(boxes: Query<&Transform, With<BodyTree>>, mut seen: ResMut<Seen>) {
+        seen.0.extend(boxes.iter().map(|at| at.translation.y));
+    }
+    fn drop_a_box(mut commands: Commands, mut done: Local<bool>) {
+        if !std::mem::replace(&mut *done, true) {
+            let mut body =
+                BodyDef::new("box", JointDef::Free).at(Transform::from_xyz(0.0, 2.0, 0.0));
+            let shape = Shape::Box(Vec3::splat(0.1));
+            body.geoms.push(GeomDef::new("box", shape, 1.0, concrete()));
+            commands.spawn(BodyTree(body));
+        }
+    }
+
+    let mut app = outdoors(Weather::default());
+    app.init_resource::<Seen>()
+        .add_systems(FixedUpdate, look.after(PhysicsStep))
+        .add_systems(FixedUpdate, drop_a_box.before(PhysicsStep));
+    app.update();
+    // Spawned, simulated and seen in one update: g·t²/2 = 1.4 mm down, give or take a step of the physics.
+    let seen = &app.world().resource::<Seen>().0;
+    assert_eq!(seen.len(), 1);
+    assert!((2.0 - seen[0] - 0.0014).abs() < 0.0002, "{seen:?}");
+}
+
+#[test]
 fn every_update_is_one_step() {
     let mut app = headless_app(0);
     app.add_plugins(ArenaPlugin::default());

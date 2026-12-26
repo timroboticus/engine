@@ -56,6 +56,11 @@ const NOSLIP_ITERATIONS: i32 = 5;
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SimSeed(pub u64);
 
+/// The physics step, in `FixedUpdate`: a system that spawns or shoves things goes before it, one that reads where they
+/// got to after it. Bevy picks the order of systems that don't say.
+#[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PhysicsStep;
+
 /// MuJoCo rigid-body physics, circuits and controllers at a fixed step. Works with or without a
 /// window.
 pub struct SimPlugin {
@@ -76,7 +81,7 @@ impl Plugin for SimPlugin {
             .init_resource::<Imperfections>()
             .insert_resource(ImperfectRng::new(self.seed))
             .init_resource::<ClothWorld>()
-            .add_systems(FixedUpdate, (compile, step).chain());
+            .add_systems(FixedUpdate, (compile, step).chain().in_set(PhysicsStep));
     }
 }
 
