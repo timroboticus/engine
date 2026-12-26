@@ -141,6 +141,8 @@ pub struct Physics {
     blown: bool,
     /// Of each degree of freedom, as compiled.
     dry_friction: Vec<f64>,
+    /// What bodies were shoved by (m/s) since the last step: MuJoCo works out how bodies move only when it steps.
+    shoved: BTreeMap<usize, Vec3>,
 }
 
 impl Default for Physics {
@@ -158,6 +160,7 @@ impl Default for Physics {
             sails: None,
             blown: false,
             dry_friction: Vec::new(),
+            shoved: BTreeMap::new(),
         }
     }
 }
@@ -453,15 +456,18 @@ impl Physics {
         Some((place as f32, speed as f32))
     }
 
-    /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
+    /// Linear and angular velocity of a body entity's frame in the world (Bevy frame), as it was at the end of the
+    /// last update plus what it was shoved by since.
     pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
         let data = self.data.as_ref()?;
         let &(_, id) = self.bodies.iter().find(|(e, _)| *e == body)?;
         let res = data.object_velocity(MjtObjBase::mjOBJ_BODY, id, false);
-        Some((
-            vec_from_mj(&[res[3], res[4], res[5]]),
-            vec_from_mj(&[res[0], res[1], res[2]]),
-        ))
+        let mut linear = vec_from_mj(&[res[3], res[4], res[5]]);
+        let root = data.model().body_rootid()[id] as usize;
+        if let Some(&by_mps) = self.shoved.get(&root) {
+            linear += by_mps;
+        }
+        Some((linear, vec_from_mj(&[res[0], res[1], res[2]])))
     }
 
     /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely and isn't asleep, with
@@ -482,6 +488,7 @@ impl Physics {
         for (speed, by) in speed.iter_mut().zip(vec_to_mj(by_mps)) {
             *speed += by;
         }
+        *self.shoved.entry(id).or_default() += by_mps;
     }
 }
 
