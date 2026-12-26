@@ -51,6 +51,7 @@ pub(crate) fn step(world: &mut World) {
             cloth.adopt(world, model, data, dt as f32);
         }
         let catches = physics.catches(world);
+        let pushes = physics.take_pushes();
         let mut streams = world.remove_resource::<ImperfectRng>();
         world.resource_scope(|world, mut rng: Mut<SimRng>| {
             let Some(streams) = streams.as_mut() else {
@@ -80,7 +81,17 @@ pub(crate) fn step(world: &mut World) {
                 if !catches.is_empty() {
                     hold(data, &catches, cloth.active());
                 }
+                for (body, push) in &pushes {
+                    let applied = &mut data.xfrc_applied_mut()[*body];
+                    for (applied, push) in applied.iter_mut().zip(push) {
+                        *applied += push;
+                    }
+                }
                 data.step();
+                for (body, _) in &pushes {
+                    // Wind sets its own again before each step.
+                    data.xfrc_applied_mut()[*body] = [0.0; 6];
+                }
                 if cloth.active() {
                     cloth.step(data, wind, dt as f32);
                 }

@@ -48,7 +48,10 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   the old trees and static geoms despawned, it matches a fresh app to the last bit.
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
-- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely.
+- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely, and wakes it.
+- `Physics::push(body, force_n, at)` and `Physics::twist(body, torque_nm)`: a force at a point (world frame) and a
+  torque on any body during the next update. They add up and wake what sleeps; call them in every update to keep
+  pushing.
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 
