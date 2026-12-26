@@ -19,4 +19,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: rustc --version && cargo --version
       - run: cargo build --release --all-targets
-      - run: cargo test --release
+      - run: cargo test --release --no-fail-fast
