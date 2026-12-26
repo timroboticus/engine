@@ -135,6 +135,8 @@ pub struct Physics {
     /// Bodies of the same tree that touched: (tree, body, body).
     inner_touches: BTreeSet<(Entity, Entity, Entity)>,
     film: Film,
+    /// Force and torque about its center of mass (N and N·m, MuJoCo's frame) on bodies during the next update.
+    pushes: BTreeMap<Entity, [f64; 6]>,
     /// Worked out when the wind first blows.
     sails: Option<Vec<Sail>>,
     /// Whether MuJoCo still has forces of the wind.
@@ -155,6 +157,7 @@ impl Default for Physics {
             touches: BTreeSet::new(),
             inner_touches: BTreeSet::new(),
             film: Film::default(),
+            pushes: BTreeMap::new(),
             sails: None,
             blown: false,
             dry_friction: Vec::new(),
@@ -464,8 +467,44 @@ impl Physics {
         ))
     }
 
-    /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely and isn't asleep, with
-    /// everything attached to it.
+    /// Pushes a body with a force (N) at a point, both in the world, during the next update: call it in every update to
+    /// keep pushing. Pushes add up, wake what sleeps, and work on any body, also one on a hinge or a slide. The point
+    /// moves along with the body, but doesn't turn with it.
+    pub fn push(&mut self, body: Entity, force_n: Vec3, at: Vec3) {
+        let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+            return;
+        };
+        if let Some(data) = &self.data {
+            let center = vec_from_mj(&data.xipos()[id]);
+            self.add_push(body, force_n, (at - center).cross(force_n));
+        }
+    }
+
+    /// Like [`Physics::push`], with a torque (N·m) that turns the body around the axis it points along.
+    pub fn twist(&mut self, body: Entity, torque_nm: Vec3) {
+        self.add_push(body, Vec3::ZERO, torque_nm);
+    }
+
+    fn add_push(&mut self, body: Entity, force_n: Vec3, torque_nm: Vec3) {
+        let push = self.pushes.entry(body).or_default();
+        let more = [vec_to_mj(force_n), vec_to_mj(torque_nm)];
+        for (push, more) in push.iter_mut().zip(more.as_flattened()) {
+            *push += more;
+        }
+    }
+
+    /// The pushes for this update, by MuJoCo's body ids.
+    fn take_pushes(&mut self) -> Vec<(usize, [f64; 6])> {
+        let pushes = std::mem::take(&mut self.pushes);
+        let id = |body| self.bodies.iter().find(|(e, _)| *e == body);
+        let pushes = pushes.into_iter();
+        pushes
+            .filter_map(|(body, push)| Some((id(body)?.1, push)))
+            .collect()
+    }
+
+    /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely, with everything attached to
+    /// it, and wakes it.
     pub fn shove(&mut self, body: Entity, by_mps: Vec3) {
         let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
             return;
