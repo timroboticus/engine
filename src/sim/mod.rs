@@ -60,7 +60,7 @@ const NOSLIP_ITERATIONS: i32 = 5;
 pub struct SimSeed(pub u64);
 
 /// The physics step, in `FixedUpdate`: a system that spawns or shoves things goes before it, one that reads where they
-/// got to after it. Bevy picks the order of systems that don't say.
+/// got to after it. Bevy picks the order of systems that don't say. The dirt's and the cameras' systems are in it too.
 #[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicsStep;
 

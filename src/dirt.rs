@@ -12,7 +12,7 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::arena::Floor;
 use crate::scene::{Shape, StaticGeom};
-use crate::sim::{Physics, SimSeed, TIMESTEP_HZ, step};
+use crate::sim::{Physics, PhysicsStep, SimSeed, TIMESTEP_HZ, step};
 use crate::weather::{Air, Weather};
 
 /// Side of a cell of the grid that finds resting specks.
@@ -264,7 +264,7 @@ impl Plugin for DirtPlugin {
     fn build(&self, app: &mut App) {
         let seed = app.world().get_resource::<SimSeed>().map_or(0, |s| s.0);
         app.insert_resource(Dirt::new(seed))
-            .add_systems(FixedUpdate, update.after(step));
+            .add_systems(FixedUpdate, update.after(step).in_set(PhysicsStep));
     }
 }
 

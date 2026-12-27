@@ -352,7 +352,12 @@ impl Plugin for CameraPlugin {
         app.init_resource::<GpuSlot>()
             .insert_resource(PreviewSize(self.preview))
             .init_resource::<Preview>()
-            .add_systems(FixedUpdate, take_pictures.after(crate::sim::step));
+            .add_systems(
+                FixedUpdate,
+                take_pictures
+                    .after(crate::sim::step)
+                    .in_set(crate::sim::PhysicsStep),
+            );
     }
 }
 

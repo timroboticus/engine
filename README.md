@@ -38,7 +38,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
 - `PhysicsStep`: the system set of the physics step in `FixedUpdate`. What spawns or shoves things goes
-  `.before(PhysicsStep)`, what reads where they got to `.after(PhysicsStep)`; otherwise Bevy picks the order.
+  `.before(PhysicsStep)`, what reads where they got to `.after(PhysicsStep)`; otherwise Bevy picks the order. The
+  dirt and the cameras' pictures of the step are part of it.
 - `start_penetrations(world, tolerance_m) -> (geom, geom, depth_m)`: `penetrations` of the body trees and static
   geoms in a `World` of their own, as spawned and with joints where they start, without simulating: for a
   generator to check what it made before it is used. A few milliseconds for a furnished room.

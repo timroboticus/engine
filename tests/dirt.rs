@@ -166,3 +166,29 @@ fn a_ball_rolls_down_a_gentle_slope_but_not_on_carpet() {
     assert!(rolled_m(false) > 0.1);
     assert!(rolled_m(true) < 0.005);
 }
+
+#[derive(Resource, Default)]
+struct Counted(usize);
+
+#[test]
+fn a_system_after_the_physics_step_sees_the_dirt_of_this_step() {
+    let mut app = headless_app(0);
+    // Added before the dirt's own system: without an order it would run first.
+    let count = |dirt: Res<Dirt>, mut counted: ResMut<Counted>| counted.0 = dirt.count();
+    app.init_resource::<Counted>()
+        .add_systems(FixedUpdate, count.after(PhysicsStep))
+        .add_plugins(DirtPlugin);
+    let floor = GeomDef::new(
+        "floor",
+        Shape::Box(Vec3::new(4.0, 0.1, 4.0)),
+        0.0,
+        material(0.5),
+    );
+    let pose = Transform::from_xyz(0.0, -0.05, 0.0);
+    app.world_mut().spawn((Floor, StaticGeom(floor), pose));
+    app.finish();
+    app.cleanup();
+    scatter(&mut app, "dust", 20);
+    app.update();
+    assert_eq!(app.world().resource::<Counted>().0, 20);
+}
