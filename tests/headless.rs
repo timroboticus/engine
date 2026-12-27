@@ -163,6 +163,47 @@ fn wind_carries_a_falling_box_along() {
 }
 
 #[test]
+fn a_shove_shows_in_the_velocity_at_once() {
+    let mut app = outdoors(Weather::default());
+    let part = |name: &str, joint: JointDef, x: f32| {
+        let mut body = BodyDef::new(name, joint).at(Transform::from_xyz(x, 0.0, 0.0));
+        let shape = Shape::Box(Vec3::splat(0.1));
+        body.geoms.push(GeomDef::new(name, shape, 1.0, concrete()));
+        body
+    };
+    let mut sled = part("sled", JointDef::Free, 0.0);
+    sled.pose.translation.y = 5.0;
+    sled.children.push(part("arm", JointDef::Fixed, 0.2));
+    let sled = app.world_mut().spawn(BodyTree(sled)).id();
+    let other = spawn_box(
+        &mut app,
+        Vec3::splat(0.1),
+        1.0,
+        0.7,
+        Vec3::new(2.0, 5.0, 0.0),
+    );
+    app.update();
+    let arm = app.world().get::<TreeBodies>(sled).unwrap().0["arm"];
+
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    let speed = |physics: &Physics, body| physics.body_velocity(body).unwrap().0;
+    let falls = speed(&physics, sled);
+    physics.shove(sled, Vec3::X * 2.0);
+    physics.shove(sled, Vec3::new(1.0, 0.0, 0.5));
+    let shoved = Vec3::new(3.0, 0.0, 0.5);
+    assert!(speed(&physics, sled).abs_diff_eq(falls + shoved, 1e-6));
+    assert!(speed(&physics, arm).abs_diff_eq(falls + shoved, 1e-6));
+    assert!(speed(&physics, other).abs_diff_eq(falls, 1e-6));
+
+    app.update();
+    let after = speed(app.world().resource::<Physics>(), sled);
+    assert!(
+        (after - shoved).with_y(0.0).length() < 1e-3,
+        "counted once: {after}"
+    );
+}
+
+#[test]
 fn wind_wakes_what_it_can_move() {
     let mut app = outdoors(Weather::default());
     let cube = Vec3::splat(0.2);
@@ -207,6 +248,35 @@ fn a_dusty_floor_is_slippery() {
     // v² / (2·μ·g)
     let slid = app.world().get::<Transform>(sliding).unwrap().translation.x;
     assert!((slid / 0.68 - 1.0).abs() < 0.1, "{slid} m");
+}
+
+#[test]
+fn systems_can_go_before_and_after_the_physics_step() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<f32>);
+
+    fn look(boxes: Query<&Transform, With<BodyTree>>, mut seen: ResMut<Seen>) {
+        seen.0.extend(boxes.iter().map(|at| at.translation.y));
+    }
+    fn drop_a_box(mut commands: Commands, mut done: Local<bool>) {
+        if !std::mem::replace(&mut *done, true) {
+            let mut body =
+                BodyDef::new("box", JointDef::Free).at(Transform::from_xyz(0.0, 2.0, 0.0));
+            let shape = Shape::Box(Vec3::splat(0.1));
+            body.geoms.push(GeomDef::new("box", shape, 1.0, concrete()));
+            commands.spawn(BodyTree(body));
+        }
+    }
+
+    let mut app = outdoors(Weather::default());
+    app.init_resource::<Seen>()
+        .add_systems(FixedUpdate, look.after(PhysicsStep))
+        .add_systems(FixedUpdate, drop_a_box.before(PhysicsStep));
+    app.update();
+    // Spawned, simulated and seen in one update: g·t²/2 = 1.4 mm down, give or take a step of the physics.
+    let seen = &app.world().resource::<Seen>().0;
+    assert_eq!(seen.len(), 1);
+    assert!((2.0 - seen[0] - 0.0014).abs() < 0.0002, "{seen:?}");
 }
 
 #[test]

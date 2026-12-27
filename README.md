@@ -25,7 +25,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   (`Physics::asleep(body)`). Contacts are hard: a time constant of 4 steps and impedance 0.95–0.99, so
   that a light link pushed hard stays within a millimetre of what it touches (MuJoCo's default let a leg
   go 2–3 cm into furniture). Inserts `SimSeed` and `Physics`.
-- `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
+- `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`
+  (with what the body was shoved by since the last step),
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
   of one tree's own bodies that touched, `bodies_touching(root) -> (body, entity)` pairs of one of its bodies and the static geom
@@ -36,6 +37,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   other, to check what a generator built (static geoms are named `static/<name>/<entity bits>` in the model), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
+- `PhysicsStep`: the system set of the physics step in `FixedUpdate`. What spawns or shoves things goes
+  `.before(PhysicsStep)`, what reads where they got to `.after(PhysicsStep)`; otherwise Bevy picks the order.
 - `start_penetrations(world, tolerance_m) -> (geom, geom, depth_m)`: `penetrations` of the body trees and static
   geoms in a `World` of their own, as spawned and with joints where they start, without simulating: for a
   generator to check what it made before it is used. A few milliseconds for a furnished room.
