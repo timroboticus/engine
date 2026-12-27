@@ -47,8 +47,9 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   statically.
 - `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely, and wakes it.
 - `Physics::push(body, force_n, at)` and `Physics::twist(body, torque_nm)`: a force at a point (world frame) and a
-  torque on any body during the next update. They add up and wake what sleeps; call them in every update to keep
-  pushing.
+  torque on any body during the next physics step (1/60 s). They add up and wake what sleeps. Call them in
+  `FixedUpdate`, `.before(PhysicsStep)`, in every step to keep pushing: from `Update` the push would depend on the
+  frame rate.
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 

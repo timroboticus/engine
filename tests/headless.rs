@@ -468,6 +468,45 @@ fn a_push_moves_and_turns_a_body_for_one_update() {
 }
 
 #[test]
+fn a_push_at_the_center_of_mass_of_a_body_just_spawned_doesnt_turn_it() {
+    let mut app = outdoors(Weather::default());
+    let mut bar = BodyDef::new("bar", JointDef::Free).at(Transform::from_xyz(0.0, 5.0, 0.0));
+    let mut weight = GeomDef::new("weight", Shape::Box(Vec3::splat(0.2)), 2.0, concrete());
+    weight.pose.translation.x = 0.3;
+    bar.geoms.push(weight);
+    let bar = app.world_mut().spawn(BodyTree(bar)).id();
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    physics.push(bar, Vec3::Z * 10.0, Vec3::new(0.3, 5.0, 0.0));
+    app.update();
+    app.update();
+    let (velocity, spin) = app.world().resource::<Physics>().body_velocity(bar).unwrap();
+    assert!((velocity.z - 0.0833).abs() < 0.001, "{velocity}");
+    assert!(spin.length() < 0.01, "{spin}");
+}
+
+#[test]
+fn a_push_adds_to_the_wind() {
+    let blown = |pushed: bool| {
+        let mut app = outdoors(wind(10.0));
+        let falling = spawn_box(&mut app, Vec3::splat(0.2), 2.0, 0.7, Vec3::Y * 5.0);
+        app.update();
+        if pushed {
+            let center = app.world().get::<Transform>(falling).unwrap().translation;
+            let mut physics = app.world_mut().resource_mut::<Physics>();
+            physics.push(falling, Vec3::Z * 10.0, center);
+        }
+        app.update();
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        physics.body_velocity(falling).unwrap().0
+    };
+    let (alone, pushed) = (blown(false), blown(true));
+    assert!(alone.x > 0.01, "{alone}");
+    assert!((pushed.x - alone.x).abs() < 1e-4, "{pushed} {alone}");
+    assert!((pushed.z - 0.0833).abs() < 0.001, "{pushed}");
+}
+
+#[test]
 fn a_push_wakes_what_sleeps_and_opens_doors() {
     let mut app = outdoors(Weather::default());
     let resting = spawn_box(&mut app, Vec3::splat(0.2), 1.0, 0.7, Vec3::Y * 0.1);
