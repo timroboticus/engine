@@ -192,9 +192,9 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
     assert_eq!(physics.model().unwrap().ffi().nbody, bodies, "not compiled");
 }
 
-/// MuJoCo keeps a full inertia for a shape that is not in the middle of its body, which a spare has no room for.
+/// MuJoCo keeps a full inertia for a shape that is not in the middle of its body. A spare has room for it.
 #[test]
-fn a_shape_off_the_middle_of_its_body_compiles_again_and_moves_right() {
+fn a_shape_off_the_middle_of_its_body_takes_a_spare_and_moves_right() {
     let tumbling = Quat::from_euler(EulerRot::XYZ, 0.4, 0.2, 0.7);
     let path = |spares: usize| {
         let mut app = world(spares);
@@ -210,11 +210,47 @@ fn a_shape_off_the_middle_of_its_body_compiles_again_and_moves_right() {
         (path, self::spares(&app))
     };
     let (compiled, _) = path(0);
-    let (with_spares, left) = path(2);
-    assert_eq!(left, 2);
-    for (a, b) in compiled.iter().zip(&with_spares) {
+    let (adopted, left) = path(2);
+    assert_eq!(left, 1);
+    for (a, b) in compiled.iter().zip(&adopted) {
         assert!(a.translation.distance(b.translation) < 1e-4, "{a:?} {b:?}");
+        assert!(a.rotation.dot(b.rotation).abs() > 1.0 - 1e-6, "{a:?} {b:?}");
     }
+}
+
+/// A box compiled with the world has a diagonal inertia: what takes its body after it has to have one too.
+#[test]
+fn a_body_compiled_for_a_diagonal_inertia_is_not_given_to_a_lopsided_one() {
+    let mut app = world(0);
+    let plain = app
+        .world_mut()
+        .spawn(crate_at(Vec3::new(0.0, 0.1, 0.0), Quat::IDENTITY))
+        .id();
+    app.insert_resource(SpareBodies(1));
+    run(&mut app, 1);
+    let compiled = |app: &App| {
+        app.world()
+            .resource::<Physics>()
+            .model()
+            .unwrap()
+            .ffi()
+            .nbody
+    };
+    let bodies = compiled(&app);
+    let mut lopsided = crate_at(Vec3::new(2.0, 0.6, 0.0), Quat::IDENTITY);
+    lopsided.0.geoms[0].pose.translation.x = 0.1;
+    let first = app.world_mut().spawn(lopsided.clone()).id();
+    run(&mut app, 1);
+    assert_eq!((spares(&app), compiled(&app)), (0, bodies));
+    // The spare is taken: only the plain box's body is free, which doesn't hold a lopsided one.
+    app.world_mut().entity_mut(plain).despawn();
+    app.world_mut().entity_mut(first).despawn();
+    run(&mut app, 1);
+    assert_eq!((spares(&app), compiled(&app)), (2, bodies));
+    app.world_mut().spawn(lopsided.clone());
+    app.world_mut().spawn(lopsided);
+    run(&mut app, 1);
+    assert_eq!(spares(&app), 1, "compiled again, with a new spare");
 }
 
 #[test]

@@ -37,12 +37,18 @@ pub(super) fn waiting_place(trees: &[(Entity, BodyDef)], statics: &Placed<GeomDe
 
 /// It starts asleep, so it costs what a body at rest does. Gravity is taken off it, so that one that is put
 /// back later stays where it waits and falls asleep too. Its shape is fully transparent, which MuJoCo's rays skip.
+/// Its center of mass is put off its origin, so that MuJoCo lays out a full inertia for it and not only the
+/// diagonal: that layout can't be changed later, and the full one holds any body.
 pub(super) fn add_spare(parent: &mut MjsBody, name: &str, at: Vec3) {
     let body = parent
         .add_body()
         .with_name(name)
         .with_pos(vec_to_mj(at))
-        .with_gravcomp(1.0);
+        .with_gravcomp(1.0)
+        .with_mass(0.001)
+        .with_ipos([0.001, 0.0, 0.0])
+        .with_fullinertia([1e-8, 1e-8, 1e-8, 0.0, 0.0, 0.0])
+        .with_explicitinertial(true);
     body.set_sleep(MjtSleepPolicy::mjSLEEP_INIT);
     body.add_joint()
         .with_name(name)
@@ -51,8 +57,7 @@ pub(super) fn add_spare(parent: &mut MjsBody, name: &str, at: Vec3) {
         .with_name(&format!("{name}/geom"))
         .with_type(MjtGeomBase::mjGEOM_BOX)
         .with_size([0.005; 3])
-        .with_rgba([0.5, 0.5, 0.5, 0.0])
-        .with_mass(0.001);
+        .with_rgba([0.5, 0.5, 0.5, 0.0]);
 }
 
 fn alone(build: impl FnOnce(&mut MjsBody)) -> MjModel {
@@ -89,9 +94,9 @@ pub(super) fn fits(world: &World, tree: Entity) -> bool {
 /// MuJoCo wakes a sleeping tree whose speed is not exactly zero.
 const WAKES: f64 = 1e-12;
 
-/// Whether MuJoCo keeps only the diagonal of the body's inertia, as it does for a spare: for a shape in the
-/// middle of its body and along its axes. The layout of the inertia matrix is compiled for that and can't be
-/// changed later, so a body with a full inertia can't sit where a simple one was compiled, nor the other way.
+/// Whether MuJoCo keeps only the diagonal of the body's inertia: for a shape in the middle of its body and
+/// along its axes. The layout of the inertia matrix is compiled for that and can't be changed later, so a body
+/// with a full inertia can't sit where a simple one was compiled. A spare is compiled with the full one.
 pub(super) fn simple(model: &MjModel, body: usize) -> bool {
     model.body_simple()[body] == 1
 }
@@ -229,7 +234,6 @@ pub(super) fn adopt(
     let fit = current.len() + gone.len() == physics.compiled.len() + new.len()
         && gone.iter().all(|e| physics.slots.contains_key(e))
         && new.iter().all(|&e| fits(world, e))
-        && physics.free.len() + gone.len() >= new.len()
         && trees.ends_with(&new);
     if !fit {
         return false;
@@ -243,9 +247,6 @@ pub(super) fn adopt(
             (tree, def, model)
         })
         .collect();
-    if !new.iter().all(|(_, _, alone)| simple(alone, 1)) {
-        return false;
-    }
 
     let mut physics = world.resource_mut::<Physics>();
     let physics = &mut *physics;
@@ -253,22 +254,37 @@ pub(super) fn adopt(
         return false;
     };
     let mut model = MjModel::clone(old);
+    // The lowest body that fits, so that the same spawns and despawns give the same world. A tree with a
+    // diagonal inertia takes a body compiled for one if there is one, and leaves the others to those that need them.
+    let leaving = gone.iter().map(|tree| physics.slots[tree]);
+    let mut free: Vec<usize> = physics.free.iter().copied().chain(leaving).collect();
+    free.sort_unstable();
+    let mut taken = Vec::new();
+    for (_, _, alone) in &new {
+        let like = |body: &usize| simple(&model, *body) == simple(alone, 1);
+        let roomy = |body: &usize| !simple(&model, *body);
+        let Some(i) = free
+            .iter()
+            .position(like)
+            .or_else(|| free.iter().position(roomy))
+        else {
+            return false;
+        };
+        taken.push(free.remove(i));
+    }
     let blank = physics.blank.get_or_insert_with(blank);
     for tree in &gone {
         let body = physics.slots.remove(tree).expect("checked above");
         fill(&mut model, data, body, blank, Some(physics.waiting), false);
         physics.shoved.remove(&body);
         physics.geom_owner[model.body_geomadr()[body] as usize] = Entity::PLACEHOLDER;
-        physics.free.push(body);
     }
+    physics.free = free.into_iter().rev().collect();
     physics.bodies.retain(|(entity, _)| !gone.contains(entity));
     physics
         .touches
         .retain(|(a, b)| !gone.contains(a) && !gone.contains(b));
-    // The lowest first, so that the same spawns and despawns give the same world.
-    physics.free.sort_unstable_by(|a, b| b.cmp(a));
-    for (tree, _, alone) in &new {
-        let body = physics.free.pop().expect("counted above");
+    for ((tree, _, alone), body) in new.iter().zip(taken) {
         fill(&mut model, data, body, alone, None, true);
         physics.geom_owner[model.body_geomadr()[body] as usize] = *tree;
         physics.slots.insert(*tree, body);
@@ -339,6 +355,8 @@ mod tests {
         app.insert_resource(SpareBodies(1));
         let slab = GeomDef::new("slab", Shape::Box(Vec3::splat(0.2)), 0.0, default());
         app.world_mut().spawn(StaticGeom(slab));
+        app.finish();
+        app.cleanup();
         app.update();
         let mut physics = app.world_mut().resource_mut::<Physics>();
         assert_eq!(physics.spares(), 1);
