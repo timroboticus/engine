@@ -158,7 +158,11 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
     // One update on, each has moved by its speed.
     for i in 0..2 {
         let moved = pose(&app, crates[i]).translation - before[i];
-        assert!(moved.distance(speeds[i] / 60.0) < 0.004, "{moved} {}", speeds[i]);
+        assert!(
+            moved.distance(speeds[i] / 60.0) < 0.004,
+            "{moved} {}",
+            speeds[i]
+        );
     }
     run(&mut app, 29);
     let fallen = 2.0 - pose(&app, flying).translation.y;
@@ -167,7 +171,13 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
         "it fell for half a second: {fallen}"
     );
     run(&mut app, 60);
-    let bodies = app.world().resource::<Physics>().model().unwrap().ffi().nbody;
+    let bodies = app
+        .world()
+        .resource::<Physics>()
+        .model()
+        .unwrap()
+        .ffi()
+        .nbody;
 
     // One of those compiled as an ordinary body leaves without compiling again, and another takes its place.
     app.world_mut().entity_mut(crates[0]).despawn();
@@ -211,7 +221,13 @@ fn a_shape_off_the_middle_of_its_body_compiles_again_and_moves_right() {
 fn balls_and_cylinders_take_spares_and_rest_on_the_floor() {
     let mut app = world(2);
     run(&mut app, 1);
-    let shapes = [Shape::Sphere(0.1), Shape::Cylinder { radius: 0.1, length: 0.2 }];
+    let shapes = [
+        Shape::Sphere(0.1),
+        Shape::Cylinder {
+            radius: 0.1,
+            length: 0.2,
+        },
+    ];
     let bodies: Vec<Entity> = (0..2)
         .map(|i| {
             let mut body = crate_at(Vec3::new(i as f32, 0.3, 0.0), Quat::IDENTITY);
@@ -234,7 +250,9 @@ fn the_same_spawns_and_despawns_give_the_same_world() {
         run(&mut app, 1);
         let spawn = |app: &mut App, x: f32| {
             let at = Vec3::new(x, 0.5, 0.0);
-            app.world_mut().spawn(crate_at(at, Quat::from_rotation_z(0.3))).id()
+            app.world_mut()
+                .spawn(crate_at(at, Quat::from_rotation_z(0.3)))
+                .id()
         };
         let (a, b) = (spawn(&mut app, 0.0), spawn(&mut app, 0.1));
         run(&mut app, 40);

@@ -257,6 +257,7 @@ pub(super) fn adopt(
     for tree in &gone {
         let body = physics.slots.remove(tree).expect("checked above");
         fill(&mut model, data, body, blank, Some(physics.waiting), false);
+        physics.shoved.remove(&body);
         physics.geom_owner[model.body_geomadr()[body] as usize] = Entity::PLACEHOLDER;
         physics.free.push(body);
     }
