@@ -163,6 +163,47 @@ fn wind_carries_a_falling_box_along() {
 }
 
 #[test]
+fn a_shove_shows_in_the_velocity_at_once() {
+    let mut app = outdoors(Weather::default());
+    let part = |name: &str, joint: JointDef, x: f32| {
+        let mut body = BodyDef::new(name, joint).at(Transform::from_xyz(x, 0.0, 0.0));
+        let shape = Shape::Box(Vec3::splat(0.1));
+        body.geoms.push(GeomDef::new(name, shape, 1.0, concrete()));
+        body
+    };
+    let mut sled = part("sled", JointDef::Free, 0.0);
+    sled.pose.translation.y = 5.0;
+    sled.children.push(part("arm", JointDef::Fixed, 0.2));
+    let sled = app.world_mut().spawn(BodyTree(sled)).id();
+    let other = spawn_box(
+        &mut app,
+        Vec3::splat(0.1),
+        1.0,
+        0.7,
+        Vec3::new(2.0, 5.0, 0.0),
+    );
+    app.update();
+    let arm = app.world().get::<TreeBodies>(sled).unwrap().0["arm"];
+
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    let speed = |physics: &Physics, body| physics.body_velocity(body).unwrap().0;
+    let falls = speed(&physics, sled);
+    physics.shove(sled, Vec3::X * 2.0);
+    physics.shove(sled, Vec3::new(1.0, 0.0, 0.5));
+    let shoved = Vec3::new(3.0, 0.0, 0.5);
+    assert!(speed(&physics, sled).abs_diff_eq(falls + shoved, 1e-6));
+    assert!(speed(&physics, arm).abs_diff_eq(falls + shoved, 1e-6));
+    assert!(speed(&physics, other).abs_diff_eq(falls, 1e-6));
+
+    app.update();
+    let after = speed(app.world().resource::<Physics>(), sled);
+    assert!(
+        (after - shoved).with_y(0.0).length() < 1e-3,
+        "counted once: {after}"
+    );
+}
+
+#[test]
 fn wind_wakes_what_it_can_move() {
     let mut app = outdoors(Weather::default());
     let cube = Vec3::splat(0.2);
@@ -207,6 +248,35 @@ fn a_dusty_floor_is_slippery() {
     // v² / (2·μ·g)
     let slid = app.world().get::<Transform>(sliding).unwrap().translation.x;
     assert!((slid / 0.68 - 1.0).abs() < 0.1, "{slid} m");
+}
+
+#[test]
+fn systems_can_go_before_and_after_the_physics_step() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<f32>);
+
+    fn look(boxes: Query<&Transform, With<BodyTree>>, mut seen: ResMut<Seen>) {
+        seen.0.extend(boxes.iter().map(|at| at.translation.y));
+    }
+    fn drop_a_box(mut commands: Commands, mut done: Local<bool>) {
+        if !std::mem::replace(&mut *done, true) {
+            let mut body =
+                BodyDef::new("box", JointDef::Free).at(Transform::from_xyz(0.0, 2.0, 0.0));
+            let shape = Shape::Box(Vec3::splat(0.1));
+            body.geoms.push(GeomDef::new("box", shape, 1.0, concrete()));
+            commands.spawn(BodyTree(body));
+        }
+    }
+
+    let mut app = outdoors(Weather::default());
+    app.init_resource::<Seen>()
+        .add_systems(FixedUpdate, look.after(PhysicsStep))
+        .add_systems(FixedUpdate, drop_a_box.before(PhysicsStep));
+    app.update();
+    // Spawned, simulated and seen in one update: g·t²/2 = 1.4 mm down, give or take a step of the physics.
+    let seen = &app.world().resource::<Seen>().0;
+    assert_eq!(seen.len(), 1);
+    assert!((2.0 - seen[0] - 0.0014).abs() < 0.0002, "{seen:?}");
 }
 
 #[test]
@@ -418,6 +488,134 @@ fn an_omni_wheel_that_stands_still_rolls_along_its_axle() {
     };
     let (along, across) = (slides(Vec3::X * 0.5), slides(Vec3::Z * 0.5));
     assert!(along > 0.4 && across < 0.05, "{along} m, {across} m");
+}
+
+#[test]
+fn a_shove_wakes_what_sleeps() {
+    let slides = |wait: usize, sleeps: bool| {
+        let mut app = outdoors(Weather::default());
+        let size = Vec3::splat(0.2);
+        let resting = spawn_box(&mut app, size, 1.0, 0.7, Vec3::Y * 0.1);
+        for _ in 0..wait {
+            app.update();
+        }
+        let mut physics = app.world_mut().resource_mut::<Physics>();
+        assert_eq!(physics.asleep(resting), sleeps);
+        physics.shove(resting, Vec3::X);
+        for _ in 0..30 {
+            app.update();
+        }
+        app.world().get::<Transform>(resting).unwrap().translation.x
+    };
+    let (awake, asleep) = (slides(1, false), slides(120, true));
+    assert!(asleep > 0.03 && (awake - asleep).abs() < 1e-3);
+}
+
+#[test]
+fn a_push_moves_and_turns_a_body_for_one_update() {
+    let mut app = outdoors(Weather::default());
+    let falling = spawn_box(&mut app, Vec3::splat(0.2), 2.0, 0.7, Vec3::Y * 5.0);
+    app.update();
+    let center = app.world().get::<Transform>(falling).unwrap().translation;
+    let act = |app: &mut App, act: &dyn Fn(&mut Physics)| {
+        act(&mut app.world_mut().resource_mut::<Physics>());
+        app.update();
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        physics.body_velocity(falling).unwrap()
+    };
+    // For 1/60 s: v = F·t / m, and about the center of mass ω = r·F·t / (m·a²/6).
+    let (velocity, spin) = act(&mut app, &|physics| {
+        physics.push(falling, Vec3::X * 10.0, center + Vec3::Z * 0.1);
+    });
+    assert!((velocity.x - 0.0833).abs() < 0.001, "{velocity}");
+    assert!(spin.distance(Vec3::Y * 1.25) < 0.01, "{spin}");
+    let (_, spin) = act(&mut app, &|physics| {
+        physics.twist(falling, Vec3::NEG_Y * 0.4);
+        physics.twist(falling, Vec3::NEG_Y * 0.6);
+    });
+    assert!(spin.length() < 0.01, "{spin}");
+}
+
+#[test]
+fn a_push_at_the_center_of_mass_of_a_body_just_spawned_doesnt_turn_it() {
+    let mut app = outdoors(Weather::default());
+    let mut bar = BodyDef::new("bar", JointDef::Free).at(Transform::from_xyz(0.0, 5.0, 0.0));
+    let mut weight = GeomDef::new("weight", Shape::Box(Vec3::splat(0.2)), 2.0, concrete());
+    weight.pose.translation.x = 0.3;
+    bar.geoms.push(weight);
+    let bar = app.world_mut().spawn(BodyTree(bar)).id();
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    physics.push(bar, Vec3::Z * 10.0, Vec3::new(0.3, 5.0, 0.0));
+    app.update();
+    app.update();
+    let (velocity, spin) = app
+        .world()
+        .resource::<Physics>()
+        .body_velocity(bar)
+        .unwrap();
+    assert!((velocity.z - 0.0833).abs() < 0.001, "{velocity}");
+    assert!(spin.length() < 0.01, "{spin}");
+}
+
+#[test]
+fn a_push_adds_to_the_wind() {
+    let blown = |pushed: bool| {
+        let mut app = outdoors(wind(10.0));
+        let falling = spawn_box(&mut app, Vec3::splat(0.2), 2.0, 0.7, Vec3::Y * 5.0);
+        app.update();
+        if pushed {
+            let center = app.world().get::<Transform>(falling).unwrap().translation;
+            let mut physics = app.world_mut().resource_mut::<Physics>();
+            physics.push(falling, Vec3::Z * 10.0, center);
+        }
+        app.update();
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        physics.body_velocity(falling).unwrap().0
+    };
+    let (alone, pushed) = (blown(false), blown(true));
+    assert!(alone.x > 0.01, "{alone}");
+    assert!((pushed.x - alone.x).abs() < 1e-4, "{pushed} {alone}");
+    assert!((pushed.z - 0.0833).abs() < 0.001, "{pushed}");
+}
+
+#[test]
+fn a_push_wakes_what_sleeps_and_opens_doors() {
+    let mut app = outdoors(Weather::default());
+    let resting = spawn_box(&mut app, Vec3::splat(0.2), 1.0, 0.7, Vec3::Y * 0.1);
+    let mut post = BodyDef::new("post", JointDef::Fixed).at(Transform::from_xyz(3.0, 1.0, 0.0));
+    let mut door = BodyDef::new("door", JointDef::hinge(Vec3::Y));
+    let mut leaf = GeomDef::new(
+        "leaf",
+        Shape::Box(Vec3::new(0.8, 1.0, 0.04)),
+        10.0,
+        concrete(),
+    );
+    leaf.pose.translation.x = 0.4;
+    door.geoms.push(leaf);
+    post.children.push(door);
+    let post = app.world_mut().spawn(BodyTree(post)).id();
+    for _ in 0..120 {
+        app.update();
+    }
+    let door = app.world().get::<TreeBodies>(post).unwrap().0["door"];
+    let physics = app.world().resource::<Physics>();
+    assert!(physics.asleep(resting) && physics.asleep(door));
+    for _ in 0..30 {
+        let mut physics = app.world_mut().resource_mut::<Physics>();
+        physics.push(resting, Vec3::X * 10.0, Vec3::Y * 0.1);
+        physics.push(door, Vec3::NEG_Z * 5.0, Vec3::new(3.8, 1.0, 0.0));
+        app.update();
+    }
+    let moved = app.world().get::<Transform>(resting).unwrap().translation.x;
+    assert!(moved > 0.1, "{moved} m");
+    let (open, _) = app
+        .world()
+        .resource::<Physics>()
+        .hinge(post, "door")
+        .unwrap();
+    assert!(open > 0.1, "{open} rad");
 }
 
 #[test]

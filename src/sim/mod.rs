@@ -1,6 +1,6 @@
 pub(crate) mod queries;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +31,14 @@ use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
 
 mod compile;
+mod spare;
 mod spec;
 mod step;
 
 use compile::*;
 pub use compile::{export_mjcf, start_penetrations};
+pub use spare::SpareBodies;
+use spare::*;
 use spec::*;
 pub(crate) use spec::{HARD_S, JointExtra, JointExtras, clutch_name, horn, play_name};
 pub(crate) use step::step;
@@ -55,6 +58,11 @@ const NOSLIP_ITERATIONS: i32 = 5;
 /// Seed for everything random in a simulation run (arena generation, sensor noise).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SimSeed(pub u64);
+
+/// The physics step, in `FixedUpdate`: a system that spawns or shoves things goes before it, one that reads where they
+/// got to after it. Bevy picks the order of systems that don't say.
+#[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PhysicsStep;
 
 /// MuJoCo rigid-body physics, circuits and controllers at a fixed step. Works with or without a
 /// window.
@@ -76,7 +84,7 @@ impl Plugin for SimPlugin {
             .init_resource::<Imperfections>()
             .insert_resource(ImperfectRng::new(self.seed))
             .init_resource::<ClothWorld>()
-            .add_systems(FixedUpdate, (compile, step).chain());
+            .add_systems(FixedUpdate, (compile, step).chain().in_set(PhysicsStep));
     }
 }
 
@@ -129,18 +137,34 @@ pub struct Physics {
     compiled: Vec<Entity>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
+    /// The same, to look one up by the other: with thousands of bodies, searching the list took most of a step.
+    ids: HashMap<Entity, usize>,
+    entities: Vec<Option<Entity>>,
     /// Per geom: the [`BodyTree`] or [`StaticGeom`] entity it belongs to.
     geom_owner: Vec<Entity>,
     touches: BTreeSet<(Entity, Entity)>,
     /// Bodies of the same tree that touched: (tree, body, body).
     inner_touches: BTreeSet<(Entity, Entity, Entity)>,
     film: Film,
+    /// For the next physics step: a force (N) and the point it acts at, or a torque (N·m) with no point.
+    pushes: Vec<(Entity, Vec3, Option<Vec3>)>,
     /// Worked out when the wind first blows.
     sails: Option<Vec<Sail>>,
     /// Whether MuJoCo still has forces of the wind.
     blown: bool,
     /// Of each degree of freedom, as compiled.
     dry_friction: Vec<f64>,
+    /// Spare bodies that the model was compiled with, and where they wait.
+    spares: usize,
+    waiting: Vec3,
+    /// Bodies that a new tree can take, the lowest last.
+    free: Vec<usize>,
+    /// Trees that sit in a body which another could take after them, and that body.
+    slots: BTreeMap<Entity, usize>,
+    /// A spare body compiled alone, to empty one with.
+    blank: Option<MjModel>,
+    /// What bodies were shoved by (m/s) since the last step: MuJoCo works out how bodies move only when it steps.
+    shoved: BTreeMap<usize, Vec3>,
 }
 
 impl Default for Physics {
@@ -151,18 +175,50 @@ impl Default for Physics {
             data: None,
             compiled: Vec::new(),
             bodies: Vec::new(),
+            ids: HashMap::new(),
+            entities: Vec::new(),
             geom_owner: Vec::new(),
             touches: BTreeSet::new(),
             inner_touches: BTreeSet::new(),
             film: Film::default(),
+            pushes: Vec::new(),
             sails: None,
             blown: false,
             dry_friction: Vec::new(),
+            spares: 0,
+            waiting: Vec3::ZERO,
+            free: Vec::new(),
+            slots: BTreeMap::new(),
+            blank: None,
+            shoved: BTreeMap::new(),
         }
     }
 }
 
 impl Physics {
+    /// How many simple bodies can still join the world without compiling it again. See [`SpareBodies`].
+    pub fn spares(&self) -> usize {
+        self.free.len()
+    }
+
+    fn id_of(&self, body: Entity) -> Option<usize> {
+        self.ids.get(&body).copied()
+    }
+
+    fn entity_of(&self, id: usize) -> Option<Entity> {
+        self.entities.get(id).copied().flatten()
+    }
+
+    /// After `bodies` changed.
+    fn index(&mut self) {
+        self.ids = self.bodies.iter().copied().collect();
+        let bodies = self.model.as_ref().map_or(0, |m| m.ffi().nbody as usize);
+        self.entities = vec![None; bodies];
+        for &(entity, id) in &self.bodies {
+            self.entities[id] = Some(entity);
+        }
+    }
+
     /// Simulated time.
     pub fn time_s(&self) -> f64 {
         self.data.as_ref().map_or(0.0, |d| d.ffi().time)
@@ -214,7 +270,7 @@ impl Physics {
                 return None;
             }
             let id = data.model().geom_bodyid()[own] as usize;
-            let body = self.bodies.iter().find(|b| b.1 == id)?.0;
+            let body = self.entity_of(id)?;
             Some((body, touched))
         });
         pairs.collect()
@@ -280,8 +336,8 @@ impl Physics {
     /// Whether a body is at rest and skipped until something wakes it.
     pub fn asleep(&self, body: Entity) -> bool {
         let Some(data) = &self.data else { return false };
-        let body = self.bodies.iter().find(|(e, _)| *e == body);
-        body.is_some_and(|&(_, id)| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
+        let body = self.id_of(body);
+        body.is_some_and(|id| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
     }
 
     /// Contacts of sleeping things are not in MuJoCo's list, but haven't changed.
@@ -303,7 +359,7 @@ impl Physics {
             } else {
                 let body = |geom: i32| {
                     let id = data.model().geom_bodyid()[geom as usize] as usize;
-                    self.bodies.iter().find(|b| b.1 == id).map(|b| b.0)
+                    self.entity_of(id)
                 };
                 let [first, second] = contact.geom.map(body);
                 if let (Some(first), Some(second)) = (first, second) {
@@ -341,7 +397,9 @@ impl Physics {
             let mut bodies = vec![root];
             while let Some(def) = bodies.pop() {
                 bodies.extend(&def.children);
-                let Some(id) = ids.body(&def.name) else {
+                // A tree in a spare body has that body's name in the model.
+                let slot = self.slots.get(&tree).copied();
+                let Some(id) = slot.or_else(|| ids.body(&def.name)) else {
                     continue;
                 };
                 let holds_n = (!robot).then(|| {
@@ -453,21 +511,61 @@ impl Physics {
         Some((place as f32, speed as f32))
     }
 
-    /// Linear and angular velocity of a body entity's frame in the world (Bevy frame).
+    /// Linear and angular velocity of a body entity's frame in the world (Bevy frame), as it was at the end of the
+    /// last update plus what it was shoved by since.
     pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
         let data = self.data.as_ref()?;
-        let &(_, id) = self.bodies.iter().find(|(e, _)| *e == body)?;
+        let id = self.id_of(body)?;
         let res = data.object_velocity(MjtObjBase::mjOBJ_BODY, id, false);
-        Some((
-            vec_from_mj(&[res[3], res[4], res[5]]),
-            vec_from_mj(&[res[0], res[1], res[2]]),
-        ))
+        let mut linear = vec_from_mj(&[res[3], res[4], res[5]]);
+        let root = data.model().body_rootid()[id] as usize;
+        if let Some(&by_mps) = self.shoved.get(&root) {
+            linear += by_mps;
+        }
+        Some((linear, vec_from_mj(&[res[0], res[1], res[2]])))
     }
 
-    /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely and isn't asleep, with
-    /// everything attached to it.
+    /// Pushes a body with a force (N) at a point, both in the world, during the next physics step: call it in
+    /// `FixedUpdate`, before [`PhysicsStep`], in every step to keep pushing. Pushes add up, wake what sleeps, and
+    /// work on any body, also one on a hinge or a slide, or one spawned in the same step. The point moves along
+    /// with the body, but doesn't turn with it.
+    pub fn push(&mut self, body: Entity, force_n: Vec3, at: Vec3) {
+        self.pushes.push((body, force_n, Some(at)));
+    }
+
+    /// Like [`Physics::push`], with a torque (N·m) that turns the body around the axis it points along.
+    pub fn twist(&mut self, body: Entity, torque_nm: Vec3) {
+        self.pushes.push((body, torque_nm, None));
+    }
+
+    /// The pushes for this step: force and torque about the center of mass, by MuJoCo's body ids.
+    fn take_pushes(&mut self) -> Vec<(usize, [f64; 6])> {
+        let mut pushes = BTreeMap::<usize, [f64; 6]>::new();
+        let given = std::mem::take(&mut self.pushes);
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        for (body, push, at) in given {
+            let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+                continue;
+            };
+            let (force, torque) = match at {
+                Some(at) => (push, (at - vec_from_mj(&data.xipos()[id])).cross(push)),
+                None => (Vec3::ZERO, push),
+            };
+            let more = [vec_to_mj(force), vec_to_mj(torque)];
+            let sum = pushes.entry(id).or_default();
+            for (sum, more) in sum.iter_mut().zip(more.as_flattened()) {
+                *sum += more;
+            }
+        }
+        pushes.into_iter().collect()
+    }
+
+    /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely, with everything attached to
+    /// it, and wakes it.
     pub fn shove(&mut self, body: Entity, by_mps: Vec3) {
-        let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+        let Some(id) = self.id_of(body) else {
             return;
         };
         let (Some(model), Some(data)) = (self.model.as_deref(), self.data.as_mut()) else {
@@ -482,6 +580,7 @@ impl Physics {
         for (speed, by) in speed.iter_mut().zip(vec_to_mj(by_mps)) {
             *speed += by;
         }
+        *self.shoved.entry(id).or_default() += by_mps;
     }
 }
 

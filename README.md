@@ -25,7 +25,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   (`Physics::asleep(body)`). Contacts are hard: a time constant of 4 steps and impedance 0.95–0.99, so
   that a light link pushed hard stays within a millimetre of what it touches (MuJoCo's default let a leg
   go 2–3 cm into furniture). Inserts `SimSeed` and `Physics`.
-- `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`,
+- `Physics`: the compiled world. `time_s()`, `body_velocity(entity) -> (linear, angular)`
+  (with what the body was shoved by since the last step),
   `model()`, `touching(root) -> entities` (what a body tree touched during the last update: other
   trees' roots and static geoms, including the floor), `touching_itself(root) -> (body, body)` pairs
   of one tree's own bodies that touched, `bodies_touching(root) -> (body, entity)` pairs of one of its bodies and the static geom
@@ -36,6 +37,8 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   other, to check what a generator built (static geoms are named `static/<name>/<entity bits>` in the model), `push_on(body) -> N` the sum of the pushes on one body now, `hinge(root, body_name) -> (angle, velocity)` in rad and
   rad/s, 0 in the pose in which the body is defined; set `physics_hz` before the first
   update to change the rate, to a multiple of 60 (anything else panics).
+- `PhysicsStep`: the system set of the physics step in `FixedUpdate`. What spawns or shoves things goes
+  `.before(PhysicsStep)`, what reads where they got to `.after(PhysicsStep)`; otherwise Bevy picks the order.
 - `start_penetrations(world, tolerance_m) -> (geom, geom, depth_m)`: `penetrations` of the body trees and static
   geoms in a `World` of their own, as spawned and with joints where they start, without simulating: for a
   generator to check what it made before it is used. A few milliseconds for a furnished room.
@@ -45,7 +48,23 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   the old trees and static geoms despawned, it matches a fresh app to the last bit.
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
-- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely.
+- `SpareBodies(n)` (resource, 0 by default): every compiled world gets `n` spare bodies, and a tree that is one free
+  body with one box, sphere or cylinder in the middle of it and along its axes (no mesh, no `grips` or `pad`, no
+  `Circuit`, no `Catches`) takes one when it is
+  spawned, without the world being compiled again. Despawning such a tree gives its body back, also if it was
+  compiled as an ordinary one. MuJoCo compiles in a time that grows with the square of the bodies, so in a world of
+  2000 boxes one more costs about 680 ms compiled and under 10 ms with a spare (`cargo run --release --example
+  spawn_cost`). Anything else that is spawned or despawned, or more trees than there are spares, compiles the world
+  as before, with `n` new spares; everything keeps its motion. `Physics::spares()` says how many are left. A body
+  in a spare moves as a compiled one does (to 0.1 mm over 1.5 s of tumbling), but not to the last bit, and worlds
+  with spares don't match worlds without. In the model its body and geom keep the spare's name (`spare/N`, or that
+  of the tree compiled there), which is what `overlaps` reports. Spares wait asleep 5 m below the middle of the
+  world, touch nothing and are skipped by rays.
+- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely, and wakes it.
+- `Physics::push(body, force_n, at)` and `Physics::twist(body, torque_nm)`: a force at a point (world frame) and a
+  torque on any body during the next physics step (1/60 s). They add up and wake what sleeps. Call them in
+  `FixedUpdate`, `.before(PhysicsStep)`, in every step to keep pushing: from `Update` the push would depend on the
+  frame rate.
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 
