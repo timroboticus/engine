@@ -60,7 +60,11 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   with spares don't match worlds without. In the model its body and geom keep the spare's name (`spare/N`, or that
   of the tree compiled there), which is what `overlaps` reports. Spares wait asleep 5 m below the middle of the
   world, touch nothing and are skipped by rays.
-- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely.
+- `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely, and wakes it.
+- `Physics::push(body, force_n, at)` and `Physics::twist(body, torque_nm)`: a force at a point (world frame) and a
+  torque on any body during the next physics step (1/60 s). They add up and wake what sleeps. Call them in
+  `FixedUpdate`, `.before(PhysicsStep)`, in every step to keep pushing: from `Update` the push would depend on the
+  frame rate.
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 
