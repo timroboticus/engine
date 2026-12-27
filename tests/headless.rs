@@ -549,7 +549,11 @@ fn a_push_at_the_center_of_mass_of_a_body_just_spawned_doesnt_turn_it() {
     physics.push(bar, Vec3::Z * 10.0, Vec3::new(0.3, 5.0, 0.0));
     app.update();
     app.update();
-    let (velocity, spin) = app.world().resource::<Physics>().body_velocity(bar).unwrap();
+    let (velocity, spin) = app
+        .world()
+        .resource::<Physics>()
+        .body_velocity(bar)
+        .unwrap();
     assert!((velocity.z - 0.0833).abs() < 0.001, "{velocity}");
     assert!(spin.length() < 0.01, "{spin}");
 }
