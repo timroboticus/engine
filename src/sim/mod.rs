@@ -1,6 +1,6 @@
 pub(crate) mod queries;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +31,14 @@ use crate::visual::ShapeVisual;
 use crate::weather::{Air, Sail, Weather, steadiness_n};
 
 mod compile;
+mod spare;
 mod spec;
 mod step;
 
 use compile::*;
 pub use compile::{export_mjcf, start_penetrations};
+pub use spare::SpareBodies;
+use spare::*;
 use spec::*;
 pub(crate) use spec::{HARD_S, JointExtra, JointExtras, clutch_name, horn, play_name};
 pub(crate) use step::step;
@@ -134,6 +137,9 @@ pub struct Physics {
     compiled: Vec<Entity>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
+    /// The same, to look one up by the other: with thousands of bodies, searching the list took most of a step.
+    ids: HashMap<Entity, usize>,
+    entities: Vec<Option<Entity>>,
     /// Per geom: the [`BodyTree`] or [`StaticGeom`] entity it belongs to.
     geom_owner: Vec<Entity>,
     touches: BTreeSet<(Entity, Entity)>,
@@ -148,6 +154,15 @@ pub struct Physics {
     blown: bool,
     /// Of each degree of freedom, as compiled.
     dry_friction: Vec<f64>,
+    /// Spare bodies that the model was compiled with, and where they wait.
+    spares: usize,
+    waiting: Vec3,
+    /// Bodies that a new tree can take, the lowest last.
+    free: Vec<usize>,
+    /// Trees that sit in a body which another could take after them, and that body.
+    slots: BTreeMap<Entity, usize>,
+    /// A spare body compiled alone, to empty one with.
+    blank: Option<MjModel>,
     /// What bodies were shoved by (m/s) since the last step: MuJoCo works out how bodies move only when it steps.
     shoved: BTreeMap<usize, Vec3>,
 }
@@ -160,6 +175,8 @@ impl Default for Physics {
             data: None,
             compiled: Vec::new(),
             bodies: Vec::new(),
+            ids: HashMap::new(),
+            entities: Vec::new(),
             geom_owner: Vec::new(),
             touches: BTreeSet::new(),
             inner_touches: BTreeSet::new(),
@@ -168,12 +185,40 @@ impl Default for Physics {
             sails: None,
             blown: false,
             dry_friction: Vec::new(),
+            spares: 0,
+            waiting: Vec3::ZERO,
+            free: Vec::new(),
+            slots: BTreeMap::new(),
+            blank: None,
             shoved: BTreeMap::new(),
         }
     }
 }
 
 impl Physics {
+    /// How many simple bodies can still join the world without compiling it again. See [`SpareBodies`].
+    pub fn spares(&self) -> usize {
+        self.free.len()
+    }
+
+    fn id_of(&self, body: Entity) -> Option<usize> {
+        self.ids.get(&body).copied()
+    }
+
+    fn entity_of(&self, id: usize) -> Option<Entity> {
+        self.entities.get(id).copied().flatten()
+    }
+
+    /// After `bodies` changed.
+    fn index(&mut self) {
+        self.ids = self.bodies.iter().copied().collect();
+        let bodies = self.model.as_ref().map_or(0, |m| m.ffi().nbody as usize);
+        self.entities = vec![None; bodies];
+        for &(entity, id) in &self.bodies {
+            self.entities[id] = Some(entity);
+        }
+    }
+
     /// Simulated time.
     pub fn time_s(&self) -> f64 {
         self.data.as_ref().map_or(0.0, |d| d.ffi().time)
@@ -225,7 +270,7 @@ impl Physics {
                 return None;
             }
             let id = data.model().geom_bodyid()[own] as usize;
-            let body = self.bodies.iter().find(|b| b.1 == id)?.0;
+            let body = self.entity_of(id)?;
             Some((body, touched))
         });
         pairs.collect()
@@ -291,8 +336,8 @@ impl Physics {
     /// Whether a body is at rest and skipped until something wakes it.
     pub fn asleep(&self, body: Entity) -> bool {
         let Some(data) = &self.data else { return false };
-        let body = self.bodies.iter().find(|(e, _)| *e == body);
-        body.is_some_and(|&(_, id)| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
+        let body = self.id_of(body);
+        body.is_some_and(|id| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
     }
 
     /// Contacts of sleeping things are not in MuJoCo's list, but haven't changed.
@@ -314,7 +359,7 @@ impl Physics {
             } else {
                 let body = |geom: i32| {
                     let id = data.model().geom_bodyid()[geom as usize] as usize;
-                    self.bodies.iter().find(|b| b.1 == id).map(|b| b.0)
+                    self.entity_of(id)
                 };
                 let [first, second] = contact.geom.map(body);
                 if let (Some(first), Some(second)) = (first, second) {
@@ -352,7 +397,9 @@ impl Physics {
             let mut bodies = vec![root];
             while let Some(def) = bodies.pop() {
                 bodies.extend(&def.children);
-                let Some(id) = ids.body(&def.name) else {
+                // A tree in a spare body has that body's name in the model.
+                let slot = self.slots.get(&tree).copied();
+                let Some(id) = slot.or_else(|| ids.body(&def.name)) else {
                     continue;
                 };
                 let holds_n = (!robot).then(|| {
@@ -468,7 +515,7 @@ impl Physics {
     /// last update plus what it was shoved by since.
     pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
         let data = self.data.as_ref()?;
-        let &(_, id) = self.bodies.iter().find(|(e, _)| *e == body)?;
+        let id = self.id_of(body)?;
         let res = data.object_velocity(MjtObjBase::mjOBJ_BODY, id, false);
         let mut linear = vec_from_mj(&[res[3], res[4], res[5]]);
         let root = data.model().body_rootid()[id] as usize;
@@ -518,7 +565,7 @@ impl Physics {
     /// Adds to the velocity (m/s, Bevy frame) of a body that moves freely, with everything attached to
     /// it, and wakes it.
     pub fn shove(&mut self, body: Entity, by_mps: Vec3) {
-        let Some(&(_, id)) = self.bodies.iter().find(|(e, _)| *e == body) else {
+        let Some(id) = self.id_of(body) else {
             return;
         };
         let (Some(model), Some(data)) = (self.model.as_deref(), self.data.as_mut()) else {
