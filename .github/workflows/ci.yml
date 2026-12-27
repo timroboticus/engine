@@ -14,3 +14,4 @@ jobs:
     with:
       rust: .
       tasks: '["lint", "test"]'
+      macos: true

@@ -337,7 +337,7 @@ fn pick_from_heap(seed: u64) -> (bool, bool) {
 #[test]
 #[cfg_attr(
     target_os = "macos",
-    ignore = "4 of 10 heaps carried on Apple silicon, 6 are asked for"
+    ignore = "4 of 10 heaps carried on Apple silicon, 6 are asked for (issue 11)"
 )]
 fn a_shirt_is_picked_up_from_a_heap_and_carried_over_the_basket() {
     let picks: Vec<(bool, bool)> = (1..=10).map(pick_from_heap).collect();
@@ -358,7 +358,7 @@ fn a_heap_offers_places_to_pinch_highest_first() {
 #[test]
 #[cfg_attr(
     target_os = "macos",
-    ignore = "the heap is not asleep in time on Apple silicon"
+    ignore = "the heap is not asleep in time on Apple silicon (issue 11)"
 )]
 fn a_crumpled_garment_rests_and_sleeps_where_it_was_put() {
     let mut app = headless_app(0);
