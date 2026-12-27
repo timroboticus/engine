@@ -199,6 +199,7 @@ pub(super) fn compile(world: &mut World) {
     physics.compiled = current;
     physics.sails = None;
     physics.blown = false;
+    physics.shoved.clear();
     physics.dry_friction = model.dof_frictionloss().to_vec();
 
     let mut bodies = Vec::new();
