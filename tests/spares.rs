@@ -133,30 +133,41 @@ fn a_spare_moves_like_a_compiled_body() {
 fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
     let mut app = world(2);
     run(&mut app, 1);
-    let crates: Vec<Entity> = (0..2)
-        .map(|i| {
-            app.world_mut()
-                .spawn(crate_at(Vec3::new(i as f32, 0.1, 0.0), Quat::IDENTITY))
-                .id()
-        })
-        .collect();
+    let crates = [0, 1].map(|i| {
+        app.world_mut()
+            .spawn(crate_at(Vec3::new(i as f32, 0.1, 0.0), Quat::IDENTITY))
+            .id()
+    });
     run(&mut app, 60);
     assert_eq!(spares(&app), 0);
+    // Both are on their way when the world is compiled again: one in the air, one sliding.
+    let mut physics = app.world_mut().resource_mut::<Physics>();
+    physics.shove(crates[0], Vec3::new(0.0, 3.0, 0.0));
+    physics.shove(crates[1], Vec3::new(2.0, 0.0, 0.0));
+    run(&mut app, 15);
+    let physics = app.world().resource::<Physics>();
+    let speeds = crates.map(|c| physics.body_velocity(c).unwrap().0);
+    let before = crates.map(|c| pose(&app, c).translation);
+    assert!(before[0].y > 0.4 && before[1].x > 1.2, "{before:?}");
     let flying = app
         .world_mut()
         .spawn(crate_at(Vec3::new(0.0, 2.0, 2.0), Quat::IDENTITY))
         .id();
-    run(&mut app, 30);
+    run(&mut app, 1);
     assert_eq!(spares(&app), 2, "compiled again, with new spares");
-    for (i, crate_) in crates.iter().enumerate() {
-        let at = pose(&app, *crate_).translation;
-        assert!(at.distance(Vec3::new(i as f32, 0.1, 0.0)) < 0.002, "{at}");
+    // One update on, each has moved by its speed.
+    for i in 0..2 {
+        let moved = pose(&app, crates[i]).translation - before[i];
+        assert!(moved.distance(speeds[i] / 60.0) < 0.004, "{moved} {}", speeds[i]);
     }
+    run(&mut app, 29);
     let fallen = 2.0 - pose(&app, flying).translation.y;
     assert!(
         (fallen - 0.5 * 9.81 * 0.25).abs() < 0.05,
         "it fell for half a second: {fallen}"
     );
+    run(&mut app, 60);
+    let bodies = app.world().resource::<Physics>().model().unwrap().ffi().nbody;
 
     // One of those compiled as an ordinary body leaves without compiling again, and another takes its place.
     app.world_mut().entity_mut(crates[0]).despawn();
@@ -167,6 +178,72 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
     run(&mut app, 60);
     assert_eq!(spares(&app), 2);
     assert!((pose(&app, late).translation.y - 0.1).abs() < 0.002);
+    let physics = app.world().resource::<Physics>();
+    assert_eq!(physics.model().unwrap().ffi().nbody, bodies, "not compiled");
+}
+
+/// MuJoCo keeps a full inertia for a shape that is not in the middle of its body, which a spare has no room for.
+#[test]
+fn a_shape_off_the_middle_of_its_body_compiles_again_and_moves_right() {
+    let tumbling = Quat::from_euler(EulerRot::XYZ, 0.4, 0.2, 0.7);
+    let path = |spares: usize| {
+        let mut app = world(spares);
+        run(&mut app, 1);
+        let mut lopsided = crate_at(Vec3::new(0.0, 0.6, 0.0), tumbling);
+        lopsided.0.geoms[0].pose.translation.x = 0.1;
+        let lopsided = app.world_mut().spawn(lopsided).id();
+        let mut path = Vec::new();
+        for _ in 0..90 {
+            app.update();
+            path.push(pose(&app, lopsided));
+        }
+        (path, self::spares(&app))
+    };
+    let (compiled, _) = path(0);
+    let (with_spares, left) = path(2);
+    assert_eq!(left, 2);
+    for (a, b) in compiled.iter().zip(&with_spares) {
+        assert!(a.translation.distance(b.translation) < 1e-4, "{a:?} {b:?}");
+    }
+}
+
+#[test]
+fn balls_and_cylinders_take_spares_and_rest_on_the_floor() {
+    let mut app = world(2);
+    run(&mut app, 1);
+    let shapes = [Shape::Sphere(0.1), Shape::Cylinder { radius: 0.1, length: 0.2 }];
+    let bodies: Vec<Entity> = (0..2)
+        .map(|i| {
+            let mut body = crate_at(Vec3::new(i as f32, 0.3, 0.0), Quat::IDENTITY);
+            body.0.geoms[0].shape = shapes[i].clone();
+            app.world_mut().spawn(body).id()
+        })
+        .collect();
+    run(&mut app, 120);
+    assert_eq!(spares(&app), 0);
+    for body in bodies {
+        let at = pose(&app, body).translation;
+        assert!((at.y - 0.1).abs() < 0.003, "{at}");
+    }
+}
+
+#[test]
+fn the_same_spawns_and_despawns_give_the_same_world() {
+    let run_it = || {
+        let mut app = world(3);
+        run(&mut app, 1);
+        let spawn = |app: &mut App, x: f32| {
+            let at = Vec3::new(x, 0.5, 0.0);
+            app.world_mut().spawn(crate_at(at, Quat::from_rotation_z(0.3))).id()
+        };
+        let (a, b) = (spawn(&mut app, 0.0), spawn(&mut app, 0.1));
+        run(&mut app, 40);
+        app.world_mut().entity_mut(a).despawn();
+        let c = spawn(&mut app, 0.2);
+        run(&mut app, 80);
+        (pose(&app, b), pose(&app, c))
+    };
+    assert_eq!(run_it(), run_it());
 }
 
 #[test]

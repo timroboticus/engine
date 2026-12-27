@@ -36,7 +36,7 @@ pub(super) fn waiting_place(trees: &[(Entity, BodyDef)], statics: &Placed<GeomDe
 }
 
 /// It starts asleep, so it costs what a body at rest does. Gravity is taken off it, so that one that is put
-/// back later stays where it waits and falls asleep too.
+/// back later stays where it waits and falls asleep too. Its shape is fully transparent, which MuJoCo's rays skip.
 pub(super) fn add_spare(parent: &mut MjsBody, name: &str, at: Vec3) {
     let body = parent
         .add_body()
@@ -51,6 +51,7 @@ pub(super) fn add_spare(parent: &mut MjsBody, name: &str, at: Vec3) {
         .with_name(&format!("{name}/geom"))
         .with_type(MjtGeomBase::mjGEOM_BOX)
         .with_size([0.005; 3])
+        .with_rgba([0.5, 0.5, 0.5, 0.0])
         .with_mass(0.001);
 }
 
@@ -88,7 +89,14 @@ pub(super) fn fits(world: &World, tree: Entity) -> bool {
 /// MuJoCo wakes a sleeping tree whose speed is not exactly zero.
 const WAKES: f64 = 1e-12;
 
-/// Lets a body that waits touch nothing, and rays pass through it: MuJoCo's rays skip what is fully transparent.
+/// Whether MuJoCo keeps only the diagonal of the body's inertia, as it does for a spare: for a shape in the
+/// middle of its body and along its axes. The layout of the inertia matrix is compiled for that and can't be
+/// changed later, so a body with a full inertia can't sit where a simple one was compiled, nor the other way.
+pub(super) fn simple(model: &MjModel, body: usize) -> bool {
+    model.body_simple()[body] == 1
+}
+
+/// Lets a body that waits touch nothing.
 pub(super) fn retire(model: &mut MjModel, body: usize) {
     let geom = model.body_geomadr()[body] as usize;
     // SAFETY: `body` and its geom are in the model, and nobody else has this copy yet.
@@ -153,7 +161,7 @@ fn fill(
             )*};
         }
         copy!(body, 1,
-            body_simple: 1, body_sameframe: 1, body_pos: 3, body_quat: 4, body_ipos: 3, body_iquat: 4, body_mass: 1,
+            body_sameframe: 1, body_pos: 3, body_quat: 4, body_ipos: 3, body_iquat: 4, body_mass: 1,
             body_subtreemass: 1, body_inertia: 3, body_invweight0: 2, body_gravcomp: 1, body_margin: 1,
             body_contype: 1, body_conaffinity: 1);
         copy!(geom, from_geom,
@@ -163,7 +171,8 @@ fn fill(
             geom_fluid: mjNFLUID, geom_rgba: 4);
         copy!(bvh, from_bvh, bvh_aabb: 6);
         // Per degree of freedom and per coordinate: the body's run of them.
-        copy!(dof, 0, dof_frictionloss: 1, dof_armature: 1, dof_damping: 1, dof_invweight0: 1, dof_M0: 1);
+        copy!(dof, 0, dof_frictionloss: 1, dof_armature: 1, dof_damping: 1, dof_invweight0: 1, dof_M0: 1,
+            dof_length: 1);
         copy!(qpos, 0, qpos0: 1, qpos_spring: 1);
         if let Some(at) = at {
             retire(model, body);
@@ -216,7 +225,9 @@ pub(super) fn adopt(
         .filter(|e| !before.contains(e))
         .collect();
     // The bodies are kept in the order of the trees, which the cameras rely on: new ones have to come last.
-    let fit = gone.iter().all(|e| physics.slots.contains_key(e))
+    // An entity can be in more than one list (a lamp that is a static geom too), and then be neither new nor gone.
+    let fit = current.len() + gone.len() == physics.compiled.len() + new.len()
+        && gone.iter().all(|e| physics.slots.contains_key(e))
         && new.iter().all(|&e| fits(world, e))
         && physics.free.len() + gone.len() >= new.len()
         && trees.ends_with(&new);
@@ -232,6 +243,9 @@ pub(super) fn adopt(
             (tree, def, model)
         })
         .collect();
+    if !new.iter().all(|(_, _, alone)| simple(alone, 1)) {
+        return false;
+    }
 
     let mut physics = world.resource_mut::<Physics>();
     let physics = &mut *physics;
@@ -311,5 +325,22 @@ pub(super) fn carry(
         );
         data.qpos_mut()[q..q + 7].copy_from_slice(&old.qpos()[old_q..old_q + 7]);
         data.qvel_mut()[v..v + 6].copy_from_slice(&old.qvel()[old_v..old_v + 6]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rays_pass_through_a_spare_that_waits() {
+        let mut app = headless_app(0);
+        app.insert_resource(SpareBodies(1));
+        let slab = GeomDef::new("slab", Shape::Box(Vec3::splat(0.2)), 0.0, default());
+        app.world_mut().spawn(StaticGeom(slab));
+        app.update();
+        let mut physics = app.world_mut().resource_mut::<Physics>();
+        assert_eq!(physics.spares(), 1);
+        assert!(physics.below(Vec3::NEG_Y, 100.0).is_none());
     }
 }
