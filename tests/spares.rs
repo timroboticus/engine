@@ -280,3 +280,29 @@ fn a_tree_that_does_not_fit_compiles_again() {
     assert_eq!(spares(&app), 2);
     assert!(pose(&app, cart).translation.y < 0.3, "it is simulated");
 }
+
+#[test]
+fn a_lamp_that_becomes_a_static_geom_compiles_again() {
+    let mut app = world(2);
+    let lamp = Lamp {
+        lumens: 800.0,
+        color_temperature_k: 3000.0,
+        radius_m: 0.05,
+        beam_deg: 120.0,
+        flicker: None,
+    };
+    let lamp = app
+        .world_mut()
+        .spawn((lamp, Transform::from_xyz(5.0, 0.5, 0.0)))
+        .id();
+    run(&mut app, 1);
+    let slab = GeomDef::new("slab", Shape::Box(Vec3::ONE), 0.0, material());
+    app.world_mut().entity_mut(lamp).insert(StaticGeom(slab));
+    let on_it = app
+        .world_mut()
+        .spawn(crate_at(Vec3::new(5.0, 1.3, 0.0), Quat::IDENTITY))
+        .id();
+    run(&mut app, 120);
+    let at = pose(&app, on_it).translation;
+    assert!((at.y - 1.1).abs() < 0.005, "{at}");
+}
