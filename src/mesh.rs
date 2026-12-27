@@ -122,6 +122,17 @@ impl MeshAsset {
         })
     }
 
+    /// The corners of the convex pieces that things touch, for another physics engine.
+    pub fn hulls(&self) -> &[Vec<Vec3>] {
+        &self.hulls
+    }
+
+    /// What people see, for another viewer: the triangles of each surface.
+    pub fn looks(&self) -> impl Iterator<Item = (bevy::mesh::Mesh, &Surface)> {
+        let meshes = (0..).map(|surface| crate::visual::surface_mesh(self, surface));
+        meshes.zip(&self.surfaces)
+    }
+
     /// Opposite corners of the box around it.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.low, self.high)

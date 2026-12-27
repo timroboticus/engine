@@ -35,6 +35,18 @@ pub(super) fn waiting_place(trees: &[(Entity, BodyDef)], statics: &Placed<GeomDe
     middle.with_y(lowest - 5.0)
 }
 
+/// Spares lie beside each other: MuJoCo makes a step while it compiles, when they can still touch. 64 in one place took
+/// it a second.
+pub(super) fn apart(i: usize) -> Vec3 {
+    const SIDE: usize = 16;
+    let place = UVec3::new(
+        (i % SIDE) as u32,
+        (i / SIDE / SIDE) as u32,
+        (i / SIDE % SIDE) as u32,
+    );
+    place.as_vec3() * 0.02
+}
+
 /// It starts asleep, so it costs what a body at rest does. Gravity is taken off it, so that one that is put
 /// back later stays where it waits and falls asleep too. Its shape is fully transparent, which MuJoCo's rays skip.
 /// Its center of mass is put off its origin, so that MuJoCo lays out a full inertia for it and not only the
@@ -92,7 +104,7 @@ pub(super) fn fits(world: &World, tree: Entity) -> bool {
 }
 
 /// MuJoCo wakes a sleeping tree whose speed is not exactly zero.
-const WAKES: f64 = 1e-12;
+pub(super) const WAKES: f64 = 1e-12;
 
 /// Whether MuJoCo keeps only the diagonal of the body's inertia: for a shape in the middle of its body and
 /// along its axes. The layout of the inertia matrix is compiled for that and can't be changed later, so a body

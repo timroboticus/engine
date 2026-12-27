@@ -61,6 +61,9 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   of the tree compiled there), which is what `overlaps` reports. Spares wait asleep 5 m below the middle of the
   world, touch nothing and are skipped by rays.
 - `Physics::shove(body, by_mps)`: adds to the velocity of a body that moves freely, and wakes it.
+- `Physics::place(body, at, velocity_mps, turn_rad_s)`: puts a body that moves freely somewhere else, moving and turning
+  as told (world frame), at the next physics step. For what something outside this world moves, such as another
+  physics engine: call it before `PhysicsStep`, also for a body spawned in the same step.
 - `Physics::push(body, force_n, at)` and `Physics::twist(body, torque_nm)`: a force at a point (world frame) and a
   torque on any body during the next physics step (1/60 s). They add up and wake what sleeps. Call them in
   `FixedUpdate`, `.before(PhysicsStep)`, in every step to keep pushing: from `Update` the push would depend on the
@@ -141,6 +144,7 @@ What is simulated, in the Bevy frame:
   `Surface { color, texture, roughness }` may have a `Texture` (1024×1024 RGBA; holes where alpha is
   below one half). Make one per kind of object and share it between worlds: the physics, the
   cameras and the viewer then keep one copy. No glass or metal.
+- `MeshAsset::hulls()` and `looks()` (a Bevy `Mesh` for each `Surface`): for another physics engine and another viewer.
 - `MeshAsset::varied(scale, tint)`: a copy stretched by `scale` along each axis, each `Surface` changed by
   `tint`. It is a new mesh to the cameras and the viewer, so make a few and share them, not one per world.
 - `GeomDef.grips`: for fingers. What they touch also resists twisting, and hardly creeps out of a grasp. It makes friction in

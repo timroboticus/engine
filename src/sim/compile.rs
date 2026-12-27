@@ -139,7 +139,7 @@ pub(super) fn describe(
     }
     let waiting = waiting_place(&trees, &statics);
     for i in 0..spares {
-        add_spare(spec.world_body_mut(), &spare_name(i), waiting);
+        add_spare(spec.world_body_mut(), &spare_name(i), waiting + apart(i));
     }
     (spec, trees, statics)
 }

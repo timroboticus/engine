@@ -342,3 +342,36 @@ fn a_lamp_that_becomes_a_static_geom_compiles_again() {
     let at = pose(&app, on_it).translation;
     assert!((at.y - 1.1).abs() < 0.005, "{at}");
 }
+
+#[test]
+fn a_body_is_placed_with_its_speed_in_the_step_that_it_is_spawned() {
+    for spares in [0, 64] {
+        let mut app = world(spares);
+        app.update();
+        let tree = crate_at(Vec3::Y, Quat::IDENTITY);
+        let body = app.world_mut().spawn(tree).id();
+        let turned = Quat::from_rotation_x(1.0);
+        let to = Transform::from_xyz(1.0, 5.0, 2.0).with_rotation(turned);
+        let mut physics = app.world_mut().resource_mut::<Physics>();
+        physics.place(body, to, Vec3::X * 3.0, Vec3::Y * 2.0);
+        app.update();
+        let at = *app.world().get::<Transform>(body).unwrap();
+        let physics = app.world().resource::<Physics>();
+        let (speed, turn) = physics.body_velocity(body).unwrap();
+        // What is shown is one step of the 16 behind.
+        assert!(
+            (at.translation - Vec3::new(1.047, 5.0, 2.0)).length() < 0.003,
+            "{at:?}"
+        );
+        assert!((speed.x - 3.0).abs() < 0.01, "{speed}");
+        assert!((turn - Vec3::Y * 2.0).length() < 0.05, "{turn}");
+    }
+}
+
+#[test]
+fn a_world_with_spares_compiles_fast() {
+    let start = std::time::Instant::now();
+    world(64).update();
+    // It was over a second while they all waited in one place.
+    assert!(start.elapsed().as_secs_f32() < 0.5, "{:?}", start.elapsed());
+}

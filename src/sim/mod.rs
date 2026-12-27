@@ -148,6 +148,8 @@ pub struct Physics {
     film: Film,
     /// For the next physics step: a force (N) and the point it acts at, or a torque (N·m) with no point.
     pushes: Vec<(Entity, Vec3, Option<Vec3>)>,
+    /// For the next physics step: where to put bodies, and how they move (m/s) and turn (rad/s) there.
+    places: Vec<(Entity, Transform, Vec3, Vec3)>,
     /// Worked out when the wind first blows.
     sails: Option<Vec<Sail>>,
     /// Whether MuJoCo still has forces of the wind.
@@ -182,6 +184,7 @@ impl Default for Physics {
             inner_touches: BTreeSet::new(),
             film: Film::default(),
             pushes: Vec::new(),
+            places: Vec::new(),
             sails: None,
             blown: false,
             dry_friction: Vec::new(),
@@ -523,6 +526,46 @@ impl Physics {
             linear += by_mps;
         }
         Some((linear, vec_from_mj(&[res[0], res[1], res[2]])))
+    }
+
+    /// Puts a body that moves freely somewhere else, with everything attached to it, where it then moves (m/s) and turns
+    /// (rad/s), all in the world. Like a push it is done when the physics steps, so it also works on a body spawned in
+    /// the same step: call it before [`PhysicsStep`]. For what somebody else moves: a program beside this one, a test.
+    pub fn place(&mut self, body: Entity, at: Transform, velocity_mps: Vec3, turn_rad_s: Vec3) {
+        self.places.push((body, at, velocity_mps, turn_rad_s));
+    }
+
+    fn put_in_place(&mut self) {
+        let places = std::mem::take(&mut self.places);
+        let (Some(model), Some(data)) = (self.model.as_deref(), self.data.as_mut()) else {
+            return;
+        };
+        for &(body, at, velocity, turn) in &places {
+            let Some(&id) = self.ids.get(&body) else {
+                continue;
+            };
+            let joint = model.body_jntadr()[id];
+            if joint < 0 || model.jnt_type()[joint as usize] != MjtJoint::mjJNT_FREE {
+                continue;
+            }
+            let q = model.jnt_qposadr()[joint as usize] as usize;
+            let v = model.jnt_dofadr()[joint as usize] as usize;
+            // MuJoCo counts how a free body turns along its own axes.
+            let turn = vec_to_mj(at.rotation.inverse() * turn);
+            let qpos = &mut data.qpos_mut()[q..q + 7];
+            qpos[..3].copy_from_slice(&vec_to_mj(at.translation));
+            qpos[3..].copy_from_slice(&quat_to_mj(at.rotation));
+            let qvel = &mut data.qvel_mut()[v..v + 6];
+            qvel[..3].copy_from_slice(&vec_to_mj(velocity));
+            qvel[3..].copy_from_slice(&turn);
+            if qvel.iter().all(|&v| v == 0.0) {
+                qvel[0] = WAKES;
+            }
+        }
+        // Pushes act on where bodies are.
+        if !places.is_empty() && !self.pushes.is_empty() {
+            data.forward();
+        }
     }
 
     /// Pushes a body with a force (N) at a point, both in the world, during the next physics step: call it in

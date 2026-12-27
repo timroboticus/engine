@@ -382,7 +382,7 @@ fn material(
 }
 
 /// The triangles that share a surface.
-fn surface_mesh(mesh: &MeshAsset, surface: u32) -> Mesh {
+pub(crate) fn surface_mesh(mesh: &MeshAsset, surface: u32) -> Mesh {
     let corners: Vec<_> = mesh
         .triangles
         .iter()

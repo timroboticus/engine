@@ -36,6 +36,7 @@ pub(crate) fn step(world: &mut World) {
         let physics = &mut *physics;
         physics.forget_touches();
         physics.shoved.clear();
+        physics.put_in_place();
         let Some(dt) = physics.data.as_ref().map(|d| d.model().ffi().opt.timestep) else {
             return;
         };
