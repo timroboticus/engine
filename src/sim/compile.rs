@@ -292,8 +292,7 @@ pub(super) fn compile(world: &mut World) {
         let fitting = trees.iter().filter(|(tree, _)| fits(world, *tree));
         let slots = fitting.filter_map(|(tree, def)| {
             let name = format!("{}{}", prefix(*tree), def.name);
-            let body = model.name_to_id(MjtObjBase::mjOBJ_BODY, &name)?;
-            simple(&model, body).then_some((*tree, body))
+            Some((*tree, model.name_to_id(MjtObjBase::mjOBJ_BODY, &name)?))
         });
         let slots = slots.collect();
         world.resource_mut::<Physics>().slots = slots;

@@ -49,8 +49,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
 - Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
   statically.
 - `SpareBodies(n)` (resource, 0 by default): every compiled world gets `n` spare bodies, and a tree that is one free
-  body with one box, sphere or cylinder in the middle of it and along its axes (no mesh, no `grips` or `pad`, no
-  `Circuit`, no `Catches`) takes one when it is
+  body with one box, sphere or cylinder (no mesh, no `grips` or `pad`, no `Circuit`, no `Catches`) takes one when it is
   spawned, without the world being compiled again. Despawning such a tree gives its body back, also if it was
   compiled as an ordinary one. MuJoCo compiles in a time that grows with the square of the bodies, so in a world of
   2000 boxes one more costs about 680 ms compiled and under 10 ms with a spare (`cargo run --release --example
