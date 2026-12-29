@@ -407,20 +407,19 @@ impl Circuit {
                 let across = |i: u32, n: u32| (2 * i + 1) as f32 / n as f32 - 1.0;
                 let pixels = (0..format.height)
                     .flat_map(|row| (0..format.width).map(move |column| (column, row)));
-                let distances_m = pixels
+                let rays: Vec<Vec3> = pixels
                     .map(|(column, row)| {
                         let (x, y) = (across(column, format.width), across(row, format.height));
-                        let ray = Vec3::new(x * wide, -y * high, -1.0);
+                        Vec3::new(x * wide, -y * high, -1.0)
+                    })
+                    .collect();
+                // It also sees the robot itself, all but what it is mounted on.
+                let hits = cast_together(data, pose, &rays, reach_m, body);
+                let distances_m = rays
+                    .iter()
+                    .zip(hits)
+                    .map(|(ray, hit)| {
                         let stretch = ray.length();
-                        let hit = cast(
-                            data,
-                            pose.translation,
-                            pose.rotation * ray / stretch,
-                            reach_m * stretch,
-                            body,
-                            // It also sees the robot itself, all but what it is mounted on.
-                            &HashSet::new(),
-                        );
                         let noise: f32 = rng.sample(StandardNormal);
                         hit.map(|along| along / stretch)
                             .filter(|d| *d >= depth.min_range_m)
@@ -462,6 +461,32 @@ impl Circuit {
             encoder.last_angle = angle;
         }
     }
+}
+
+/// Along each ray from `pose`, as far as it goes `reach_m` along the axis: the distance to the first geom that isn't of
+/// `mount`. Together they are much faster than one by one: MuJoCo leaves out what none of them can meet.
+fn cast_together(
+    data: &mut Data,
+    pose: Transform,
+    rays: &[Vec3],
+    reach_m: f32,
+    mount: usize,
+) -> Vec<Option<f32>> {
+    let from = vec_to_mj(pose.translation);
+    let directions = rays
+        .iter()
+        .map(|ray| vec_to_mj(pose.rotation * ray.normalize()));
+    let directions: Vec<_> = directions.collect();
+    let furthest = rays.iter().map(|ray| ray.length()).fold(0.0, f32::max) * reach_m;
+    let furthest = f64::from(furthest);
+    let (geoms, distances) =
+        data.multi_ray(&from, &directions, None, true, Some(mount), furthest, None);
+    let hits = geoms.iter().zip(distances).zip(rays);
+    hits.map(|((geom, along), ray)| {
+        let along = along as f32;
+        (geom.is_some() && along <= reach_m * ray.length()).then_some(along)
+    })
+    .collect()
 }
 
 /// Distance along a ray to the first geom not in `own` bodies, within `max`. `mount` is the body
@@ -515,6 +540,72 @@ mod tests {
     use rand::SeedableRng;
 
     use super::*;
+
+    #[test]
+    fn rays_together_find_what_each_finds_alone() {
+        use rand::Rng;
+
+        use crate::prelude::*;
+
+        let mut app = headless_app(0);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        for i in 0..90 {
+            let mut some = |least: f32, most: f32| rng.random_range(least..most);
+            let shape = match i % 3 {
+                0 => Shape::Box(Vec3::new(some(0.05, 0.9), some(0.05, 0.9), some(0.05, 0.9))),
+                1 => Shape::Sphere(some(0.05, 0.5)),
+                _ => Shape::Cylinder {
+                    radius: some(0.05, 0.4),
+                    length: some(0.1, 1.0),
+                },
+            };
+            let at = Transform::from_xyz(some(-5.0, 5.0), some(0.0, 2.0), some(-5.0, 5.0))
+                .with_rotation(Quat::from_euler(
+                    EulerRot::XYZ,
+                    some(-3.0, 3.0),
+                    some(-3.0, 3.0),
+                    0.0,
+                ));
+            let geom = GeomDef::new(format!("{i}"), shape, 1.0, MaterialSpec::default());
+            if i % 5 == 0 {
+                let mut body = BodyDef::new(format!("body {i}"), JointDef::Free);
+                body.geoms.push(geom);
+                app.world_mut().spawn(BodyTree(body.at(at)));
+            } else {
+                app.world_mut().spawn((StaticGeom(geom), at));
+            }
+        }
+        app.finish();
+        app.cleanup();
+        app.update();
+        let mut physics = app.world_mut().resource_mut::<Physics>();
+        let data = physics.data.as_mut().unwrap();
+        let rays: Vec<Vec3> = (0..200)
+            .map(|i| {
+                Vec3::new(
+                    (i % 20) as f32 / 10.0 - 1.0,
+                    (i / 20) as f32 / 8.0 - 0.6,
+                    -1.0,
+                )
+            })
+            .collect();
+        let mut found = 0;
+        for turn in 0..12 {
+            let pose = Transform::from_xyz(0.3 * turn as f32 - 2.0, 1.0, 0.4)
+                .with_rotation(Quat::from_rotation_y(turn as f32));
+            // From a body of its own, which isn't seen.
+            for (ray, together) in rays.iter().zip(cast_together(data, pose, &rays, 3.0, 1)) {
+                let (long, none) = (ray.length(), HashSet::new());
+                let way = pose.rotation * *ray / long;
+                let alone = cast(data, pose.translation, way, 3.0 * long, 1, &none);
+                assert_eq!(together.is_some(), alone.is_some(), "{ray}");
+                let (a, b) = (together.unwrap_or(0.0), alone.unwrap_or(0.0));
+                assert!((a - b).abs() < 1e-5, "{a} m, not {b}");
+                found += usize::from(together.is_some());
+            }
+        }
+        assert!((300..2100).contains(&found), "{found}");
+    }
 
     /// Overlapping Allan deviation of samples taken `dt` apart, over `m` samples.
     fn allan(x: &[f32], m: usize) -> f32 {

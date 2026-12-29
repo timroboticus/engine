@@ -133,7 +133,7 @@ pub struct Physics {
     /// Physics steps per second, a multiple of [`TIMESTEP_HZ`]. Set it before the first update.
     pub physics_hz: f64,
     model: Option<Arc<MjModel>>,
-    data: Option<MjData<Arc<MjModel>>>,
+    pub(crate) data: Option<MjData<Arc<MjModel>>>,
     compiled: Vec<Entity>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
