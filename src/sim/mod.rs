@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::{ecs::schedule::SingleThreadedExecutor, prelude::*, time::TimeUpdateStrategy};
-use mujoco_rs::error::MjEditError;
-use mujoco_rs::prelude::*;
-use mujoco_rs::wrappers::mj_editing::{MjsBody, MjsGeom, MjtLimited};
+pub(crate) use mujoco::Data;
+use mujoco::spec::{Body, Geom};
+use mujoco::{Model, Spec, sys};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -132,8 +132,8 @@ fn single_threaded(app: &mut App) {
 pub struct Physics {
     /// Physics steps per second, a multiple of [`TIMESTEP_HZ`]. Set it before the first update.
     pub physics_hz: f64,
-    model: Option<Arc<MjModel>>,
-    pub(crate) data: Option<MjData<Arc<MjModel>>>,
+    model: Option<Arc<Model>>,
+    pub(crate) data: Option<Data>,
     compiled: Vec<Entity>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
@@ -164,7 +164,7 @@ pub struct Physics {
     /// Trees that sit in a body which another could take after them, and that body.
     slots: BTreeMap<Entity, usize>,
     /// A spare body compiled alone, to empty one with.
-    blank: Option<MjModel>,
+    blank: Option<Model>,
     /// What bodies were shoved by (m/s) since the last step: MuJoCo works out how bodies move only when it steps.
     shoved: BTreeMap<usize, Vec3>,
 }
@@ -215,7 +215,7 @@ impl Physics {
     /// After `bodies` changed.
     fn index(&mut self) {
         self.ids = self.bodies.iter().copied().collect();
-        let bodies = self.model.as_ref().map_or(0, |m| m.ffi().nbody as usize);
+        let bodies = self.model.as_ref().map_or(0, |m| m.nbody());
         self.entities = vec![None; bodies];
         for &(entity, id) in &self.bodies {
             self.entities[id] = Some(entity);
@@ -224,7 +224,7 @@ impl Physics {
 
     /// Simulated time.
     pub fn time_s(&self) -> f64 {
-        self.data.as_ref().map_or(0.0, |d| d.ffi().time)
+        self.data.as_ref().map_or(0.0, |d| d.time())
     }
 
     #[cfg(test)]
@@ -233,7 +233,7 @@ impl Physics {
     }
 
     /// The compiled model, e.g. to save it as MJCF for inspection.
-    pub fn model(&self) -> Option<&MjModel> {
+    pub fn model(&self) -> Option<&Model> {
         self.model.as_deref()
     }
 
@@ -298,7 +298,7 @@ impl Physics {
             return Vec::new();
         };
         let model = data.model().clone();
-        let solid: Vec<usize> = (0..model.ffi().ngeom as usize)
+        let solid: Vec<usize> = (0..model.ngeom())
             .filter(|&g| model.geom_contype()[g] | model.geom_conaffinity()[g] != 0)
             .collect();
         let fixed = |g: usize| model.body_weldid()[model.geom_bodyid()[g] as usize] == 0;
@@ -311,17 +311,17 @@ impl Physics {
                 }
                 let [pa, pb] = [a, b].map(|g| data.geom_xpos()[g]);
                 let apart = (0..3).map(|k| (pa[k] - pb[k]).powi(2)).sum::<f64>().sqrt();
-                let planes = [a, b].map(|g| model.geom_type()[g] == MjtGeomBase::mjGEOM_PLANE);
+                let planes = [a, b].map(|g| model.geom_type()[g] == sys::mjGEOM_PLANE);
                 if !planes.contains(&true)
                     && apart > model.geom_rbound()[a] + model.geom_rbound()[b]
                 {
                     continue;
                 }
-                let distance = data.geom_distance(a, b, 0.0, None);
+                let distance = data.geom_distance(a, b, 0.0);
                 if distance < -depth_m {
                     let name = |g| {
                         model
-                            .id_to_name(MjtObjBase::mjOBJ_GEOM, g)
+                            .id2name(sys::mjOBJ_GEOM, g)
                             .map_or_else(|| format!("geom {g}"), str::to_owned)
                     };
                     let touching = data.contact().iter().any(|c| {
@@ -340,7 +340,7 @@ impl Physics {
     pub fn asleep(&self, body: Entity) -> bool {
         let Some(data) = &self.data else { return false };
         let body = self.id_of(body);
-        body.is_some_and(|id| data.body_awake()[id] == MjtSleepState::mjS_ASLEEP)
+        body.is_some_and(|id| data.body_awake()[id] == sys::mjS_ASLEEP)
     }
 
     /// Contacts of sleeping things are not in MuJoCo's list, but haven't changed.
@@ -422,16 +422,14 @@ impl Physics {
         let (Some(model), Some(data)) = (&self.model, &mut self.data) else {
             return;
         };
-        let mut worn = MjModel::clone(model);
+        let mut worn = Model::clone(model);
         for (&dof, &more) in friction {
             let total = self.dry_friction[dof] + f64::from(more);
-            // SAFETY: `dof` is one of the model's, and nobody else has this copy yet.
-            unsafe { *worn.ffi_mut().dof_frictionloss.add(dof) = total };
+            worn.dof_frictionloss_mut()[dof] = total;
         }
         for (dof, &compiled) in self.dry_friction.iter().enumerate() {
             if !friction.contains_key(&dof) {
-                // SAFETY: as above.
-                unsafe { *worn.ffi_mut().dof_frictionloss.add(dof) = compiled };
+                worn.dof_frictionloss_mut()[dof] = compiled;
             }
         }
         let worn = Arc::new(worn);
@@ -444,7 +442,7 @@ impl Physics {
         let (Some(model), Some(data)) = (&self.model, &mut self.data) else {
             return;
         };
-        let mut worn = MjModel::clone(model);
+        let mut worn = Model::clone(model);
         let ids = ModelIds {
             model,
             prefix: prefix(tree),
@@ -452,11 +450,7 @@ impl Physics {
         for (name, half) in play {
             if let Some(tendon) = ids.tendon(name) {
                 let half = f64::from(*half);
-                // SAFETY: `tendon` is one of the model's, and nobody else has this copy yet.
-                unsafe {
-                    *worn.ffi_mut().tendon_range.add(2 * tendon) = -half;
-                    *worn.ffi_mut().tendon_range.add(2 * tendon + 1) = half;
-                }
+                worn.tendon_range_mut()[tendon] = [-half, half];
             }
         }
         let worn = Arc::new(worn);
@@ -470,7 +464,7 @@ impl Physics {
         let (model, data) = (self.model.as_deref()?, self.data.as_ref()?);
         let prefix = prefix(tree);
         let joint = ModelIds { model, prefix }.joint_of(body)?;
-        if model.jnt_type()[joint] != MjtJoint::mjJNT_HINGE {
+        if model.jnt_type()[joint] != sys::mjJNT_HINGE {
             return None;
         }
         let angle = data.qpos()[model.jnt_qposadr()[joint] as usize];
@@ -506,7 +500,7 @@ impl Physics {
         let (model, data) = (self.model.as_deref()?, self.data.as_ref()?);
         let prefix = prefix(tree);
         let joint = ModelIds { model, prefix }.joint_of(body)?;
-        if model.jnt_type()[joint] != MjtJoint::mjJNT_SLIDE {
+        if model.jnt_type()[joint] != sys::mjJNT_SLIDE {
             return None;
         }
         let place = data.qpos()[model.jnt_qposadr()[joint] as usize];
@@ -519,7 +513,7 @@ impl Physics {
     pub fn body_velocity(&self, body: Entity) -> Option<(Vec3, Vec3)> {
         let data = self.data.as_ref()?;
         let id = self.id_of(body)?;
-        let res = data.object_velocity(MjtObjBase::mjOBJ_BODY, id, false);
+        let res = data.body_velocity(id, false);
         let mut linear = vec_from_mj(&[res[3], res[4], res[5]]);
         let root = data.model().body_rootid()[id] as usize;
         if let Some(&by_mps) = self.shoved.get(&root) {
@@ -545,7 +539,7 @@ impl Physics {
                 continue;
             };
             let joint = model.body_jntadr()[id];
-            if joint < 0 || model.jnt_type()[joint as usize] != MjtJoint::mjJNT_FREE {
+            if joint < 0 || model.jnt_type()[joint as usize] != sys::mjJNT_FREE {
                 continue;
             }
             let q = model.jnt_qposadr()[joint as usize] as usize;
@@ -615,7 +609,7 @@ impl Physics {
             return;
         };
         let joint = model.body_jntadr()[id];
-        if joint < 0 || model.jnt_type()[joint as usize] != MjtJoint::mjJNT_FREE {
+        if joint < 0 || model.jnt_type()[joint as usize] != sys::mjJNT_FREE {
             return;
         }
         let at = model.jnt_dofadr()[joint as usize] as usize;
@@ -627,24 +621,22 @@ impl Physics {
     }
 }
 
-pub(crate) type Data = MjData<Arc<MjModel>>;
-
 /// Ids into the compiled model, for a circuit's mounts.
 pub(crate) struct ModelIds<'a> {
-    pub model: &'a MjModel,
+    pub model: &'a Model,
     pub prefix: String,
 }
 
 impl ModelIds<'_> {
     pub fn body(&self, name: &str) -> Option<usize> {
         self.model
-            .name_to_id(MjtObjBase::mjOBJ_BODY, &format!("{}{name}", self.prefix))
+            .name2id(sys::mjOBJ_BODY, &format!("{}{name}", self.prefix))
     }
 
     /// Of a shape of a body: one geom, or one per convex piece of a mesh.
     pub fn geoms(&self, body: &str, geom: &str) -> Vec<usize> {
         let name = format!("{}{body}/{geom}", self.prefix);
-        let id = |n: &str| self.model.name_to_id(MjtObjBase::mjOBJ_GEOM, n);
+        let id = |n: &str| self.model.name2id(sys::mjOBJ_GEOM, n);
         if let Some(g) = id(&name) {
             return vec![g];
         }
@@ -653,24 +645,22 @@ impl ModelIds<'_> {
 
     pub fn joint_of(&self, body: &str) -> Option<usize> {
         self.model
-            .name_to_id(MjtObjBase::mjOBJ_JOINT, &format!("{}{body}", self.prefix))
+            .name2id(sys::mjOBJ_JOINT, &format!("{}{body}", self.prefix))
     }
 
     pub fn tendon(&self, name: &str) -> Option<usize> {
         self.model
-            .name_to_id(MjtObjBase::mjOBJ_TENDON, &format!("{}{name}", self.prefix))
+            .name2id(sys::mjOBJ_TENDON, &format!("{}{name}", self.prefix))
     }
 
     pub fn actuator(&self, name: &str) -> Option<usize> {
-        self.model.name_to_id(
-            MjtObjBase::mjOBJ_ACTUATOR,
-            &format!("{}{name}", self.prefix),
-        )
+        self.model
+            .name2id(sys::mjOBJ_ACTUATOR, &format!("{}{name}", self.prefix))
     }
 
     pub fn sensor(&self, name: &str) -> Option<usize> {
         self.model
-            .name_to_id(MjtObjBase::mjOBJ_SENSOR, &format!("{}{name}", self.prefix))
+            .name2id(sys::mjOBJ_SENSOR, &format!("{}{name}", self.prefix))
     }
 }
 

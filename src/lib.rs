@@ -25,7 +25,7 @@ pub mod visual;
 pub mod weather;
 
 pub use bevy;
-pub use mujoco_rs;
+pub use mujoco;
 
 pub mod prelude {
     pub use crate::arena::{Arena, ArenaConfig, ArenaLayout, ArenaPlugin, Block, Floor, Stairs};

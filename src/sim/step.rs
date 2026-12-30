@@ -37,7 +37,7 @@ pub(crate) fn step(world: &mut World) {
         physics.forget_touches();
         physics.shoved.clear();
         physics.put_in_place();
-        let Some(dt) = physics.data.as_ref().map(|d| d.model().ffi().opt.timestep) else {
+        let Some(dt) = physics.data.as_ref().map(|d| d.model().opt().timestep) else {
             return;
         };
         let steps = (fixed_dt / dt).round().max(1.0) as usize;
@@ -101,7 +101,7 @@ pub(crate) fn step(world: &mut World) {
                     circuit.after_step(data, ambient, dt as f32);
                 }
                 if physics.film.scene.is_some() {
-                    if cloth.active() && physics.film.wants(data.ffi().time) {
+                    if cloth.active() && physics.film.wants(data.time()) {
                         physics.film.cloth = Some(cloth.picture());
                     }
                     film(
@@ -141,7 +141,7 @@ pub(super) fn film<'w>(
     circuits: impl Iterator<Item = (Entity, Mut<'w, Circuit>, Option<&'w Radio>)>,
     rng: &mut ChaCha8Rng,
 ) {
-    let now = data.ffi().time;
+    let now = data.time();
     if film.wants(now) {
         film.record(
             now,

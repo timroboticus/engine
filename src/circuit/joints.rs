@@ -404,7 +404,7 @@ impl Circuit {
     }
 
     pub(super) fn drive_joints(&mut self, data: &mut Data, rng: &mut ChaCha8Rng) {
-        let dt = data.model().ffi().opt.timestep as f32;
+        let dt = data.model().opt().timestep as f32;
         let lost = self.imperfect.bus;
         if let Some(lost) = lost {
             self.use_buses(lost, rng);

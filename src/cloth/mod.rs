@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSlice, ParallelSliceMut, TaskPool};
-use mujoco_rs::prelude::*;
+use mujoco::Model;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -277,7 +277,7 @@ impl ClothWorld {
     }
 
     /// Lays down new garments and forgets those that are gone.
-    pub fn adopt(&mut self, world: &mut World, model: &Arc<MjModel>, data: &Data, h: f32) {
+    pub fn adopt(&mut self, world: &mut World, model: &Arc<Model>, data: &Data, h: f32) {
         let key = Arc::as_ptr(model) as usize;
         if key != self.model {
             self.model = key;
@@ -462,15 +462,14 @@ impl ClothWorld {
         }
         self.forces
             .retain(|(_, f, t)| f.length() > 1e-4 || t.length() > 1e-6);
-        let nv = data.model().ffi().nv as usize;
+        let nv = data.model().nv();
         self.qfrc.clear();
         self.qfrc.resize(nv, 0.0);
         for &(body, force, torque) in &self.forces {
             let center = data.xipos()[body];
             let f = force.to_array().map(f64::from);
             let t = torque.to_array().map(f64::from);
-            data.apply_ft(&f, &t, &center, body, &mut self.qfrc)
-                .expect("a body of the model");
+            data.apply_ft(&f, &t, &center, body, &mut self.qfrc);
         }
         data.qfrc_applied_mut().copy_from_slice(&self.qfrc);
     }

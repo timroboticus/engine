@@ -15,10 +15,8 @@ pub(crate) struct Hit {
 impl Physics {
     /// The first geom straight below `from`, within `max_m`, that collides.
     pub(crate) fn below(&mut self, from: Vec3, max_m: f32) -> Option<Hit> {
-        let data = self.data.as_mut()?;
-        let (geom, distance) =
-            data.ray(&vec_to_mj(from), &[0.0, 0.0, -1.0], None, true, None, None);
-        let geom = geom?;
+        let data = self.data.as_ref()?;
+        let (geom, distance) = data.ray(&vec_to_mj(from), &[0.0, 0.0, -1.0], None)?;
         if distance as f32 > max_m {
             return None;
         }

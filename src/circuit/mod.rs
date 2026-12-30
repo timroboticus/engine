@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use bevy::prelude::*;
-use mujoco_rs::prelude::*;
+use mujoco::{Spec, sys};
 use rand_chacha::ChaCha8Rng;
 
 pub use joints::{Clutch, JointControl, JointReading};
@@ -38,7 +38,6 @@ use crate::sim::{
 use crate::weather::Weather;
 use joints::{Bus, JointMount};
 use motors::Drive;
-use mujoco_rs::wrappers::mj_editing::MjtLimited;
 use optics::LampMount;
 use power::PowerNet;
 use program::Running;
@@ -389,7 +388,7 @@ impl Circuit {
         &self.netlist.parts[part].0
     }
 
-    pub(crate) fn add_to_spec(&self, spec: &mut MjSpec, prefix: &str) {
+    pub(crate) fn add_to_spec(&self, spec: &mut Spec, prefix: &str) {
         let motors = self.motors.iter().map(|m| (m.part, m.body.clone()));
         let gear_play = self.imperfect.gear_play;
         let joints = self.joints.iter().map(|j| {
@@ -402,23 +401,22 @@ impl Circuit {
         });
         for (part, body) in motors.chain(joints) {
             spec.add_actuator()
-                .with_name(&format!("{prefix}{}", self.name(part)))
-                .with_trntype(MjtTrn::mjTRN_JOINT)
-                .with_target(&format!("{prefix}{body}"));
+                .name(&format!("{prefix}{}", self.name(part)))
+                .trntype(sys::mjTRN_JOINT)
+                .target(&format!("{prefix}{body}"));
         }
         for mount in &self.joints {
             let Some(clutch) = mount.clutch() else {
                 continue;
             };
             // Its plates hold as dry friction on the turn of the joint against the gears' side.
-            let tendon = spec
-                .add_tendon()
-                .with_name(&format!("{prefix}{}", clutch_name(&mount.body)))
-                .with_frictionloss(f64::from(clutch.slip_nm))
-                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
-                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
-            tendon.wrap_joint(&format!("{prefix}{}", mount.body), 1.0);
-            tendon.wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
+            spec.add_tendon()
+                .name(&format!("{prefix}{}", clutch_name(&mount.body)))
+                .frictionloss(f64::from(clutch.slip_nm))
+                .solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0])
+                .wrap_joint(&format!("{prefix}{}", mount.body), 1.0)
+                .wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
         }
         for mount in &self.joints {
             let Some(play) = mount.play_rad(&self.netlist, gear_play) else {
@@ -426,35 +424,34 @@ impl Circuit {
             };
             // The teeth meet at either end of the play, as hard as things that touch.
             let half = f64::from(play / 2.0);
-            let tendon = spec
-                .add_tendon()
-                .with_name(&format!("{prefix}{}", play_name(&mount.body)))
-                .with_limited(MjtLimited::mjLIMITED_TRUE)
-                .with_range([-half, half])
-                .with_solref_limit([HARD_S, 1.0])
-                .with_solimp_limit([0.95, 0.99, 0.001, 0.5, 2.0]);
-            tendon.wrap_joint(&format!("{prefix}{}", mount.body), 1.0);
-            tendon.wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
+            spec.add_tendon()
+                .name(&format!("{prefix}{}", play_name(&mount.body)))
+                .limited(sys::mjLIMITED_TRUE)
+                .range([-half, half])
+                .solref_limit([HARD_S, 1.0])
+                .solimp_limit([0.95, 0.99, 0.001, 0.5, 2.0])
+                .wrap_joint(&format!("{prefix}{}", mount.body), 1.0)
+                .wrap_joint(&format!("{prefix}{}", horn(&mount.body)), -1.0);
         }
         for imu in &self.imu_mounts {
             let site = format!("{prefix}{}", self.name(imu.part));
-            let Some(body) = spec.body_mut(&format!("{prefix}{}", imu.body)) else {
+            let Some(mut body) = spec.body(&format!("{prefix}{}", imu.body)) else {
                 continue;
             };
             body.add_site()
-                .with_name(&site)
-                .with_pos(vec_to_mj(imu.local.translation))
-                .with_quat(quat_to_mj(imu.local.rotation));
+                .name(&site)
+                .pos(vec_to_mj(imu.local.translation))
+                .quat(quat_to_mj(imu.local.rotation));
             spec.add_sensor()
-                .with_name(&format!("{site} accel"))
-                .with_type(MjtSensor::mjSENS_ACCELEROMETER)
-                .with_objtype(MjtObjBase::mjOBJ_SITE)
-                .with_objname(&site);
+                .name(&format!("{site} accel"))
+                .kind(sys::mjSENS_ACCELEROMETER)
+                .objtype(sys::mjOBJ_SITE)
+                .objname(&site);
             spec.add_sensor()
-                .with_name(&format!("{site} gyro"))
-                .with_type(MjtSensor::mjSENS_GYRO)
-                .with_objtype(MjtObjBase::mjOBJ_SITE)
-                .with_objname(&site);
+                .name(&format!("{site} gyro"))
+                .kind(sys::mjSENS_GYRO)
+                .objtype(sys::mjOBJ_SITE)
+                .objname(&site);
         }
     }
 
@@ -511,7 +508,7 @@ impl Circuit {
     }
 
     pub(crate) fn link(&mut self, ids: &ModelIds, own_bodies: HashSet<usize>, root: &BodyDef) {
-        let accelerometer = |s: &MjtSensor| *s == MjtSensor::mjSENS_ACCELEROMETER;
+        let accelerometer = |s: &i32| *s == sys::mjSENS_ACCELEROMETER;
         let forces_known = ids.model.sensor_type().iter().any(accelerometer);
         let gears = self.gears();
         self.health
@@ -730,7 +727,7 @@ impl Circuit {
         imperfect: &mut ImperfectRng,
     ) {
         if self.imperfect.lens_dust {
-            let dt = data.model().ffi().opt.timestep as f32;
+            let dt = data.model().opt().timestep as f32;
             self.gather_dust(dt, &mut imperfect.dust);
         }
         self.sense(data, rng, imperfect);

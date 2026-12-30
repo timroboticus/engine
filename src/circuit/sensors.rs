@@ -479,31 +479,11 @@ fn cast_together(
     let directions: Vec<_> = directions.collect();
     let furthest = rays.iter().map(|ray| ray.length()).fold(0.0, f32::max) * reach_m;
     let furthest = f64::from(furthest);
-    // Before 4.0, MuJoCo leaves out a body by a sphere whose centre it doesn't turn with the body (its issue 3731). So
-    // the body is where that sum gives the right centre, for as long as this takes.
-    let model = data.model();
-    let turned: Vec<[f64; 3]> = (0..data.xipos().len())
-        .map(|body| {
-            let at = data.xipos()[body];
-            let Ok(bvh) = usize::try_from(model.body_bvhadr()[body]) else {
-                return at;
-            };
-            let (center, turn) = (model.bvh_aabb()[bvh], data.ximat()[body]);
-            std::array::from_fn(|i| {
-                let across: f64 = (0..3).map(|j| turn[3 * i + j] * center[j]).sum();
-                at[i] + across - center[i]
-            })
-        })
-        .collect();
-    let real = data.xipos().to_vec();
-    data.xipos_mut().copy_from_slice(&turned);
-    let (geoms, distances) =
-        data.multi_ray(&from, &directions, None, true, Some(mount), furthest, None);
-    data.xipos_mut().copy_from_slice(&real);
-    let hits = geoms.iter().zip(distances).zip(rays);
-    hits.map(|((geom, along), ray)| {
-        let along = along as f32;
-        (geom.is_some() && along <= reach_m * ray.length()).then_some(along)
+    let hits = data.multi_ray(&from, &directions, Some(mount), furthest);
+    let hits = hits.into_iter().zip(rays);
+    hits.map(|(hit, ray)| {
+        let along = hit?.1 as f32;
+        (along <= reach_m * ray.length()).then_some(along)
     })
     .collect()
 }
@@ -522,8 +502,7 @@ pub(super) fn cast(
     for _ in 0..8 {
         let from = origin + dir * travelled;
         let (from, dir) = (vec_to_mj(from), vec_to_mj(dir));
-        let (geom, distance) = data.ray(&from, &dir, None, true, Some(mount), None);
-        let geom = geom?;
+        let (geom, distance) = data.ray(&from, &dir, Some(mount))?;
         let reach = travelled + distance as f32;
         if reach > max {
             return None;

@@ -138,8 +138,8 @@ struct Rig {
 fn body_id(physics: &Physics, tree: Entity, name: &str) -> usize {
     let model = physics.model().unwrap();
     model
-        .name_to_id(
-            MjtObjBase::mjOBJ_BODY,
+        .name2id(
+            mujoco::sys::mjOBJ_BODY,
             &format!("{}/{name}", tree.to_bits()),
         )
         .unwrap()

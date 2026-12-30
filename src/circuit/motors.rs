@@ -103,7 +103,7 @@ impl Drive {
 
 impl Circuit {
     pub(super) fn drive_motors(&mut self, data: &mut Data) {
-        let dt = data.model().ffi().opt.timestep as f32;
+        let dt = data.model().opt().timestep as f32;
         for m in 0..self.motors.len() {
             let part = self.motors[m].part;
             let Some(Some((actuator, _, dof))) = self.links.motors.get(m).copied() else {

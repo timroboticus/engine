@@ -18,8 +18,8 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_winit",
     "x11",
 ] }
-# Statically linked MuJoCo (SHA-256-pinned download in the crate's build script): no runtime setup.
-mujoco-rs = { version = "7.2.1", features = ["download-static-mujoco"] }
+# Statically linked MuJoCo, downloaded by its build script: no runtime setup.
+mujoco = { git = "https://github.com/timroboticus/mujoco-sys", rev = "22847ec94d4672ddda0f3e599d4cd2b4d7ce9ef1" }
 rand = "0.9"
 rand_chacha = "0.9"
 rand_distr = "0.5"

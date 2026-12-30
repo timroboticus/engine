@@ -9,7 +9,7 @@ realistic light, and visuals. It is generic: nothing here knows about specific r
 
 Everything other modules and users may rely on. If it's not listed here, it's internal.
 
-- `engine::mujoco_rs`: re-exported MuJoCo bindings, for reading the compiled model
+- `engine::mujoco`: our re-exported [MuJoCo bindings](https://github.com/timroboticus/mujoco-sys), for reading the compiled model
   (`Physics::model`). Scenes are built with `scene`, not with MuJoCo directly.
 - `engine::bevy`: re-exported Bevy. Bevy's derive macros (`#[derive(Component)]`, ...) need a
   crate named `bevy` in *your* `Cargo.toml`, so also add it (see Usage). Cargo unifies the two: engine
@@ -47,7 +47,7 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   Single-threaded: to use more cores, run more apps (one per thread). Add your plugins, then call `app.finish(); app.cleanup();` before the first `update()`.
 - `reseed(&mut World, seed)`: restarts the randomness, to run another episode in the same world. With
   the old trees and static geoms despawned, it matches a fresh app to the last bit.
-- Needs nothing installed: MuJoCo (3.17) is downloaded at build time (hash-pinned) and linked
+- Needs nothing installed: MuJoCo (4.2) is downloaded at build time (hash-pinned) and linked
   statically.
 - `SpareBodies(n)` (resource, 0 by default): every compiled world gets `n` spare bodies, and a tree that is one free
   body with one box, sphere or cylinder (no mesh, no `grips` or `pad`, no `Circuit`, no `Catches`) takes one when it is

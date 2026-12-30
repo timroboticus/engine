@@ -31,31 +31,30 @@ pub(crate) fn play_name(body: &str) -> String {
 }
 
 pub(super) fn add_body(
-    parent: &mut MjsBody,
+    parent: &mut Body,
     def: &BodyDef,
     prefix: &str,
     extras: &JointExtras,
     bounce: bool,
 ) {
     let name = format!("{prefix}{}", def.name);
-    let body = parent
+    let mut body = parent
         .add_body()
-        .with_name(&name)
-        .with_pos(vec_to_mj(def.pose.translation))
-        .with_quat(quat_to_mj(def.pose.rotation));
+        .name(&name)
+        .pos(vec_to_mj(def.pose.translation))
+        .quat(quat_to_mj(def.pose.rotation));
     if let Some(inertial) = &def.inertial {
-        body.with_mass(f64::from(inertial.mass_kg))
-            .with_ipos(vec_to_mj(inertial.center))
-            .with_fullinertia(inertia_to_mj(inertial.inertia_kg_m2))
-            .with_explicitinertial(true);
+        body = body
+            .mass(f64::from(inertial.mass_kg))
+            .ipos(vec_to_mj(inertial.center))
+            .fullinertia(inertia_to_mj(inertial.inertia_kg_m2))
+            .explicitinertial(true);
     }
     let mut horn_of = None;
     match &def.joint {
         JointDef::Fixed => {}
         JointDef::Free => {
-            body.add_joint()
-                .with_name(&name)
-                .with_type(MjtJoint::mjJNT_FREE);
+            body.add_joint().name(&name).kind(sys::mjJNT_FREE);
         }
         JointDef::Hinge {
             axis,
@@ -73,28 +72,28 @@ pub(super) fn add_body(
             };
             let joint = body
                 .add_joint()
-                .with_name(&name)
-                .with_type(MjtJoint::mjJNT_HINGE)
-                .with_axis(vec_to_mj(*axis))
-                .with_armature((armature + on_joint.armature) as f64)
-                .with_damping([(damping + on_joint.damping) as f64, 0.0, 0.0])
-                .with_frictionloss((frictionloss + on_joint.friction) as f64)
+                .name(&name)
+                .kind(sys::mjJNT_HINGE)
+                .axis(vec_to_mj(*axis))
+                .armature((armature + on_joint.armature) as f64)
+                .damping([(damping + on_joint.damping) as f64, 0.0, 0.0])
+                .frictionloss((frictionloss + on_joint.friction) as f64)
                 // MuJoCo's dry friction is a soft constraint that creeps under load. As stiff as it
                 // gets, it creeps about 9000 times slower than with the defaults.
-                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
-                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+                .solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
             if let Some((low, high)) = *limits_rad {
                 joint
-                    .with_limited(MjtLimited::mjLIMITED_TRUE)
-                    .with_range([low as f64, high as f64]);
+                    .limited(sys::mjLIMITED_TRUE)
+                    .range([low as f64, high as f64]);
             }
             horn_of = on_horn.map(|extra| (extra, *axis));
         }
         JointDef::Ball { damping } => {
             body.add_joint()
-                .with_name(&name)
-                .with_type(MjtJoint::mjJNT_BALL)
-                .with_damping([*damping as f64, 0.0, 0.0]);
+                .name(&name)
+                .kind(sys::mjJNT_BALL)
+                .damping([*damping as f64, 0.0, 0.0]);
         }
         JointDef::Slide {
             axis,
@@ -106,55 +105,55 @@ pub(super) fn add_body(
         } => {
             let joint = body
                 .add_joint()
-                .with_name(&name)
-                .with_type(MjtJoint::mjJNT_SLIDE)
-                .with_axis(vec_to_mj(*axis))
-                .with_damping([*damping as f64, 0.0, 0.0])
-                .with_stiffness([*spring_n_per_m as f64, 0.0, 0.0])
-                .with_frictionloss(*frictionloss as f64)
-                .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
-                .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+                .name(&name)
+                .kind(sys::mjJNT_SLIDE)
+                .axis(vec_to_mj(*axis))
+                .damping([*damping as f64, 0.0, 0.0])
+                .stiffness([*spring_n_per_m as f64, 0.0, 0.0])
+                .frictionloss(*frictionloss as f64)
+                .solref_friction([2.0 / PHYSICS_HZ, 1.0])
+                .solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
             if let Some((low, high)) = *limits_m {
                 joint
-                    .with_limited(MjtLimited::mjLIMITED_TRUE)
-                    .with_range([low as f64, high as f64]);
+                    .limited(sys::mjLIMITED_TRUE)
+                    .range([low as f64, high as f64]);
             }
         }
     }
     for geom in &def.geoms {
-        add_geom(body, &format!("{name}/{}", geom.name), geom, 0, bounce);
+        add_geom(&mut body, &format!("{name}/{}", geom.name), geom, 0, bounce);
     }
     for child in &def.children {
-        add_body(body, child, prefix, extras, bounce);
+        add_body(&mut body, child, prefix, extras, bounce);
     }
     if let Some((extra, axis)) = horn_of {
         let horn = format!("{prefix}{}", horn(&def.name));
-        let horn_body = parent
+        let mut horn_body = parent
             .add_body()
-            .with_name(&horn)
-            .with_pos(vec_to_mj(def.pose.translation))
-            .with_quat(quat_to_mj(def.pose.rotation));
+            .name(&horn)
+            .pos(vec_to_mj(def.pose.translation))
+            .quat(quat_to_mj(def.pose.rotation));
         // The horn's own mass is in the body it turns; MuJoCo wants some. A shape that touches nothing carries it,
         // because MuJoCo leaves an explicit inertial out of the XML of a body without shapes.
         horn_body
             .add_geom()
-            .with_name(&format!("{horn}/mass"))
-            .with_type(MjtGeomBase::mjGEOM_SPHERE)
-            .with_size([0.005, 0.0, 0.0])
-            .with_mass(1e-4)
-            .with_contype(0)
-            .with_conaffinity(0)
-            .with_group(3);
+            .name(&format!("{horn}/mass"))
+            .kind(sys::mjGEOM_SPHERE)
+            .size([0.005, 0.0, 0.0])
+            .mass(1e-4)
+            .contype(0)
+            .conaffinity(0)
+            .group(3);
         horn_body
             .add_joint()
-            .with_name(&horn)
-            .with_type(MjtJoint::mjJNT_HINGE)
-            .with_axis(vec_to_mj(axis))
-            .with_armature(extra.armature as f64)
-            .with_damping([extra.damping as f64, 0.0, 0.0])
-            .with_frictionloss(extra.friction as f64)
-            .with_solref_friction([2.0 / PHYSICS_HZ, 1.0])
-            .with_solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+            .name(&horn)
+            .kind(sys::mjJNT_HINGE)
+            .axis(vec_to_mj(axis))
+            .armature(extra.armature as f64)
+            .damping([extra.damping as f64, 0.0, 0.0])
+            .frictionloss(extra.friction as f64)
+            .solref_friction([2.0 / PHYSICS_HZ, 1.0])
+            .solimp_friction([0.9999, 0.9999, 0.001, 0.5, 2.0]);
     }
 }
 
@@ -167,7 +166,7 @@ pub(super) fn has(def: &BodyDef, test: &impl Fn(&GeomDef) -> bool) -> bool {
 }
 
 /// Pairs of shapes with `touches_parent` on a body and on its parent, which MuJoCo would leave out.
-pub(super) fn touch_parents(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
+pub(super) fn touch_parents(spec: &mut Spec, def: &BodyDef, prefix: &str) {
     let marked = |body: &BodyDef| {
         let geoms = body.geoms.iter().filter(|g| g.touches_parent && g.collides);
         geoms
@@ -181,14 +180,14 @@ pub(super) fn touch_parents(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
             for other in &parents {
                 let friction = own.material.friction.max(other.material.friction) as f64;
                 spec.add_pair()
-                    .with_geomname1(&format!("{prefix}{}/{}", child.name, own.name))
-                    .with_geomname2(&format!("{prefix}{}/{}", def.name, other.name))
-                    .with_condim(3)
-                    .with_friction([friction, friction, 0.005, 0.0001, 0.0001])
+                    .geomname1(&format!("{prefix}{}/{}", child.name, own.name))
+                    .geomname2(&format!("{prefix}{}/{}", def.name, other.name))
+                    .condim(3)
+                    .friction([friction, friction, 0.005, 0.0001, 0.0001])
                     // MuJoCo's default softness scales with the light child's mass: a jaw that a fallen robot lies
                     // on went 2 cm into its stop. Nearly hard, as the engine's dry friction, it gives about 0.3 mm at 1 kN.
-                    .with_solref([2.0 / PHYSICS_HZ, 1.0])
-                    .with_solimp([0.9999, 0.9999, 0.001, 0.5, 2.0]);
+                    .solref([2.0 / PHYSICS_HZ, 1.0])
+                    .solimp([0.9999, 0.9999, 0.001, 0.5, 2.0]);
             }
         }
         touch_parents(spec, child, prefix);
@@ -196,7 +195,7 @@ pub(super) fn touch_parents(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
 }
 
 /// Bodies next to each other don't collide, except in MuJoCo if the first is welded to the world.
-pub(super) fn leave_room(spec: &mut MjSpec, root: &BodyDef, welded: &BodyDef, prefix: &str) {
+pub(super) fn leave_room(spec: &mut Spec, root: &BodyDef, welded: &BodyDef, prefix: &str) {
     for child in &welded.children {
         if child.joint == JointDef::Fixed {
             leave_room(spec, root, child, prefix);
@@ -206,10 +205,10 @@ pub(super) fn leave_room(spec: &mut MjSpec, root: &BodyDef, welded: &BodyDef, pr
     }
 }
 
-pub(super) fn exclude_welded(spec: &mut MjSpec, welded: &BodyDef, moving: &str, prefix: &str) {
+pub(super) fn exclude_welded(spec: &mut Spec, welded: &BodyDef, moving: &str, prefix: &str) {
     spec.add_exclude()
-        .with_bodyname1(&format!("{prefix}{}", welded.name))
-        .with_bodyname2(&format!("{prefix}{moving}"));
+        .bodyname1(&format!("{prefix}{}", welded.name))
+        .bodyname2(&format!("{prefix}{moving}"));
     for child in &welded.children {
         if child.joint == JointDef::Fixed {
             exclude_welded(spec, child, moving, prefix);
@@ -219,17 +218,17 @@ pub(super) fn exclude_welded(spec: &mut MjSpec, welded: &BodyDef, moving: &str, 
 
 /// MuJoCo only does this by itself for trees with motors. Its trees start at the first body that
 /// moves.
-pub(super) fn keep_awake(spec: &mut MjSpec, def: &BodyDef, prefix: &str) {
+pub(super) fn keep_awake(spec: &mut Spec, def: &BodyDef, prefix: &str) {
     if def.joint == JointDef::Fixed {
         for child in &def.children {
             keep_awake(spec, child, prefix);
         }
-    } else if let Some(body) = spec.body_mut(&format!("{prefix}{}", def.name)) {
-        body.set_sleep(MjtSleepPolicy::mjSLEEP_NEVER);
+    } else if let Some(body) = spec.body(&format!("{prefix}{}", def.name)) {
+        body.sleep(sys::mjSLEEP_NEVER);
     }
 }
 
-pub(super) fn add_meshes(spec: &mut MjSpec, known: &mut HashSet<u64>, def: &BodyDef) {
+pub(super) fn add_meshes(spec: &mut Spec, known: &mut HashSet<u64>, def: &BodyDef) {
     for geom in &def.geoms {
         add_mesh(spec, known, geom);
     }
@@ -242,7 +241,7 @@ pub(super) fn piece_name(mesh: &MeshAsset, piece: usize) -> String {
     format!("mesh/{}/{piece}", mesh.id)
 }
 
-pub(super) fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
+pub(super) fn add_mesh(spec: &mut Spec, known: &mut HashSet<u64>, geom: &GeomDef) {
     let Shape::Mesh(mesh) = &geom.shape else {
         return;
     };
@@ -255,8 +254,8 @@ pub(super) fn add_mesh(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomD
             .flat_map(|&v| vec_to_mj(v).map(|x| x as f32))
             .collect();
         spec.add_mesh()
-            .with_name(&piece_name(mesh, i))
-            .set_uservert(&corners);
+            .name(&piece_name(mesh, i))
+            .uservert(&corners);
     }
 }
 
@@ -305,7 +304,7 @@ pub(super) fn tile_place(
 }
 
 /// MuJoCo scales heights from 0 to 1 by the third size; its rows run along its y, which is our −z.
-pub(super) fn add_hfield(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &GeomDef) {
+pub(super) fn add_hfield(spec: &mut Spec, known: &mut HashSet<u64>, geom: &GeomDef) {
     let Shape::Heightfield(field) = &geom.shape else {
         return;
     };
@@ -330,12 +329,12 @@ pub(super) fn add_hfield(spec: &mut MjSpec, known: &mut HashSet<u64>, geom: &Geo
             .collect();
         let half = Vec2::new((w - 1) as f32, (h - 1) as f32) * field.cell_m() / 2.0;
         let size = [half.x, half.y, range.max(1e-6), Heightfield::BASE_M].map(f64::from);
-        let hfield = spec.add_hfield();
-        hfield.set_name(&hfield_name(field, i)).expect("a new name");
-        hfield.set_nrow(h as i32);
-        hfield.set_ncol(w as i32);
-        hfield.with_size(size);
-        hfield.set_userdata(data);
+        spec.add_hfield()
+            .name(&hfield_name(field, i))
+            .nrow(h as i32)
+            .ncol(w as i32)
+            .size(size)
+            .userdata(&data);
     }
 }
 
@@ -348,13 +347,7 @@ pub(super) fn friction(geom: &GeomDef, priority: i32) -> ([f64; 3], i32) {
     }
 }
 
-pub(super) fn add_geom(
-    body: &mut MjsBody,
-    name: &str,
-    geom: &GeomDef,
-    priority: i32,
-    bounce: bool,
-) {
+pub(super) fn add_geom(body: &mut Body, name: &str, geom: &GeomDef, priority: i32, bounce: bool) {
     let (friction, priority) = friction(geom, priority);
     let grips = geom.grips || geom.pad.is_some();
     // Pads keep the contact without bounce.
@@ -377,22 +370,22 @@ pub(super) fn add_geom(
             .collect();
         let total: f32 = sizes.iter().sum();
         for (i, size) in sizes.iter().enumerate() {
-            let g = body
+            let mut g = body
                 .add_geom()
-                .with_name(&format!("{name}/{i}"))
-                .with_type(MjtGeomBase::mjGEOM_MESH)
-                .with_meshname(&piece_name(mesh, i))
-                .with_pos(vec_to_mj(geom.pose.translation))
-                .with_quat(quat_to_mj(geom.pose.rotation))
-                .with_mass((geom.mass_kg * size / total) as f64)
-                .with_friction(friction)
-                .with_priority(priority);
+                .name(&format!("{name}/{i}"))
+                .kind(sys::mjGEOM_MESH)
+                .meshname(&piece_name(mesh, i))
+                .pos(vec_to_mj(geom.pose.translation))
+                .quat(quat_to_mj(geom.pose.rotation))
+                .mass((geom.mass_kg * size / total) as f64)
+                .friction(friction)
+                .priority(priority);
             if !geom.collides {
-                g.with_contype(0).with_conaffinity(0);
+                g = g.contype(0).conaffinity(0);
             }
-            hard(g, bounce);
+            g = hard(g, bounce);
             if grips {
-                grip(g);
+                g = grip(g, geom.pad.is_some());
             }
         }
         return;
@@ -400,16 +393,16 @@ pub(super) fn add_geom(
     if let Shape::Heightfield(field) = &geom.shape {
         for (i, tile) in tiles(field).into_iter().enumerate() {
             let (_, _, middle) = tile_place(field, tile);
-            let g = body
+            let mut g = body
                 .add_geom()
-                .with_name(&format!("{name}/{i}"))
-                .with_type(MjtGeomBase::mjGEOM_HFIELD)
-                .with_hfieldname(&hfield_name(field, i))
-                .with_pos(vec_to_mj(geom.pose.transform_point(middle)))
-                .with_quat(quat_to_mj(geom.pose.rotation))
-                .with_friction(friction)
-                .with_priority(priority);
-            hard(g, bounce);
+                .name(&format!("{name}/{i}"))
+                .kind(sys::mjGEOM_HFIELD)
+                .hfieldname(&hfield_name(field, i))
+                .pos(vec_to_mj(geom.pose.transform_point(middle)))
+                .quat(quat_to_mj(geom.pose.rotation))
+                .friction(friction)
+                .priority(priority);
+            g = hard(g, bounce);
         }
         return;
     }
@@ -417,42 +410,43 @@ pub(super) fn add_geom(
         Shape::Mesh(_) | Shape::Heightfield(_) => unreachable!("handled above"),
         // MuJoCo sizes are half extents in its own (Z-up) local frame.
         Shape::Box(s) => (
-            MjtGeomBase::mjGEOM_BOX,
+            sys::mjGEOM_BOX,
             [s.x as f64 / 2.0, s.z as f64 / 2.0, s.y as f64 / 2.0],
         ),
-        Shape::Sphere(r) => (MjtGeomBase::mjGEOM_SPHERE, [r as f64, 0.0, 0.0]),
+        Shape::Sphere(r) => (sys::mjGEOM_SPHERE, [r as f64, 0.0, 0.0]),
         Shape::Cylinder { radius, length } => (
-            MjtGeomBase::mjGEOM_CYLINDER,
+            sys::mjGEOM_CYLINDER,
             [radius as f64, length as f64 / 2.0, 0.0],
         ),
     };
     let c = geom.color.to_srgba();
-    let g = body
+    let mut g = body
         .add_geom()
-        .with_name(name)
-        .with_type(kind)
-        .with_size(size)
-        .with_pos(vec_to_mj(geom.pose.translation))
-        .with_quat(quat_to_mj(geom.pose.rotation))
-        .with_mass(geom.mass_kg as f64)
-        .with_friction(friction)
-        .with_priority(priority)
-        .with_rgba([c.red, c.green, c.blue, 1.0]);
+        .name(name)
+        .kind(kind)
+        .size(size)
+        .pos(vec_to_mj(geom.pose.translation))
+        .quat(quat_to_mj(geom.pose.rotation))
+        .mass(geom.mass_kg as f64)
+        .friction(friction)
+        .priority(priority)
+        .rgba([c.red, c.green, c.blue, 1.0]);
     if !geom.collides {
-        g.with_contype(0).with_conaffinity(0);
+        g = g.contype(0).conaffinity(0);
     }
-    hard(g, bounce);
+    g = hard(g, bounce);
     if grips {
-        grip(g);
+        g = grip(g, geom.pad.is_some());
     }
     if geom.rolling_m > 0.0 {
         // Its contacts resist twisting and rolling too; MuJoCo takes the larger of two geoms' condim.
-        g.with_condim(6)
-            .with_friction([friction[0], friction[1], geom.rolling_m as f64]);
+        g.condim(6)
+            .friction([friction[0], friction[1], geom.rolling_m as f64]);
     }
 }
 
 pub(crate) const HARD_S: f64 = 4.0 / PHYSICS_HZ;
+const HARD: [f64; 5] = [0.95, 0.99, 0.001, 0.5, 2.0];
 
 /// MuJoCo's default contact gives with the lighter body's mass: a leg or a door leaf pushed hard went 2–3 cm
 /// into furniture, a dropped baseball 3 cm into the floor. Solid things must not pass through each other: a
@@ -461,21 +455,22 @@ pub(crate) const HARD_S: f64 = 4.0 / PHYSICS_HZ;
 ///
 /// With [`Imperfections::bounce`], stiffness and damping of a material's `restitution` instead, see
 /// [`contact`](crate::imperfect::contact).
-pub(super) fn hard(geom: &mut MjsGeom, bounce: Option<f32>) {
+pub(super) fn hard(geom: Geom<'_>, bounce: Option<f32>) -> Geom<'_> {
     let solref = bounce.map_or([HARD_S, 1.0], |e| {
         let (stiffness, damping) = contact(e);
         [-stiffness, -damping]
     });
-    geom.with_solref(solref)
-        .with_solimp([0.95, 0.99, 0.001, 0.5, 2.0]);
+    geom.solref(solref).solimp(HARD)
 }
 
-pub(super) fn grip(geom: &mut MjsGeom) {
-    // Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
-    // thing creeps out at 0.2 mm/s. The weight makes these values count, whatever it touches. Friction is a
-    // damper toward no slip that acts within the time constant of `hard`: two steps stop a slide, as a real
-    // pad does (with the default 20 ms a walking hand let a mug slide down 2.5 mm/s).
-    geom.with_condim(4)
-        .with_solimp([0.998, 0.998, 0.001, 0.5, 2.0])
-        .with_solmix(1e3);
+/// Its push, sliding friction both ways, and friction against twisting. With MuJoCo's defaults, a held
+/// thing creeps out at 0.2 mm/s. Friction is a damper toward no slip that acts within the time constant of `hard`:
+/// two steps stop a slide, as a real pad does (with the default 20 ms a walking hand let a mug slide down 2.5 mm/s).
+pub(super) fn grip(geom: Geom<'_>, alone: bool) -> Geom<'_> {
+    const GRIP: f64 = 0.998;
+    // MuJoCo takes the average of two geoms' values, and only then limits it to what makes sense. So this one, above 1,
+    // gives `GRIP` with whatever `hard` thing it touches. A pad has priority: its values count alone.
+    let with = |hard: f64| if alone { GRIP } else { 2.0 * GRIP - hard };
+    geom.condim(4)
+        .solimp([with(HARD[0]), with(HARD[1]), HARD[2], HARD[3], HARD[4]])
 }

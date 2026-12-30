@@ -51,7 +51,7 @@ pub(super) fn describe(
     tree_entities: &[Entity],
     static_entities: &[Entity],
     spares: usize,
-) -> (MjSpec, Vec<(Entity, BodyDef)>, Placed<GeomDef>) {
+) -> (Spec, Vec<(Entity, BodyDef)>, Placed<GeomDef>) {
     let (trees, statics) = gather(world, tree_entities, static_entities);
 
     let physics_hz = world.resource::<Physics>().physics_hz;
@@ -60,16 +60,16 @@ pub(super) fn describe(
         steps >= 1.0 && (steps - steps.round()).abs() < 1e-6,
         "Physics::physics_hz must be a multiple of {TIMESTEP_HZ}, such as 480 or 960, not {physics_hz}"
     );
-    let mut spec = MjSpec::new();
+    let mut spec = Spec::new();
     {
-        let opt = spec.option_mut();
+        let opt = spec.option();
         opt.timestep = 1.0 / physics_hz;
-        opt.integrator = MjtIntegrator::mjINT_IMPLICITFAST as i32;
-        opt.cone = MjtCone::mjCONE_ELLIPTIC as i32;
+        opt.integrator = sys::mjINT_IMPLICITFAST;
+        opt.cone = sys::mjCONE_ELLIPTIC;
         // Robots never sleep (see `keep_awake`), and alone they are a few percent faster without it.
         let rests = |(e, _): &(Entity, BodyDef)| world.get::<Circuit>(*e).is_none();
         if spares > 0 || trees.iter().any(rests) {
-            opt.enableflags |= MjtEnableBit::mjENBL_SLEEP as i32;
+            opt.enableflags |= sys::mjENBL_SLEEP;
             // MuJoCo's 1 mm/s put a ball let go on a 1.5 % slope to sleep before it reached that speed.
             opt.sleep_tolerance = 1e-4;
         }
@@ -89,7 +89,7 @@ pub(super) fn describe(
             opt.noslip_iterations = NOSLIP_ITERATIONS;
         }
     }
-    spec.compiler_mut().set_degree(false);
+    spec.compiler().degree(false);
     let mut meshes = HashSet::new();
     for (_, geom, _) in &statics {
         add_mesh(&mut spec, &mut meshes, geom);
@@ -108,7 +108,7 @@ pub(super) fn describe(
         let dusty = dusty.filter(|_| world.get::<Floor>(*entity).is_some());
         geom.material.friction = dusty.unwrap_or(geom.material.friction);
         add_geom(
-            spec.world_body_mut(),
+            &mut spec.world(),
             &format!("static/{}/{}", geom.name, entity.to_bits()),
             &geom,
             // Of two surfaces MuJoCo takes the higher friction, unless one has priority.
@@ -121,13 +121,7 @@ pub(super) fn describe(
             .get::<Circuit>(*entity)
             .map(|c| c.joint_extras())
             .unwrap_or_default();
-        add_body(
-            spec.world_body_mut(),
-            def,
-            &prefix(*entity),
-            &extras,
-            bounce,
-        );
+        add_body(&mut spec.world(), def, &prefix(*entity), &extras, bounce);
         touch_parents(&mut spec, def, &prefix(*entity));
         if def.joint == JointDef::Fixed {
             leave_room(&mut spec, def, def, &prefix(*entity));
@@ -139,7 +133,7 @@ pub(super) fn describe(
     }
     let waiting = waiting_place(&trees, &statics);
     for i in 0..spares {
-        add_spare(spec.world_body_mut(), &spare_name(i), waiting + apart(i));
+        add_spare(&mut spec.world(), &spare_name(i), waiting + apart(i));
     }
     (spec, trees, statics)
 }
@@ -150,14 +144,8 @@ pub fn export_mjcf(world: &mut World) -> Result<String, String> {
     let trees = in_spawn_order::<BodyTree>(world);
     let statics = in_spawn_order::<StaticGeom>(world);
     let (mut spec, ..) = describe(world, &trees, &statics, 0);
-    spec.compile().map_err(|e| e.to_string())?;
-    let mut size = 1 << 20;
-    loop {
-        match spec.save_xml_string(size) {
-            Err(MjEditError::XmlBufferTooSmall { required_size }) => size = required_size + 1,
-            other => return other.map_err(|e| e.to_string()),
-        }
-    }
+    spec.compile()?;
+    spec.to_xml()
 }
 
 /// [`Physics::penetrations`] of the [`BodyTree`]s and [`StaticGeom`]s in `world` as they were spawned, with
@@ -202,12 +190,12 @@ pub(super) fn compile(world: &mut World) {
         .compile()
         .unwrap_or_else(|e| panic!("the scene does not compile in MuJoCo: {e}"));
     for i in 0..spares {
-        if let Some(body) = model.name_to_id(MjtObjBase::mjOBJ_BODY, &spare_name(i)) {
+        if let Some(body) = model.name2id(sys::mjOBJ_BODY, &spare_name(i)) {
             retire(&mut model, body);
         }
     }
     let model = Arc::new(model);
-    let mut data = MjData::new(model.clone());
+    let mut data = Data::new(model.clone());
     for (entity, def) in &trees {
         let ids = ModelIds {
             model: &model,
@@ -228,7 +216,7 @@ pub(super) fn compile(world: &mut World) {
             &model,
             &mut data,
         );
-        unsafe { data.ffi_mut().time = old_data.ffi().time };
+        data.set_time(old_data.time());
     }
     data.forward();
     physics.model = Some(model.clone());
@@ -240,7 +228,7 @@ pub(super) fn compile(world: &mut World) {
     physics.dry_friction = model.dof_frictionloss().to_vec();
     physics.spares = spares;
     physics.waiting = waiting_place(&trees, &statics);
-    let spare = |i| model.name_to_id(MjtObjBase::mjOBJ_BODY, &spare_name(i));
+    let spare = |i| model.name2id(sys::mjOBJ_BODY, &spare_name(i));
     physics.free = (0..spares).rev().filter_map(spare).collect();
     physics.slots.clear();
 
@@ -287,12 +275,12 @@ pub(super) fn compile(world: &mut World) {
         geom_owner.extend(std::iter::repeat_n(*entity, geom_count(def) + horns));
     }
     geom_owner.extend(std::iter::repeat_n(Entity::PLACEHOLDER, spares));
-    assert_eq!(geom_owner.len(), model.ffi().ngeom as usize);
+    assert_eq!(geom_owner.len(), model.ngeom());
     if spares > 0 {
         let fitting = trees.iter().filter(|(tree, _)| fits(world, *tree));
         let slots = fitting.filter_map(|(tree, def)| {
             let name = format!("{}{}", prefix(*tree), def.name);
-            Some((*tree, model.name_to_id(MjtObjBase::mjOBJ_BODY, &name)?))
+            Some((*tree, model.name2id(sys::mjOBJ_BODY, &name)?))
         });
         let slots = slots.collect();
         world.resource_mut::<Physics>().slots = slots;
@@ -388,7 +376,7 @@ pub(super) fn all_names(def: &BodyDef) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_bodies(
     world: &mut World,
-    model: &MjModel,
+    model: &Model,
     tree: Entity,
     def: &BodyDef,
     prefix: &str,
@@ -397,7 +385,7 @@ pub(super) fn register_bodies(
     bodies: &mut Vec<(Entity, usize)>,
 ) {
     let id = model
-        .name_to_id(MjtObjBase::mjOBJ_BODY, &format!("{prefix}{}", def.name))
+        .name2id(sys::mjOBJ_BODY, &format!("{prefix}{}", def.name))
         .expect("compiled body");
     let entity = match map.0.get(&def.name) {
         Some(&e) => e,
@@ -453,22 +441,22 @@ pub(super) fn bend_joints(ids: &ModelIds, def: &BodyDef, data: &mut Data) {
     }
 }
 
-pub(super) fn copy_joint_state(old_model: &MjModel, old: &Data, model: &MjModel, data: &mut Data) {
-    let njnt = model.ffi().njnt as usize;
+pub(super) fn copy_joint_state(old_model: &Model, old: &Data, model: &Model, data: &mut Data) {
+    let njnt = model.njnt();
     for j in 0..njnt {
-        let Some(name) = model.id_to_name(MjtObjBase::mjOBJ_JOINT, j) else {
+        let Some(name) = model.id2name(sys::mjOBJ_JOINT, j) else {
             continue;
         };
         // A spare starts where it waits, whatever sat in it.
         if name.starts_with("spare/") {
             continue;
         }
-        let Some(old_j) = old_model.name_to_id(MjtObjBase::mjOBJ_JOINT, name) else {
+        let Some(old_j) = old_model.name2id(sys::mjOBJ_JOINT, name) else {
             continue;
         };
         let (nq, nv) = match model.jnt_type()[j] {
-            MjtJoint::mjJNT_FREE => (7, 6),
-            MjtJoint::mjJNT_BALL => (4, 3),
+            sys::mjJNT_FREE => (7, 6),
+            sys::mjJNT_BALL => (4, 3),
             _ => (1, 1),
         };
         let (q, oq) = (

@@ -2,7 +2,7 @@
 //! In MuJoCo's frame (Z-up), as the cloth is simulated.
 
 use bevy::math::{Mat3, Vec3, Vec4};
-use mujoco_rs::prelude::*;
+use mujoco::{Model, sys};
 
 use crate::sim::Data;
 
@@ -56,8 +56,8 @@ impl Placed {
     }
 }
 
-pub(crate) fn colliders(model: &MjModel) -> Vec<Collider> {
-    let ngeom = model.ffi().ngeom as usize;
+pub(crate) fn colliders(model: &Model) -> Vec<Collider> {
+    let ngeom = model.ngeom();
     let mut out = Vec::new();
     for g in 0..ngeom {
         if model.geom_contype()[g] == 0 && model.geom_conaffinity()[g] == 0 {
@@ -65,20 +65,18 @@ pub(crate) fn colliders(model: &MjModel) -> Vec<Collider> {
         }
         let size = model.geom_size()[g].map(|s| s as f32);
         let form = match model.geom_type()[g] {
-            MjtGeomBase::mjGEOM_PLANE => Form::Plane,
-            MjtGeomBase::mjGEOM_SPHERE => Form::Sphere(size[0]),
-            MjtGeomBase::mjGEOM_CAPSULE => Form::Capsule {
+            sys::mjGEOM_PLANE => Form::Plane,
+            sys::mjGEOM_SPHERE => Form::Sphere(size[0]),
+            sys::mjGEOM_CAPSULE => Form::Capsule {
                 radius: size[0],
                 half: size[1],
             },
-            MjtGeomBase::mjGEOM_CYLINDER => Form::Cylinder {
+            sys::mjGEOM_CYLINDER => Form::Cylinder {
                 radius: size[0],
                 half: size[1],
             },
-            MjtGeomBase::mjGEOM_BOX | MjtGeomBase::mjGEOM_ELLIPSOID => {
-                Form::Box(Vec3::from_array(size))
-            }
-            MjtGeomBase::mjGEOM_MESH => hull(model, model.geom_dataid()[g] as usize),
+            sys::mjGEOM_BOX | sys::mjGEOM_ELLIPSOID => Form::Box(Vec3::from_array(size)),
+            sys::mjGEOM_MESH => hull(model, model.geom_dataid()[g] as usize),
             _ => continue,
         };
         let body = model.geom_bodyid()[g] as usize;
@@ -97,7 +95,7 @@ pub(crate) fn colliders(model: &MjModel) -> Vec<Collider> {
 }
 
 /// The faces of the convex hull that MuJoCo computed for collisions, merged where they lie in one plane.
-fn hull(model: &MjModel, mesh: usize) -> Form {
+fn hull(model: &Model, mesh: usize) -> Form {
     let first = model.mesh_vertadr()[mesh] as usize;
     let count = model.mesh_vertnum()[mesh] as usize;
     let verts: Vec<Vec3> = model.mesh_vert()[first..first + count]
@@ -304,10 +302,10 @@ pub(crate) fn place(
         let m = xmat[c.geom].map(|x| x as f32);
         // MuJoCo's matrices are row-major.
         let rot = Mat3::from_cols_array(&m).transpose();
-        let awake = !c.fixed && data.body_awake()[c.body] != MjtSleepState::mjS_ASLEEP;
+        let awake = !c.fixed && data.body_awake()[c.body] != sys::mjS_ASLEEP;
         let (mut velocity, mut spin) = (Vec3::ZERO, Vec3::ZERO);
         if awake {
-            let v = data.object_velocity(MjtObjBase::mjOBJ_BODY, c.body, false);
+            let v = data.body_velocity(c.body, false);
             spin = Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32);
             let com = Vec3::from_array(data.xipos()[c.body].map(|x| x as f32));
             velocity = Vec3::new(v[3] as f32, v[4] as f32, v[5] as f32) + spin.cross(pos - com);

@@ -96,7 +96,7 @@ fn a_box_takes_a_spare_and_gives_it_back() {
     );
     // The world was never compiled again: it still has the floor's world body and the four spares.
     let physics = app.world().resource::<Physics>();
-    assert_eq!(physics.model().unwrap().ffi().nbody, 5);
+    assert_eq!(physics.model().unwrap().raw().nbody, 5);
 }
 
 /// A box that takes a spare moves as one that the world was compiled with.
@@ -176,7 +176,7 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
         .resource::<Physics>()
         .model()
         .unwrap()
-        .ffi()
+        .raw()
         .nbody;
 
     // One of those compiled as an ordinary body leaves without compiling again, and another takes its place.
@@ -189,7 +189,7 @@ fn more_than_the_spares_compiles_again_and_keeps_everything_where_it_is() {
     assert_eq!(spares(&app), 2);
     assert!((pose(&app, late).translation.y - 0.1).abs() < 0.002);
     let physics = app.world().resource::<Physics>();
-    assert_eq!(physics.model().unwrap().ffi().nbody, bodies, "not compiled");
+    assert_eq!(physics.model().unwrap().raw().nbody, bodies, "not compiled");
 }
 
 /// MuJoCo keeps a full inertia for a shape that is not in the middle of its body. A spare has room for it.
@@ -233,7 +233,7 @@ fn a_body_compiled_for_a_diagonal_inertia_is_not_given_to_a_lopsided_one() {
             .resource::<Physics>()
             .model()
             .unwrap()
-            .ffi()
+            .raw()
             .nbody
     };
     let bodies = compiled(&app);

@@ -553,7 +553,7 @@ impl Health {
         let model = ids.model;
         let mut links: Vec<Link> = Vec::new();
         let mut defs: Vec<&BodyDef> = Vec::new();
-        let mut owner = vec![None; model.ffi().nbody as usize];
+        let mut owner = vec![None; model.nbody()];
         visit(root, None, &driven, &mut |def, parent, rolls| {
             let Some(body) = ids.body(&def.name) else {
                 return parent.unwrap_or(0);
@@ -766,8 +766,8 @@ impl Health {
             fatigue_exponent: 8.0,
             ..default()
         };
-        // SAFETY: the rows of the last step. There are none when MuJoCo's memory was full.
-        let (efc_force, tendon_efc) = unsafe { (data.efc_force(), data.tendon_efcadr()) };
+        // Rows of the last step. There are none when MuJoCo's memory was full.
+        let (efc_force, tendon_efc) = (data.efc_force(), data.tendon_efcadr());
         for gear in &mut self.gears {
             let torque = match &gear.clutch {
                 // The gears take what the clutch passes on; what it slips warms the motor and wears the clutch.
@@ -816,8 +816,7 @@ impl Health {
         for roller in self.links.iter_mut().flat_map(|l| &mut l.rollers) {
             roller.pressed_n = 0.0;
         }
-        // SAFETY: rows of a contact are within the constraints of the same step.
-        let speeds = unsafe { data.efc_vel() };
+        let speeds = data.efc_vel();
         for (i, contact) in data.contact().iter().enumerate() {
             let touched = contact.geom.map(|g| bodies[g as usize] as usize);
             let links = touched.map(|b| self.owner[b]);
@@ -900,10 +899,9 @@ impl Health {
     }
 
     fn feel_shocks(&mut self, data: &Data, dt: f32) {
-        use mujoco_rs::prelude::MjtObjBase;
         let keep = (-dt / SHOCK_S).exp();
         for link in self.links.iter_mut().filter(|l| !l.carries.is_empty()) {
-            let v = data.object_velocity(MjtObjBase::mjOBJ_BODY, link.body, false);
+            let v = data.body_velocity(link.body, false);
             let speed = Vec3::new(v[3] as f32, v[4] as f32, v[5] as f32);
             let usual = link.usual_speed.unwrap_or(speed);
             let change = (speed - usual).length();

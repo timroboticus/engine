@@ -7,8 +7,6 @@
 //! free body with one box, ball or cylinder, takes a spare over: the tree is compiled alone, which takes
 //! microseconds, and what MuJoCo worked out for it is copied onto the spare.
 
-use mujoco_rs::mujoco_c::{mjNFLUID, mjNIMP, mjNREF};
-
 use super::*;
 
 /// How many spare bodies every compiled world has. With 0, the default, a world is the same as without them,
@@ -51,36 +49,34 @@ pub(super) fn apart(i: usize) -> Vec3 {
 /// back later stays where it waits and falls asleep too. Its shape is fully transparent, which MuJoCo's rays skip.
 /// Its center of mass is put off its origin, so that MuJoCo lays out a full inertia for it and not only the
 /// diagonal: that layout can't be changed later, and the full one holds any body.
-pub(super) fn add_spare(parent: &mut MjsBody, name: &str, at: Vec3) {
-    let body = parent
+pub(super) fn add_spare(parent: &mut Body, name: &str, at: Vec3) {
+    let mut body = parent
         .add_body()
-        .with_name(name)
-        .with_pos(vec_to_mj(at))
-        .with_gravcomp(1.0)
-        .with_mass(0.001)
-        .with_ipos([0.001, 0.0, 0.0])
-        .with_fullinertia([1e-8, 1e-8, 1e-8, 0.0, 0.0, 0.0])
-        .with_explicitinertial(true);
-    body.set_sleep(MjtSleepPolicy::mjSLEEP_INIT);
-    body.add_joint()
-        .with_name(name)
-        .with_type(MjtJoint::mjJNT_FREE);
+        .name(name)
+        .pos(vec_to_mj(at))
+        .gravcomp(1.0)
+        .mass(0.001)
+        .ipos([0.001, 0.0, 0.0])
+        .fullinertia([1e-8, 1e-8, 1e-8, 0.0, 0.0, 0.0])
+        .explicitinertial(true)
+        .sleep(sys::mjSLEEP_INIT);
+    body.add_joint().name(name).kind(sys::mjJNT_FREE);
     body.add_geom()
-        .with_name(&format!("{name}/geom"))
-        .with_type(MjtGeomBase::mjGEOM_BOX)
-        .with_size([0.005; 3])
-        .with_rgba([0.5, 0.5, 0.5, 0.0]);
+        .name(&format!("{name}/geom"))
+        .kind(sys::mjGEOM_BOX)
+        .size([0.005; 3])
+        .rgba([0.5, 0.5, 0.5, 0.0]);
 }
 
-fn alone(build: impl FnOnce(&mut MjsBody)) -> MjModel {
-    let mut spec = MjSpec::new();
-    spec.compiler_mut().set_degree(false);
-    build(spec.world_body_mut());
+fn alone(build: impl FnOnce(&mut Body)) -> Model {
+    let mut spec = Spec::new();
+    spec.compiler().degree(false);
+    build(&mut spec.world());
     spec.compile()
         .unwrap_or_else(|e| panic!("a body does not compile in MuJoCo: {e}"))
 }
 
-pub(super) fn blank() -> MjModel {
+pub(super) fn blank() -> Model {
     alone(|world| add_spare(world, "spare", Vec3::ZERO))
 }
 
@@ -109,46 +105,45 @@ pub(super) const WAKES: f64 = 1e-12;
 /// Whether MuJoCo keeps only the diagonal of the body's inertia: for a shape in the middle of its body and
 /// along its axes. The layout of the inertia matrix is compiled for that and can't be changed later, so a body
 /// with a full inertia can't sit where a simple one was compiled. A spare is compiled with the full one.
-pub(super) fn simple(model: &MjModel, body: usize) -> bool {
+pub(super) fn simple(model: &Model, body: usize) -> bool {
     model.body_simple()[body] == 1
 }
 
 /// Lets a body that waits touch nothing.
-pub(super) fn retire(model: &mut MjModel, body: usize) {
+pub(super) fn retire(model: &mut Model, body: usize) {
     let geom = model.body_geomadr()[body] as usize;
-    // SAFETY: `body` and its geom are in the model, and nobody else has this copy yet.
+    // SAFETY: a body and a geom that touch nothing are valid.
     unsafe {
-        let model = model.ffi_mut();
-        for field in [
-            model.body_contype.add(body),
-            model.body_conaffinity.add(body),
-        ] {
-            *field = 0;
-        }
-        for field in [
-            model.geom_contype.add(geom),
-            model.geom_conaffinity.add(geom),
-        ] {
-            *field = 0;
-        }
+        model.body_contype_mut()[body] = 0;
+        model.body_conaffinity_mut()[body] = 0;
+        model.geom_contype_mut()[geom] = 0;
+        model.geom_conaffinity_mut()[geom] = 0;
     }
 }
 
-/// How many entries in a row belong to the body: its 6 degrees of freedom, its 7 coordinates, or one.
-fn runs(field: &str) -> usize {
-    match field {
-        f if f.starts_with("dof_") => 6,
-        f if f.starts_with("qpos") => 7,
-        _ => 1,
-    }
+/// What MuJoCo works out for a body, per kind of row, with the numbers in a row. A test compares it with MuJoCo's own
+/// list, so that nothing which a new version adds is missed.
+macro_rules! copied {
+    ($do:ident) => {
+        $do!(nbody, body_sameframe: 1, body_pos: 3, body_quat: 4, body_ipos: 3, body_iquat: 4, body_mass: 1,
+            body_subtreemass: 1, body_inertia: 3, body_invweight0: 2, body_gravcomp: 1, body_margin: 1,
+            body_contype: 1, body_conaffinity: 1);
+        $do!(ngeom, geom_type: 1, geom_contype: 1, geom_conaffinity: 1, geom_condim: 1, geom_group: 1,
+            geom_priority: 1, geom_sameframe: 1, geom_solref: sys::mjNREF, geom_solimp: sys::mjNIMP, geom_size: 3,
+            geom_aabb: 6, geom_rbound: 1, geom_pos: 3, geom_quat: 4, geom_friction: 3, geom_margin: 1, geom_gap: 1,
+            geom_fluid: sys::mjNFLUID, geom_rgba: 4);
+        $do!(nbvhstatic, bvh_aabb: 6);
+        $do!(nv, dof_frictionloss: 1, dof_armature: 1, dof_damping: 1, dof_invweight0: 1, dof_M0: 1, dof_length: 1);
+        $do!(nq, qpos0: 1, qpos_spring: 1);
+    };
 }
 
 /// Makes body `body` of `model` what the only body of `from` is, and puts it where that one starts, or at `at`.
 fn fill(
-    model: &mut MjModel,
+    model: &mut Model,
     data: &mut Data,
     body: usize,
-    from: &MjModel,
+    from: &Model,
     at: Option<Vec3>,
     wake: bool,
 ) {
@@ -166,34 +161,31 @@ fn fill(
         (1, 1)
     );
     assert_eq!((from.body_bvhnum()[1], from.body_geomnum()[1]), (1, 1));
+    // Where the body's rows of a kind start in both, and how many it has.
+    let rows = |kind: &str| match kind {
+        "nbody" => (body, 1, 1),
+        "ngeom" => (geom, from_geom, 1),
+        "nbvhstatic" => (bvh, from_bvh, 1),
+        "nv" => (dof, 0, 6),
+        "nq" => (qpos, 0, 7),
+        _ => unreachable!("no other kind is copied"),
+    };
     // SAFETY: `body`, its geom, joint and degrees of freedom are in `model`, and body 1 with its own in `from`.
     // Both are one free body with one geom, so every field copied has the same length and meaning in both, and
     // none of them is an index into the model. Nobody else has this copy of `model` yet.
     unsafe {
-        let (to, from) = (model.ffi_mut(), from.ffi());
+        let (to, from) = (model.raw_mut(), from.raw());
         macro_rules! copy {
-            ($to_index:expr, $from_index:expr, $($field:ident: $n:expr),*) => {$(
-                let (n, run) = ($n as usize, runs(stringify!($field)));
-                std::ptr::copy_nonoverlapping(from.$field.add($from_index * n), to.$field.add($to_index * n), n * run);
+            ($rows:ident, $($field:ident: $n:expr),*) => {$(
+                let (at, from_at, run) = rows(stringify!($rows));
+                let n = $n as usize;
+                std::ptr::copy_nonoverlapping(from.$field.add(from_at * n), to.$field.add(at * n), n * run);
             )*};
         }
-        copy!(body, 1,
-            body_sameframe: 1, body_pos: 3, body_quat: 4, body_ipos: 3, body_iquat: 4, body_mass: 1,
-            body_subtreemass: 1, body_inertia: 3, body_invweight0: 2, body_gravcomp: 1, body_margin: 1,
-            body_contype: 1, body_conaffinity: 1);
-        copy!(geom, from_geom,
-            geom_type: 1, geom_contype: 1, geom_conaffinity: 1, geom_condim: 1, geom_group: 1, geom_priority: 1,
-            geom_sameframe: 1, geom_solmix: 1, geom_solref: mjNREF, geom_solimp: mjNIMP, geom_size: 3, geom_aabb: 6,
-            geom_rbound: 1, geom_pos: 3, geom_quat: 4, geom_friction: 3, geom_margin: 1, geom_gap: 1,
-            geom_fluid: mjNFLUID, geom_rgba: 4);
-        copy!(bvh, from_bvh, bvh_aabb: 6);
-        // Per degree of freedom and per coordinate: the body's run of them.
-        copy!(dof, 0, dof_frictionloss: 1, dof_armature: 1, dof_damping: 1, dof_invweight0: 1, dof_M0: 1,
-            dof_length: 1);
-        copy!(qpos, 0, qpos0: 1, qpos_spring: 1);
+        copied!(copy);
         if let Some(at) = at {
             retire(model, body);
-            let to = model.ffi_mut();
+            let to = model.raw_mut();
             let at = vec_to_mj(at);
             for field in [
                 to.body_pos.add(3 * body),
@@ -251,7 +243,7 @@ pub(super) fn adopt(
         return false;
     }
     let bounce = world.resource::<Imperfections>().bounce;
-    let new: Vec<(Entity, BodyDef, MjModel)> = new
+    let new: Vec<(Entity, BodyDef, Model)> = new
         .into_iter()
         .map(|tree| {
             let def = world.get::<BodyTree>(tree).expect("it fits").0.clone();
@@ -265,7 +257,7 @@ pub(super) fn adopt(
     let (Some(old), Some(data)) = (&physics.model, &mut physics.data) else {
         return false;
     };
-    let mut model = MjModel::clone(old);
+    let mut model = Model::clone(old);
     // The lowest body that fits, so that the same spawns and despawns give the same world. A tree with a
     // diagonal inertia takes a body compiled for one if there is one, and leaves the others to those that need them.
     let leaving = gone.iter().map(|tree| physics.slots[tree]);
@@ -303,9 +295,7 @@ pub(super) fn adopt(
         physics.bodies.push((*tree, body));
     }
     let model = Arc::new(model);
-    // SAFETY: no size and no address changed. mujoco-rs also compares the kinds and contact dimensions of geoms,
-    // which differ now, but no memory of the data depends on them.
-    unsafe { data.swap_model_unchecked(model.clone()) };
+    data.swap_model(model.clone());
     physics.model = Some(model);
     physics.index();
     physics.compiled = current.to_vec();
@@ -328,19 +318,17 @@ pub(super) fn adopt(
 /// Where trees that sat in a body of the old model were, for the same trees compiled anew: their joints had
 /// another name there.
 pub(super) fn carry(
-    old_model: &MjModel,
+    old_model: &Model,
     old: &Data,
     slots: &BTreeMap<Entity, usize>,
     trees: &[(Entity, BodyDef)],
-    model: &MjModel,
+    model: &Model,
     data: &mut Data,
 ) {
     for (tree, def) in trees {
         let name = format!("{}{}", prefix(*tree), def.name);
-        let (Some(&body), Some(joint)) = (
-            slots.get(tree),
-            model.name_to_id(MjtObjBase::mjOBJ_JOINT, &name),
-        ) else {
+        let (Some(&body), Some(joint)) = (slots.get(tree), model.name2id(sys::mjOBJ_JOINT, &name))
+        else {
             continue;
         };
         let old_joint = old_model.body_jntadr()[body] as usize;
@@ -359,6 +347,8 @@ pub(super) fn carry(
 
 #[cfg(test)]
 mod tests {
+    use mujoco::MODEL_ARRAYS;
+
     use super::*;
 
     #[test]
@@ -373,5 +363,35 @@ mod tests {
         let mut physics = app.world_mut().resource_mut::<Physics>();
         assert_eq!(physics.spares(), 1);
         assert!(physics.below(Vec3::NEG_Y, 100.0).is_none());
+    }
+
+    /// The same for every free body with one simple geom and a full inertia, or where it is in the model, or not used
+    /// by the engine.
+    const LEFT: &str = "
+        body_parentid body_rootid body_weldid body_mocapid body_jntnum body_jntadr body_dofnum body_dofadr body_treeid
+        body_geomnum body_geomadr body_simple body_user body_plugin body_bvhadr body_bvhnum name_bodyadr B_rownnz B_rowadr
+        geom_bodyid geom_dataid geom_matid geom_plugin geom_castshadow geom_surfacevel geom_adhesion geom_user name_geomadr
+        dof_bodyid dof_jntid dof_parentid dof_treeid dof_Madr dof_simplenum dof_solref dof_solimp dof_dampingpoly
+        M_rownnz M_rowadr D_rownnz D_rowadr D_diag";
+
+    #[test]
+    fn what_a_spare_takes_over_is_all_that_mujoco_has() {
+        let mut copied = Vec::new();
+        macro_rules! list {
+            ($rows:ident, $($field:ident: $n:expr),*) => {
+                $(copied.push((stringify!($field), stringify!($rows), $n as usize));)*
+            };
+        }
+        copied!(list);
+        for field in &copied {
+            assert!(MODEL_ARRAYS.contains(field), "MuJoCo has no {field:?}");
+        }
+        let left: Vec<&str> = LEFT.split_whitespace().collect();
+        for (name, rows, _) in MODEL_ARRAYS {
+            if ["nbody", "ngeom", "nbvhstatic", "nv", "nq"].contains(rows) {
+                let known = left.contains(name) || copied.iter().any(|(field, ..)| field == name);
+                assert!(known, "new in MuJoCo: does a spare body need `{name}`?");
+            }
+        }
     }
 }

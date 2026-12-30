@@ -3,7 +3,6 @@
 use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
-use mujoco_rs::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
@@ -124,7 +123,7 @@ impl Sail {
     }
 
     pub fn push(&self, data: &mut Data, wind: Vec3) {
-        let v = data.object_velocity(MjtObjBase::mjOBJ_BODY, self.body, false);
+        let v = data.body_velocity(self.body, false);
         let rotation = quat_from_mj(&data.xquat()[self.body]);
         let air = rotation.inverse() * (wind - vec_from_mj(&[v[3], v[4], v[5]]));
         let force = 0.5 * AIR_KG_M3 * air.length() * self.drag_area * air;

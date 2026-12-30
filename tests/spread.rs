@@ -163,7 +163,7 @@ fn compiled_mass(spread: Option<f32>) -> f64 {
     app.update();
     let physics = app.world().resource::<Physics>();
     let model = physics.model().unwrap();
-    let trunk = (0..model.ffi().nbody as usize)
+    let trunk = (0..model.nbody())
         .find(|&b| model.body_mass()[b] > 0.5)
         .unwrap();
     model.body_mass()[trunk]
