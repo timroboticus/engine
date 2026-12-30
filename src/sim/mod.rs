@@ -135,6 +135,8 @@ pub struct Physics {
     model: Option<Arc<Model>>,
     pub(crate) data: Option<Data>,
     compiled: Vec<Entity>,
+    /// What MuJoCo did not compile, and why: tried once, not at every update.
+    refused: Option<(Vec<Entity>, String)>,
     /// Body entities and their MuJoCo body ids.
     bodies: Vec<(Entity, usize)>,
     /// The same, to look one up by the other: with thousands of bodies, searching the list took most of a step.
@@ -176,6 +178,7 @@ impl Default for Physics {
             model: None,
             data: None,
             compiled: Vec::new(),
+            refused: None,
             bodies: Vec::new(),
             ids: HashMap::new(),
             entities: Vec::new(),
@@ -230,6 +233,12 @@ impl Physics {
     #[cfg(test)]
     pub(crate) fn data_mut(&mut self) -> Option<&mut Data> {
         self.data.as_mut()
+    }
+
+    /// Why MuJoCo refused the trees and geoms that are in the world now, if it did. The world then goes on
+    /// as it was compiled last, without what was added since; despawn what is at fault and it compiles again.
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_ref().map(|(_, why)| why.as_str())
     }
 
     /// The compiled model, e.g. to save it as MJCF for inspection.
