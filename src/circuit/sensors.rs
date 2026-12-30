@@ -479,8 +479,27 @@ fn cast_together(
     let directions: Vec<_> = directions.collect();
     let furthest = rays.iter().map(|ray| ray.length()).fold(0.0, f32::max) * reach_m;
     let furthest = f64::from(furthest);
+    // Before 4.0, MuJoCo leaves out a body by a sphere whose centre it doesn't turn with the body (its issue 3731). So
+    // the body is where that sum gives the right centre, for as long as this takes.
+    let model = data.model();
+    let turned: Vec<[f64; 3]> = (0..data.xipos().len())
+        .map(|body| {
+            let at = data.xipos()[body];
+            let Ok(bvh) = usize::try_from(model.body_bvhadr()[body]) else {
+                return at;
+            };
+            let (center, turn) = (model.bvh_aabb()[bvh], data.ximat()[body]);
+            std::array::from_fn(|i| {
+                let across: f64 = (0..3).map(|j| turn[3 * i + j] * center[j]).sum();
+                at[i] + across - center[i]
+            })
+        })
+        .collect();
+    let real = data.xipos().to_vec();
+    data.xipos_mut().copy_from_slice(&turned);
     let (geoms, distances) =
         data.multi_ray(&from, &directions, None, true, Some(mount), furthest, None);
+    data.xipos_mut().copy_from_slice(&real);
     let hits = geoms.iter().zip(distances).zip(rays);
     hits.map(|((geom, along), ray)| {
         let along = along as f32;
@@ -570,6 +589,9 @@ mod tests {
             if i % 5 == 0 {
                 let mut body = BodyDef::new(format!("body {i}"), JointDef::Free);
                 body.geoms.push(geom);
+                // A small heavy end: the middle of the body isn't its centre of mass.
+                let end = GeomDef::new("end", Shape::Sphere(0.02), 1e6, MaterialSpec::default());
+                body.geoms.push(end.at(Transform::from_xyz(0.6, 0.0, 0.0)));
                 app.world_mut().spawn(BodyTree(body.at(at)));
             } else {
                 app.world_mut().spawn((StaticGeom(geom), at));
