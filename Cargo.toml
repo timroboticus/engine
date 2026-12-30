@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -19,7 +19,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "x11",
 ] }
 # Statically linked MuJoCo, downloaded by its build script: no runtime setup.
-mujoco = { git = "https://github.com/timroboticus/mujoco-sys", tag = "v0.1.0" }
+mujoco = { git = "https://github.com/timroboticus/mujoco-sys", tag = "v0.2.0" }
 rand = "0.9"
 rand_chacha = "0.9"
 rand_distr = "0.5"
