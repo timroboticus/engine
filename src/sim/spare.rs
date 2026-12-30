@@ -68,16 +68,15 @@ pub(super) fn add_spare(parent: &mut Body, name: &str, at: Vec3) {
         .rgba([0.5, 0.5, 0.5, 0.0]);
 }
 
-fn alone(build: impl FnOnce(&mut Body)) -> Model {
+fn alone(build: impl FnOnce(&mut Body)) -> Result<Model, String> {
     let mut spec = Spec::new();
     spec.compiler().degree(false);
     build(&mut spec.world());
     spec.compile()
-        .unwrap_or_else(|e| panic!("a body does not compile in MuJoCo: {e}"))
 }
 
 pub(super) fn blank() -> Model {
-    alone(|world| add_spare(world, "spare", Vec3::ZERO))
+    alone(|world| add_spare(world, "spare", Vec3::ZERO)).expect("a spare body is ours")
 }
 
 /// Whether a tree can sit in a spare body: one free body with one simple shape, and nothing that changes how
@@ -243,14 +242,18 @@ pub(super) fn adopt(
         return false;
     }
     let bounce = world.resource::<Imperfections>().bounce;
-    let new: Vec<(Entity, BodyDef, Model)> = new
+    // A body that MuJoCo refuses takes no spare: the whole scene is compiled, which reports it.
+    let new: Result<Vec<(Entity, BodyDef, Model)>, String> = new
         .into_iter()
         .map(|tree| {
             let def = world.get::<BodyTree>(tree).expect("it fits").0.clone();
-            let model = alone(|world| add_body(world, &def, "", &JointExtras::new(), bounce));
-            (tree, def, model)
+            let model = alone(|world| add_body(world, &def, "", &JointExtras::new(), bounce))?;
+            Ok((tree, def, model))
         })
         .collect();
+    let Ok(new) = new else {
+        return false;
+    };
 
     let mut physics = world.resource_mut::<Physics>();
     let physics = &mut *physics;

@@ -68,6 +68,10 @@ Everything other modules and users may rely on. If it's not listed here, it's in
   torque on any body during the next physics step (1/60 s). They add up and wake what sleeps. Call them in
   `FixedUpdate`, `.before(PhysicsStep)`, in every step to keep pushing: from `Update` the push would depend on the
   frame rate.
+- `Physics::refused() -> Option<&str>`: why MuJoCo did not compile the trees and geoms that are in the world now (a
+  body without mass, for example). Nothing panics: the world goes on as it was compiled last, without what was added
+  since, and compiles again once what is at fault is despawned. To ask before spawning into a running world, build
+  the scene in a `World` of its own and call `export_mjcf`, which returns the same error.
 - `export_mjcf(&mut World) -> Result<String, String>`: everything in the world in MuJoCo's XML format, for other
   simulators. Names start with the entity's number and `/`.
 

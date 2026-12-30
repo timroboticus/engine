@@ -96,6 +96,39 @@ fn box_falls_and_rests_on_floor() {
 }
 
 #[test]
+fn a_body_that_mujoco_refuses_leaves_the_world_as_it_was() {
+    let mut app = headless_app(0);
+    app.add_plugins(ArenaPlugin::default());
+    let spawn = |app: &mut App, name: &str, kg: f32| {
+        let at = Transform::from_translation(Vec3::new(0.0, 1.0, 0.0));
+        let mut body = BodyDef::new(name, JointDef::Free).at(at);
+        let shape = Shape::Box(Vec3::splat(0.1));
+        body.geoms.push(GeomDef::new(name, shape, kg, concrete()));
+        app.world_mut().spawn(BodyTree(body)).id()
+    };
+    let good = spawn(&mut app, "good", 1.0);
+    app.finish();
+    app.cleanup();
+    app.update();
+    assert!(app.world().resource::<Physics>().refused().is_none());
+
+    // Nothing can move a body without mass.
+    let bad = spawn(&mut app, "bad", 0.0);
+    let before = app.world().get::<Transform>(good).unwrap().translation.y;
+    app.update();
+    app.update();
+    let physics = app.world().resource::<Physics>();
+    assert!(physics.refused().is_some_and(|why| why.contains("mass")));
+    assert!(physics.body_velocity(bad).is_none());
+    let after = app.world().get::<Transform>(good).unwrap().translation.y;
+    assert!(after < before, "the rest goes on falling: {before} {after}");
+
+    app.world_mut().despawn(bad);
+    app.update();
+    assert!(app.world().resource::<Physics>().refused().is_none());
+}
+
+#[test]
 fn a_sleeping_box_wakes_when_something_hits_it() {
     let mut app = headless_app(0);
     app.add_plugins(ArenaPlugin::default());

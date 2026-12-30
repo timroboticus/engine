@@ -166,7 +166,12 @@ pub(super) fn compile(world: &mut World) {
     let static_entities = in_spawn_order::<StaticGeom>(world);
     let lamp_entities = in_spawn_order::<Lamp>(world);
     let current = [tree_entities.as_slice(), &static_entities, &lamp_entities].concat();
-    if current == world.resource::<Physics>().compiled {
+    let physics = world.resource::<Physics>();
+    let refused = physics.refused.as_ref().is_some_and(|r| r.0 == current);
+    if current == physics.compiled || refused {
+        if !refused && physics.refused.is_some() {
+            world.resource_mut::<Physics>().refused = None;
+        }
         refresh_sky(world);
         return;
     }
@@ -186,9 +191,15 @@ pub(super) fn compile(world: &mut World) {
         circuit.set_imperfections(imperfections);
     }
     let (mut spec, trees, statics) = describe(world, &tree_entities, &static_entities, spares);
-    let mut model = spec
-        .compile()
-        .unwrap_or_else(|e| panic!("the scene does not compile in MuJoCo: {e}"));
+    let mut model = match spec.compile() {
+        Ok(model) => model,
+        Err(why) => {
+            error!("the scene does not compile in MuJoCo: {why}");
+            world.resource_mut::<Physics>().refused = Some((current, why.to_string()));
+            refresh_sky(world);
+            return;
+        }
+    };
     for i in 0..spares {
         if let Some(body) = model.name2id(sys::mjOBJ_BODY, &spare_name(i)) {
             retire(&mut model, body);
@@ -222,6 +233,7 @@ pub(super) fn compile(world: &mut World) {
     physics.model = Some(model.clone());
     physics.data = Some(data);
     physics.compiled = current;
+    physics.refused = None;
     physics.sails = None;
     physics.blown = false;
     physics.shoved.clear();
