@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "bevy",
  "bytemuck",
@@ -3347,16 +3347,16 @@ dependencies = [
 
 [[package]]
 name = "mujoco"
-version = "0.2.0"
-source = "git+https://github.com/timroboticus/mujoco-sys?tag=v0.2.0#d5373ae6eb7724123b914a1e4cd75f14d4faffe1"
+version = "0.3.0"
+source = "git+https://github.com/timroboticus/mujoco-sys?tag=v0.3.0#a1ada3b5146933a9dce3c0f53e333b4ce3235baf"
 dependencies = [
  "mujoco-sys",
 ]
 
 [[package]]
 name = "mujoco-sys"
-version = "0.2.0"
-source = "git+https://github.com/timroboticus/mujoco-sys?tag=v0.2.0#d5373ae6eb7724123b914a1e4cd75f14d4faffe1"
+version = "0.3.0"
+source = "git+https://github.com/timroboticus/mujoco-sys?tag=v0.3.0#a1ada3b5146933a9dce3c0f53e333b4ce3235baf"
 dependencies = [
  "sha2",
 ]
