@@ -299,6 +299,18 @@ fn wrong_bus_wiring_is_reported() {
     );
 }
 
+fn plastic() -> MaterialSpec {
+    MaterialSpec {
+        id: "abs".into(),
+        density_kg_m3: 1000.0,
+        friction: 0.4,
+        restitution: 0.0,
+        roughness: None,
+        source: String::new(),
+        ..default()
+    }
+}
+
 #[test]
 fn a_servo_holds_a_load_until_it_is_too_heavy() {
     let servo = r#"(id: "servo", name: "servo", manufacturer: "test", datasheet: "-", mass_kg: 0.02,
@@ -334,59 +346,68 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
     let net = net.unwrap_or_else(|| panic!("{report}"));
     let servo = net.part("servo").unwrap().0;
 
-    let hold_clutched = |mass_kg: f32, target: f32, by_speed: bool, clutch: Option<Clutch>| {
-        let up = Transform::from_xyz(0.0, 1.0, 0.0);
-        let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
-        let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
-        arm.inertial = Some(Inertial {
-            mass_kg,
-            center: Vec3::new(0.0, 0.0, -0.1),
-            inertia_kg_m2: Mat3::from_diagonal(Vec3::splat(1e-3)),
-        });
-        base.children.push(arm);
-        let mut circuit = Circuit::new(net.clone(), ());
-        let control = JointControl {
-            gear_ratio: 1.0,
-            gear_efficiency: 1.0,
-            stiffness_nm_per_rad: 10.0,
-            damping_nm_s_per_rad: 0.2,
-            torque_limit_nm: 10.0,
-            peak_torque_nm: 10.0,
-            peak_channel: None,
-            channel: 3,
-            by_speed,
-            clutch,
+    let in_a_heap =
+        |boxes: usize, mass_kg: f32, target: f32, by_speed: bool, clutch: Option<Clutch>| {
+            let up = Transform::from_xyz(0.0, 1.0, 0.0);
+            let mut base = BodyDef::new("base", JointDef::Fixed).at(up);
+            let mut arm = BodyDef::new("arm", JointDef::hinge(Vec3::X));
+            arm.inertial = Some(Inertial {
+                mass_kg,
+                center: Vec3::new(0.0, 0.0, -0.1),
+                inertia_kg_m2: Mat3::from_diagonal(Vec3::splat(1e-3)),
+            });
+            base.children.push(arm);
+            let mut circuit = Circuit::new(net.clone(), ());
+            let control = JointControl {
+                gear_ratio: 1.0,
+                gear_efficiency: 1.0,
+                stiffness_nm_per_rad: 10.0,
+                damping_nm_s_per_rad: 0.2,
+                torque_limit_nm: 10.0,
+                peak_torque_nm: 10.0,
+                peak_channel: None,
+                channel: 3,
+                by_speed,
+                clutch,
+            };
+            circuit.mount_joint("servo", "arm", control).unwrap();
+            let program = Hold {
+                target,
+                peak: false,
+                seen: Seen::default(),
+            };
+            circuit.set_program("pc", program).unwrap();
+            let mut app = headless_app(0);
+            let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
+            for _ in 0..boxes {
+                let mut lies = BodyDef::new("box", JointDef::Free);
+                let cube = Shape::Box(Vec3::splat(0.1));
+                lies.geoms.push(GeomDef::solid("box", cube, plastic()));
+                app.world_mut().spawn(BodyTree(lies));
+            }
+            app.finish();
+            app.cleanup();
+            for _ in 0..if boxes > 0 { 2 } else { 180 } {
+                app.update();
+            }
+            let circuit = app.world().get::<Circuit>(robot).unwrap();
+            let arm = app
+                .world()
+                .resource::<Physics>()
+                .hinge(robot, "arm")
+                .unwrap()
+                .0;
+            let item = circuit.health.item("servo").unwrap().clone();
+            let state = &circuit.state;
+            (
+                state.joints[&servo].angle_rad,
+                state.motors[&servo],
+                arm,
+                item,
+            )
         };
-        circuit.mount_joint("servo", "arm", control).unwrap();
-        let program = Hold {
-            target,
-            peak: false,
-            seen: Seen::default(),
-        };
-        circuit.set_program("pc", program).unwrap();
-        let mut app = headless_app(0);
-        let robot = app.world_mut().spawn((BodyTree(base), circuit)).id();
-        app.finish();
-        app.cleanup();
-        for _ in 0..180 {
-            app.update();
-        }
-        let circuit = app.world().get::<Circuit>(robot).unwrap();
-        let arm = app
-            .world()
-            .resource::<Physics>()
-            .hinge(robot, "arm")
-            .unwrap()
-            .0;
-        let item = circuit.health.item("servo").unwrap().clone();
-        let state = &circuit.state;
-        (
-            state.joints[&servo].angle_rad,
-            state.motors[&servo],
-            arm,
-            item,
-        )
-    };
+    let hold_clutched =
+        |mass_kg, target, by_speed, clutch| in_a_heap(0, mass_kg, target, by_speed, clutch);
     let hold = |mass_kg: f32, target: f32, by_speed: bool| {
         let (angle, motor, ..) = hold_clutched(mass_kg, target, by_speed, None);
         (angle, motor)
@@ -424,6 +445,9 @@ fn a_servo_holds_a_load_until_it_is_too_heavy() {
     );
     assert!(servo_item.load < 0.2 / 3.0 * 1.1, "{}", servo_item.load);
     assert!(servo_item.damage[Cause::Wear as usize] > 1e-5);
+
+    // So many boxes in one place fill MuJoCo's memory, and it gives no forces at all.
+    in_a_heap(300, 0.5, 0.0, false, clutch(1.0));
 }
 
 #[test]
@@ -431,18 +455,9 @@ fn a_bolted_base_leaves_room_for_its_first_link() {
     let mut base = BodyDef::new("base", JointDef::Fixed).at(Transform::from_xyz(0.0, 1.0, 0.0));
     let mut plate = BodyDef::new("plate", JointDef::Fixed);
     let mut link = BodyDef::new("link", JointDef::hinge(Vec3::Y));
-    let plastic = MaterialSpec {
-        id: "abs".into(),
-        density_kg_m3: 1000.0,
-        friction: 0.4,
-        restitution: 0.0,
-        roughness: None,
-        source: String::new(),
-        ..default()
-    };
     let cube = |name: &str, x: f32| {
         let shape = Shape::Box(Vec3::splat(0.1));
-        GeomDef::solid(name, shape, plastic.clone()).at(Transform::from_xyz(x, 0.0, 0.0))
+        GeomDef::solid(name, shape, plastic()).at(Transform::from_xyz(x, 0.0, 0.0))
     };
     base.geoms.push(cube("base", 0.0));
     plate.geoms.push(cube("plate", 0.03));
