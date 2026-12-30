@@ -584,7 +584,7 @@ designs and to teach a robot to be careful, not to promise hours.
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/timroboticus/engine", tag = "v0.20.0" }
+engine = { git = "https://github.com/timroboticus/engine", tag = "v0.21.0" }
 bevy = { version = "0.20.1", default-features = false }
 ```
 
