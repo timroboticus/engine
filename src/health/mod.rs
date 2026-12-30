@@ -766,18 +766,15 @@ impl Health {
             fatigue_exponent: 8.0,
             ..default()
         };
-        // SAFETY: the rows of the last step.
+        // SAFETY: the rows of the last step. There are none when MuJoCo's memory was full.
         let (efc_force, tendon_efc) = unsafe { (data.efc_force(), data.tendon_efcadr()) };
         for gear in &mut self.gears {
             let torque = match &gear.clutch {
                 // The gears take what the clutch passes on; what it slips warms the motor and wears the clutch.
                 Some(clutch) => {
-                    let row = tendon_efc[clutch.tendon];
-                    let passed = if row < 0 {
-                        0.0
-                    } else {
-                        efc_force[row as usize].abs() as f32
-                    };
+                    let row = tendon_efc.get(clutch.tendon).copied();
+                    let force = row.and_then(|row| efc_force.get(usize::try_from(row).ok()?));
+                    let passed = force.map_or(0.0, |force| force.abs() as f32);
                     let slip = (data.qvel()[clutch.joint_dof] - data.qvel()[gear.dof]).abs() as f32;
                     if passed >= 0.9 * clutch.slip_nm {
                         self.parts[gear.motor].heat_j += passed * slip * dt;
@@ -824,11 +821,16 @@ impl Health {
         for (i, contact) in data.contact().iter().enumerate() {
             let touched = contact.geom.map(|g| bodies[g as usize] as usize);
             let links = touched.map(|b| self.owner[b]);
-            if contact.efc_address < 0 || links == [None, None] {
+            // Without a row of its own a contact had no part in the step, as when MuJoCo's memory was full.
+            let row = usize::try_from(contact.efc_address).ok();
+            let Some(speed) = row.and_then(|row| speeds.get(row)) else {
+                continue;
+            };
+            if links == [None, None] {
                 continue;
             }
             let force = data.contact_force(i)[0] as f32;
-            let closing = -speeds[contact.efc_address as usize] as f32;
+            let closing = -speed as f32;
             for ((link, body), geom) in links.into_iter().zip(touched).zip(contact.geom) {
                 let Some(link) = link else { continue };
                 let cushions = &mut self.links[link].cushions;
